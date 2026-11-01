@@ -1,0 +1,12 @@
+{
+  "projectId": "echonote-staging",
+  "appId": "1:113524085497:web:20f341904fbb72c131c828",
+  "apiKey": "AIzaSyByo7EXmo2GpFNKxghihH2FhLDpTSLrMgM",
+  "authDomain": "echonote-staging.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "echonote-staging.firebasestorage.app",
+  "messagingSenderId": "113524085497",
+  "measurementId": "",
+  "oAuthClientId": "",
+  "recaptchaSiteKey": ""
+}

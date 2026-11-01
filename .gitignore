@@ -31,6 +31,7 @@ dist-ssr
 # Cloud Run deployment and temporary service YAML
 *.yaml
 *.yml
+!cloudbuild.staging.yaml
 *.tmp
 /tmp*
 tmp/

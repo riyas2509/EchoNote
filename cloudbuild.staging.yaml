@@ -1,0 +1,70 @@
+# ==============================================================================
+# Cloud Build Configuration: EchoNote Staging Container Build
+# ==============================================================================
+# Builds the staging container image with explicit TARGET_ENV=staging build argument,
+# selecting the verified staging Firebase client configuration inside the builder.
+#
+# Usage:
+#   gcloud builds submit \
+#     --project=echonote-staging \
+#     --region=us-west1 \
+#     --config=cloudbuild.staging.yaml \
+#     --substitutions=_IMAGE_NAME="us-west1-docker.pkg.dev/echonote-staging/echonote-staging/echonote:<40-char-lowercase-git-commit-sha>"
+# ==============================================================================
+
+substitutions:
+  # REQUIRED substitution: Destination image tag in echonote-staging Artifact Registry.
+  # Must be explicitly provided when invoking Cloud Build.
+  _IMAGE_NAME: ''
+
+steps:
+  # Step 1: Validate required substitution parameter, strict staging repository prefix, and 40-char lowercase SHA tag
+  - name: 'bash'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        REQUIRED_PREFIX="us-west1-docker.pkg.dev/echonote-staging/echonote-staging/echonote:"
+        if [ -z "$_IMAGE_NAME" ]; then
+          echo "ERROR: _IMAGE_NAME substitution is required and must not be empty." >&2
+          echo "Example: --substitutions=_IMAGE_NAME=us-west1-docker.pkg.dev/echonote-staging/echonote-staging/echonote:<40-char-commit-sha>" >&2
+          exit 1
+        fi
+
+        case "$_IMAGE_NAME" in
+          "$REQUIRED_PREFIX"*)
+            TAG="$${_IMAGE_NAME#$$REQUIRED_PREFIX}"
+            ;;
+          *)
+            echo "ERROR: _IMAGE_NAME destination is invalid: '$_IMAGE_NAME'." >&2
+            echo "Must begin with exact staging repository prefix: '$REQUIRED_PREFIX'." >&2
+            exit 1
+            ;;
+        esac
+
+        # Enforce exact 40-character lowercase hexadecimal Git commit SHA
+        if ! echo "$$TAG" | grep -Eq '^[a-f0-9]{40}$$'; then
+          echo "ERROR: Invalid image tag '$$TAG' in '$_IMAGE_NAME'." >&2
+          echo "Image tag must be exactly 40 lowercase hexadecimal characters (full Git commit SHA)." >&2
+          echo "Mutable tags (latest, staging, candidate), short SHAs, uppercase SHAs, and arbitrary tags are strictly rejected." >&2
+          exit 1
+        fi
+
+        echo "Validated staging image destination: $_IMAGE_NAME (Commit SHA: $$TAG)"
+
+  # Step 2: Build container with TARGET_ENV=staging build argument
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'build'
+      - '--build-arg'
+      - 'TARGET_ENV=staging'
+      - '-t'
+      - '$_IMAGE_NAME'
+      - '.'
+
+# Push destination image to staging Artifact Registry
+images:
+  - '$_IMAGE_NAME'
+
+options:
+  logging: CLOUD_LOGGING_ONLY
