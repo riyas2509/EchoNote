@@ -1119,6 +1119,11 @@ const App: React.FC = () => {
         await setDoc(doc(db, 'recordings', record.id), recordWithUid);
         console.log("✅ Record saved successfully to Firestore");
 
+        setAudioHistory(prev => [
+          recordWithUid,
+          ...prev.filter(item => item.id !== record.id)
+        ]);
+
         const uName = userProfile?.displayName || user.displayName || user.email?.split('@')[0] || 'Someone';
         await logProjectActivity(
           project?.id || 'general',
@@ -1693,7 +1698,7 @@ const App: React.FC = () => {
             incrementThinkingUsage={incrementThinkingUsage}
             incrementTranscriptionUsage={incrementTranscriptionUsage}
             userOrgRole={userOrgRole}
-            onNavigateToHistory={() => setCurrentTab(AppWorkflow.DECISION_HISTORY)}
+            onNavigateToHistory={() => setCurrentTab(AppWorkflow.HISTORY)}
           />
         );
       case AppWorkflow.TEXT_TO_AUDIO:
