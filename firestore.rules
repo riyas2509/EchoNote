@@ -386,6 +386,7 @@ service cloud.firestore {
       allow list: if isAuthenticated() && (
         isAdmin() ||
         resource.data.userId == request.auth.uid ||
+        (resource.data.organizationId != null && isOrgAdminDirect(resource.data.organizationId)) ||
         canViewProject(resource.data.id) ||
         canViewProject(projectId)
       );
@@ -454,7 +455,10 @@ service cloud.firestore {
         );
       allow delete: if isAuthenticated() && (
         isAdmin() ||
-        canManageProjectMembers(resource.data.projectId) ||
+        (
+          canManageProjectMembers(resource.data.projectId) &&
+          resource.data.role != 'owner'
+        ) ||
         (resource.data.userId == request.auth.uid && resource.data.role != 'owner')
       );
     }
@@ -1139,17 +1143,15 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Product Telemetry & Activation Events (Privacy-first, metadata only)
+    // Product Telemetry & Activation Events (Privacy-first, backend-only ingestion via Admin SDK)
     match /productEvents/{eventId} {
       allow read: if isAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid);
-      allow create: if true; // Allows anonymous and authenticated event tracking
-      allow update, delete: if isAdmin();
+      allow write: if false;
     }
 
     match /activationEvents/{eventId} {
       allow read: if isAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid);
-      allow create: if true;
-      allow update, delete: if isAdmin();
+      allow write: if false;
     }
 
     // SSO Replay Protection Records (Server-Only Admin SDK - Deny all Client SDK access)

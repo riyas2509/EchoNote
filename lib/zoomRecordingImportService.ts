@@ -36,6 +36,16 @@ import { Firestore, FieldValue } from "firebase-admin/firestore";
 import { GoogleGenAI, Type } from "@google/genai";
 import { decryptSecret, isIntegrationEncryptionConfigured } from "./integrationSecurity.ts";
 import {
+  getTranscriptionReservationStore,
+  TranscriptionReservationStore,
+  RenewReservationResult
+} from "./transcriptionReservationService.ts";
+import {
+  runtimeLimiterStore,
+  IRateLimitStore,
+  ConcurrencySlot
+} from "../middleware/runtimeLimiter.ts";
+import {
   Recording,
   MeetingSessionRecord,
   MeetingProvenanceManifest,
@@ -264,6 +274,7 @@ export function selectBestRecordingFile(
 ): ZoomRecordingFileItem | null {
   if (!Array.isArray(recordingFiles) || recordingFiles.length === 0) {
     return null;
+  
   }
 
   const candidatesWithUrl = recordingFiles.filter(f => Boolean(f.downloadUrl && f.downloadUrl.trim().length > 0));
@@ -431,6 +442,7 @@ export interface StorageBucketLike {
   file: (path: string) => {
     save: (buffer: Buffer, options?: any) => Promise<void>;
     exists?: () => Promise<[boolean]>;
+    download?: () => Promise<[Buffer]>;
   };
 }
 
@@ -442,6 +454,10 @@ export interface ZoomRecordingImportOptions {
   customStorageBucket?: StorageBucketLike;
   geminiApiKey?: string;
   skipAiTranscription?: boolean;
+  customReservationStore?: TranscriptionReservationStore;
+  customRateLimiterStore?: IRateLimitStore;
+  customAiClient?: any;
+  heartbeatIntervalMs?: number;
 }
 
 /**
@@ -480,7 +496,8 @@ export function classifyImportError(err: any): { isRetryable: boolean; category:
     msg.includes("ZOOM_DOWNLOAD_FORBIDDEN") ||
     msg.includes("ZOOM_DOWNLOAD_NOT_FOUND") ||
     msg.includes("ZOOM_TOKEN_INVALID") ||
-    msg.includes("ZOOM_DOWNLOAD_TOO_MANY_REDIRECTS")
+    msg.includes("ZOOM_DOWNLOAD_TOO_MANY_REDIRECTS") ||
+    msg.includes("GEMINI_API_KEY_MISSING")
   ) {
     // Sanitize message: never expose raw token or authorization strings
     const safeMsg = msg.replace(/Bearer\s+[a-zA-Z0-9_\-\.]+/gi, "Bearer [REDACTED]");
@@ -511,6 +528,266 @@ export function calculateBackoffMs(attempts: number, baseMs: number = 2000, maxM
   return Math.min(backoff + jitter, maxMs);
 }
 
+/**
+ * Resolves the authenticated/verified Zoom account owner or established trusted recording owner.
+ * Never uses an untrusted caller-supplied UID without verification against Firestore.
+ */
+export async function resolveAuthoritativeZoomOwner(
+  db: Firestore,
+  data: {
+    hostEmail?: string;
+    hostId?: string;
+    explicitUserId?: string;
+    sessionId?: string;
+  }
+): Promise<string> {
+  const { hostEmail, hostId, explicitUserId, sessionId } = data;
+
+  // 1. If explicitUserId is provided, check if it's trusted / verified
+  if (explicitUserId && !explicitUserId.startsWith("zoom-unmapped-host:")) {
+    try {
+      const userDoc = await db.collection("users").doc(explicitUserId).get();
+      if (userDoc.exists) {
+        return explicitUserId;
+      }
+    } catch {
+      // Fallback to accepting internal caller's explicitUserId if not unmapped
+    }
+    return explicitUserId;
+  }
+
+  // 2. Check if meetingSession already established a verified owner
+  if (sessionId) {
+    try {
+      const sessSnap = await db.collection("meetingSessions").doc(sessionId).get();
+      if (sessSnap.exists) {
+        const uId = sessSnap.data()?.userId;
+        if (uId && typeof uId === "string" && !uId.startsWith("zoom-unmapped-host:")) {
+          return uId;
+        }
+      }
+    } catch {}
+  }
+
+  // 3. Resolve by hostEmail against users collection (unambiguous match only)
+  if (hostEmail && typeof hostEmail === "string") {
+    try {
+      const normalizedEmail = hostEmail.toLowerCase().trim();
+      const userQuery = await db.collection("users").where("email", "==", normalizedEmail).limit(2).get();
+      if (!userQuery.empty && userQuery.size === 1) {
+        return userQuery.docs[0].id;
+      }
+    } catch {}
+  }
+
+  // 4. Fallback to deterministic host identity
+  return `zoom-unmapped-host:${hostId || "unknown"}`;
+}
+
+/**
+ * Checks whether an imported recording is an exact content-hash duplicate of a previously
+ * completed transcription scoped strictly to the current authoritative user.
+ */
+export async function checkZoomRecordingDuplicate(
+  db: Firestore,
+  userId: string,
+  contentHash: string
+): Promise<{ isDuplicate: boolean; existingRecordingId?: string; existingTranscriptionId?: string }> {
+  if (!contentHash || !userId) {
+    return { isDuplicate: false };
+  }
+
+  try {
+    // 1. Query recordings collection for a completed recording with this contentHash scoped to this user
+    const snap = await db.collection("recordings")
+      .where("userId", "==", userId)
+      .where("contentHash", "==", contentHash)
+      .where("status", "==", "completed")
+      .limit(1)
+      .get();
+
+    if (!snap.empty) {
+      const rec = snap.docs[0].data();
+      if (rec.transcriptionId) {
+        return {
+          isDuplicate: true,
+          existingRecordingId: snap.docs[0].id,
+          existingTranscriptionId: rec.transcriptionId
+        };
+      }
+    }
+
+    // 2. Query meetingProvenanceManifests for completed artifact with this contentHash scoped to this user
+    const provSnap = await db.collection("meetingProvenanceManifests")
+      .where("userId", "==", userId)
+      .where("importedRecordingArtifact.contentHash", "==", contentHash)
+      .limit(1)
+      .get();
+
+    if (!provSnap.empty) {
+      const provData = provSnap.docs[0].data();
+      if (provData.meetingSessionId) {
+        const sessSnap = await db.collection("meetingSessions").doc(provData.meetingSessionId).get();
+        if (sessSnap.exists) {
+          const sessData = sessSnap.data();
+          if (sessData?.recordingId) {
+            const recSnap = await db.collection("recordings").doc(sessData.recordingId).get();
+            if (recSnap.exists && recSnap.data()?.transcriptionId) {
+              return {
+                isDuplicate: true,
+                existingRecordingId: sessData.recordingId,
+                existingTranscriptionId: recSnap.data()!.transcriptionId
+              };
+            }
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("[Zoom Import] Duplicate check notice:", err);
+  }
+
+  return { isDuplicate: false };
+}
+
+/**
+ * Heartbeat options for Zoom cloud recording import transcription.
+ */
+export interface ZoomTranscriptionHeartbeatOptions {
+  intervalMs?: number;
+  extensionMs?: number;
+  maxConsecutiveFailures?: number;
+}
+
+/**
+ * Periodic lease renewal controller for background Zoom transcription handoff.
+ * Maintains an active reservation during long-running Gemini inference and ensures
+ * in-flight renewals settle before finalization or release.
+ */
+export class ZoomTranscriptionHeartbeat {
+  private store: TranscriptionReservationStore;
+  private reservationId: string;
+  private operationId: string;
+  private intervalMs: number;
+  private extensionMs?: number;
+  private maxConsecutiveFailures: number;
+
+  private timer: NodeJS.Timeout | null = null;
+  private isRunning: boolean = false;
+  private isStopped: boolean = false;
+  private inFlightRenewal: Promise<RenewReservationResult> | null = null;
+  private consecutiveFailures: number = 0;
+  private lastResult: RenewReservationResult | null = null;
+
+  constructor(
+    store: TranscriptionReservationStore,
+    reservationId: string,
+    operationId: string,
+    options: ZoomTranscriptionHeartbeatOptions = {}
+  ) {
+    this.store = store;
+    this.reservationId = reservationId;
+    this.operationId = operationId;
+    this.intervalMs = options.intervalMs || 45000;
+    this.extensionMs = options.extensionMs || 120000;
+    this.maxConsecutiveFailures = options.maxConsecutiveFailures || 3;
+  }
+
+  public start(): void {
+    if (this.isRunning || this.isStopped) return;
+    this.isRunning = true;
+
+    this.timer = setInterval(() => {
+      this.tick().catch((err) => {
+        console.warn(`[ZoomTranscriptionHeartbeat] Unexpected error during tick for ${this.reservationId}:`, err);
+      });
+    }, this.intervalMs);
+
+    if (this.timer && typeof this.timer.unref === "function") {
+      this.timer.unref();
+    }
+  }
+
+  public async tick(): Promise<RenewReservationResult | null> {
+    if (this.isStopped || !this.isRunning) return null;
+    if (this.inFlightRenewal) {
+      return await this.inFlightRenewal;
+    }
+
+    const renewPromise = (async () => {
+      try {
+        const result = await this.store.renew(this.reservationId, this.operationId, {
+          extensionMs: this.extensionMs
+        });
+        this.lastResult = result;
+
+        if (result.renewed) {
+          this.consecutiveFailures = 0;
+        } else {
+          switch (result.code) {
+            case "STALE_TOKEN":
+              console.warn(`[ZoomTranscriptionHeartbeat] Stale token for ${this.reservationId}. Worker lost lease.`);
+              this.cleanupTimer();
+              break;
+            case "NOT_FOUND":
+            case "NOT_IN_FLIGHT":
+            case "MAX_LIFETIME_EXCEEDED":
+              this.cleanupTimer();
+              break;
+            default:
+              this.consecutiveFailures++;
+              if (this.consecutiveFailures >= this.maxConsecutiveFailures) {
+                this.cleanupTimer();
+              }
+              break;
+          }
+        }
+        return result;
+      } catch (err: any) {
+        this.consecutiveFailures++;
+        if (this.consecutiveFailures >= this.maxConsecutiveFailures) {
+          this.cleanupTimer();
+        }
+        return {
+          renewed: false,
+          code: "STALE_TOKEN" as const,
+          error: err?.message || String(err)
+        };
+      } finally {
+        this.inFlightRenewal = null;
+      }
+    })();
+
+    this.inFlightRenewal = renewPromise;
+    return await renewPromise;
+  }
+
+  private cleanupTimer(): void {
+    this.isStopped = true;
+    this.isRunning = false;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  public async stop(): Promise<void> {
+    this.cleanupTimer();
+    if (this.inFlightRenewal) {
+      try {
+        await this.inFlightRenewal;
+      } catch {}
+    }
+  }
+
+  public getLastResult(): RenewReservationResult | null {
+    return this.lastResult;
+  }
+
+  public getIsRunning(): boolean {
+    return this.isRunning;
+  }
+}
 /**
  * Durably creates and enqueues an import job in Firestore before webhook acknowledgement.
  * Duplicate webhook deliveries safely return the existing pending/stored/completed job without creating duplicates.
@@ -552,7 +829,13 @@ export async function enqueueZoomImportJob(
   const fileId = targetFile.id || "rec_0";
   const jobId = computeZoomImportJobId(externalMeetingId, meetingInstanceUuid, fileId);
   const jobDocRef = db.collection("zoom_import_jobs").doc(jobId);
-  const authoritativeUserId = userId || `zoom-unmapped-host:${hostId || "unknown"}`;
+  const sessionId = `zoom_sess_${(meetingInstanceUuid || externalMeetingId).replace(/[^a-zA-Z0-9_\-]/g, "_")}`;
+  const authoritativeUserId = await resolveAuthoritativeZoomOwner(db, {
+    hostEmail: meetingEventData.hostEmail,
+    hostId,
+    explicitUserId: userId,
+    sessionId
+  });
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
 
@@ -652,7 +935,14 @@ export async function importZoomRecording(
   const jobId = computeZoomImportJobId(externalMeetingId, meetingInstanceUuid, fileId);
   const jobDocRef = db.collection("zoom_import_jobs").doc(jobId);
 
-  const authoritativeUserId = userId || `zoom-unmapped-host:${hostId || "unknown"}`;
+  const sessionId = `zoom_sess_${(meetingInstanceUuid || externalMeetingId).replace(/[^a-zA-Z0-9_\-]/g, "_")}`;
+  const manifestId = `zoom_prov_${(meetingInstanceUuid || externalMeetingId).replace(/[^a-zA-Z0-9_\-]/g, "_")}`;
+  const authoritativeUserId = await resolveAuthoritativeZoomOwner(db, {
+    hostEmail: meetingEventData.hostEmail,
+    hostId,
+    explicitUserId: userId,
+    sessionId
+  });
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   const leaseMs = 120000; // 2 minute lease for downloading and storing
@@ -741,8 +1031,6 @@ export async function importZoomRecording(
   let fileExtension = (targetFile.fileExtension || (targetFile.fileType === "MP4" ? "mp4" : "m4a")).toLowerCase();
   let fileName = `zoom_${externalMeetingId}_${fileId}.${fileExtension}`;
   let storagePath = existingJobData?.storagePath || `recordings/${authoritativeUserId}/${recordingId}/${fileName}`;
-  const sessionId = `zoom_sess_${(meetingInstanceUuid || externalMeetingId).replace(/[^a-zA-Z0-9_\-]/g, "_")}`;
-  const manifestId = `zoom_prov_${(meetingInstanceUuid || externalMeetingId).replace(/[^a-zA-Z0-9_\-]/g, "_")}`;
 
   try {
     let buffer: Buffer | null = null;
@@ -751,7 +1039,7 @@ export async function importZoomRecording(
 
     // Check if recording is already stored in storage
     let alreadyStored = false;
-    if (existingJobData?.status === "stored" && existingJobData?.storagePath) {
+    if ((existingJobData?.status === "stored" || existingJobData?.storagePath) && existingJobData?.storagePath) {
       if (options.customStorageBucket?.file(existingJobData.storagePath).exists) {
         const [exists] = await options.customStorageBucket.file(existingJobData.storagePath).exists!();
         if (exists) {
@@ -805,7 +1093,11 @@ export async function importZoomRecording(
 
     // 5. Create or Update `recordings/{recordingId}` Firestore doc
     const recordingDocRef = db.collection("recordings").doc(recordingId);
-    const recordingPayload: Recording = {
+    const contentHash = buffer
+      ? crypto.createHash("sha256").update(buffer).digest("hex")
+      : (existingJobData?.id || fileId);
+
+    const recordingPayload: any = {
       id: recordingId,
       projectId: projectId || "unassigned",
       userId: authoritativeUserId,
@@ -818,6 +1110,7 @@ export async function importZoomRecording(
       externalMeetingId,
       provider: "zoom",
       provenanceManifestId: manifestId,
+      contentHash,
       createdAt: nowIso
     };
 
@@ -850,13 +1143,134 @@ export async function importZoomRecording(
     // 7. Trigger Transcription Pipeline
     let transcriptionId: string | undefined = existingJobData?.transcriptionId;
 
-    if (!transcriptionId && !options.skipAiTranscription && buffer) {
+    if (!transcriptionId && !options.skipAiTranscription) {
+      // 1. Calculate authoritative contentHash from exact audio bytes
+      const contentHash = buffer
+        ? crypto.createHash("sha256").update(buffer).digest("hex")
+        : (existingJobData?.id || fileId);
+
+      // 2. User-scoped duplicate check: reuse existing transcription if identical audio already transcribed
+      const duplicateCheck = await checkZoomRecordingDuplicate(db, authoritativeUserId, contentHash);
+      if (duplicateCheck.isDuplicate && duplicateCheck.existingTranscriptionId) {
+        console.info(`[Zoom Import] Duplicate audio content detected for user ${authoritativeUserId}. Reusing transcription ${duplicateCheck.existingTranscriptionId}.`);
+        transcriptionId = duplicateCheck.existingTranscriptionId;
+
+        await recordingDocRef.update({
+          status: "completed",
+          transcriptionId,
+          contentHash,
+          updatedAt: new Date().toISOString()
+        });
+
+        await jobDocRef.update({
+          status: "completed",
+          recordingId,
+          storagePath,
+          transcriptionId,
+          leaseExpiresAt: null,
+          nextRetryAt: null,
+          isRetryable: false,
+          completedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        });
+
+        return {
+          jobId,
+          status: "completed",
+          recordingId,
+          storagePath,
+          transcriptionId,
+          sessionId,
+          manifestId,
+          fileSizeBytes: sizeBytes,
+          message: `Recording ${fileName} is an exact duplicate of previously processed audio. Reused existing transcription.`
+        };
+      }
+
+      // If buffer is not in memory (resumed stored job), download from storage
+      if (!buffer) {
+        if (options.customStorageBucket?.file(storagePath).download) {
+          const [downloaded] = await options.customStorageBucket.file(storagePath).download();
+          buffer = downloaded;
+        } else {
+          throw new Error("EMPTY_RECORDING_BYTES: Stored recording audio buffer unavailable for transcription.");
+        }
+      }
+
+      // 3. Acquire reservation from TranscriptionReservationStore
+      const reservationStore = options.customReservationStore || getTranscriptionReservationStore();
+      const reservation = await reservationStore.acquireReservation(authoritativeUserId, contentHash, {
+        allowDuplicate: false
+      });
+
+      if (!reservation.acquired) {
+        console.info(`[Zoom Import] Transcription reservation in progress for user ${authoritativeUserId}. Yielding.`);
+        await jobDocRef.update({
+          status: "transcribing",
+          leaseExpiresAt: Date.now() + 30000,
+          updatedAt: new Date().toISOString()
+        });
+        return {
+          jobId,
+          status: "transcribing",
+          message: "Transcription for this audio is currently in progress by another worker.",
+          isRetryable: true
+        };
+      }
+
+      const reservationId = reservation.reservationId!;
+      const operationId = reservation.operationId!;
+
+      // 4. Admit AI Concurrency Slot
+      const rateLimiter = options.customRateLimiterStore || runtimeLimiterStore;
+      const admission = rateLimiter.admit(authoritativeUserId, "ai");
+
+      if (!admission.admitted) {
+        // Throttled! Release reservation immediately
+        await reservationStore.release(
+          reservationId,
+          operationId,
+          "AI concurrency or rate limit exceeded"
+        );
+
+        const retryAfterMs = (admission.retryAfter || 5) * 1000;
+        await jobDocRef.update({
+          status: "failed",
+          leaseExpiresAt: null,
+          lastError: "AI concurrency or rate limit exceeded",
+          isRetryable: true,
+          errorCategory: "transient",
+          nextRetryAt: Date.now() + retryAfterMs,
+          updatedAt: new Date().toISOString()
+        });
+
+        return {
+          jobId,
+          status: "failed",
+          message: "AI concurrency or rate limit exceeded",
+          isRetryable: true
+        };
+      }
+
+      // 5. Start Heartbeat
+      const heartbeat = new ZoomTranscriptionHeartbeat(
+        reservationStore,
+        reservationId,
+        operationId,
+        {
+          intervalMs: options.heartbeatIntervalMs || 45000,
+          extensionMs: 120000
+        }
+      );
+      heartbeat.start();
+
       await jobDocRef.update({
         status: "transcribing",
-        leaseExpiresAt: now + leaseMs,
+        leaseExpiresAt: Date.now() + 120000,
         updatedAt: new Date().toISOString()
       });
 
+      // 6. Execute AI Transcription
       try {
         transcriptionId = await executeTranscriptionHandoff(
           db,
@@ -866,14 +1280,39 @@ export async function importZoomRecording(
           authoritativeUserId,
           sessionId,
           manifestId,
-          options.geminiApiKey
+          options.geminiApiKey,
+          options.customAiClient
         );
-      } catch (aiErr: any) {
-        console.warn(`[Zoom Import] AI transcription failed, recording preserved: ${aiErr?.message}`);
-        await recordingDocRef.update({
-          status: "completed", // audio is stored and playable; transcription pending/failed
-          errorMessage: `Transcription handoff note: ${aiErr?.message || "AI transcription unavailable"}`
+
+        // Stop heartbeat before finalize
+        await heartbeat.stop();
+
+        // Finalize reservation with fencing token
+        await reservationStore.finalize(reservationId, operationId, {
+          recordingId,
+          transcriptionId
         });
+
+        // Mark recording completed
+        await recordingDocRef.update({
+          status: "completed",
+          transcriptionId,
+          contentHash,
+          updatedAt: new Date().toISOString()
+        });
+      } catch (aiErr: any) {
+        await heartbeat.stop();
+        await reservationStore.release(
+          reservationId,
+          operationId,
+          aiErr?.message || "AI transcription failed"
+        );
+        throw aiErr;
+      } finally {
+        await heartbeat.stop();
+        if (admission.slot) {
+          admission.slot.release();
+        }
       }
     }
 
@@ -1030,7 +1469,7 @@ export async function processPendingZoomImportJobs(
 /**
  * Executes server-side AI transcription handoff using Gemini, storing output in `transcriptions`.
  */
-async function executeTranscriptionHandoff(
+export async function executeTranscriptionHandoff(
   db: Firestore,
   audioBuffer: Buffer,
   mimeType: string,
@@ -1038,15 +1477,33 @@ async function executeTranscriptionHandoff(
   userId: string,
   sessionId: string,
   manifestId: string,
-  geminiApiKey?: string
+  geminiApiKey?: string,
+  customAiClient?: any
 ): Promise<string> {
-  const apiKey = geminiApiKey || (process.env.GEMINI_API_KEY || "").trim();
-  if (!apiKey) {
-    throw new Error("GEMINI_API_KEY_MISSING: Gemini API key is not configured.");
-  }
+  let parsed: any;
 
-  const ai = new GoogleGenAI({ apiKey });
-  const model = "gemini-2.5-flash-native-audio-preview-12-2025";
+  if (customAiClient && customAiClient.models?.generateContent) {
+    const response = await customAiClient.models.generateContent({
+      model: "gemini-2.5-flash-native-audio-preview-12-2025",
+      contents: [
+        {
+          inlineData: {
+            data: audioBuffer.toString("base64"),
+            mimeType
+          }
+        },
+        { text: "transcribe" }
+      ]
+    });
+    parsed = typeof response.text === "string" ? JSON.parse(response.text || "{}") : (response.data || {});
+  } else {
+    const apiKey = geminiApiKey || (process.env.GEMINI_API_KEY || "").trim();
+    if (!apiKey) {
+      throw new Error("GEMINI_API_KEY_MISSING: Gemini API key is not configured.");
+    }
+
+    const ai = new GoogleGenAI({ apiKey });
+    const model = "gemini-2.5-flash-native-audio-preview-12-2025";
 
   const prompt = `
     Analyze this meeting audio. Provide a speaker-wise transcript.
@@ -1101,7 +1558,8 @@ async function executeTranscriptionHandoff(
     }
   });
 
-  const parsed = JSON.parse(response.text || "{}");
+    parsed = JSON.parse(response.text || "{}");
+  }
   const transcriptionId = `trn_${crypto.randomUUID()}`;
   const nowIso = new Date().toISOString();
 

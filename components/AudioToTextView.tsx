@@ -1,6 +1,9 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { MessageSquareOff, ArrowRight, AlertTriangle, Sparkles } from 'lucide-react';
 import FirstValueActivation from './FirstValueActivation';
+import { computeAudioContentHash, isValidSha256Hex } from '../lib/audioHashUtils';
+import { checkAudioDuplicate, DuplicateMatchType, DuplicateDetectionResult } from '../lib/audioDuplicateUtils';
+import { DuplicateAudioModal } from './DuplicateAudioModal';
 import UnresolvedTopicsDetector from './UnresolvedTopicsDetector';
 import MeetingIntelligenceView from './MeetingIntelligenceView';
 import ExecutionTrackerView from './ExecutionTrackerView';
@@ -41,7 +44,8 @@ interface AudioToTextViewProps {
   incrementThinkingUsage: () => Promise<void>;
   incrementTranscriptionUsage: (minutes: number) => Promise<void>;
   userOrgRole?: OrgRole;
-  onNavigateToHistory?: () => void;
+  onNavigateToHistory?: (recordId?: string) => void;
+  audioHistory?: AudioToTextRecord[];
 }
 
 const AudioToTextView: React.FC<AudioToTextViewProps> = ({ 
@@ -49,7 +53,8 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
   activePlaybackId, activePlaybackSegIdx, playbackStatus, onPlay, onPause, onStop,
   addNotification, usageStats, onDeductMinutes, onSignInClick, searchTerm = '',
   checkThinkingLimit, checkTranscriptionLimit, incrementThinkingUsage, incrementTranscriptionUsage, userOrgRole,
-  onNavigateToHistory
+  onNavigateToHistory,
+  audioHistory = []
 }) => {
   const isGuest = usageStats.plan === 'guest';
   const isFree = usageStats.plan === 'free';
@@ -115,6 +120,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
   const [liveLanguage, setLiveLanguage] = useState<'original' | 'english'>('original');
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const activeProcessingIdsRef = useRef<Set<string>>(new Set());
 
   // Real-time collaboration sync via Firestore is handled in App.tsx
   // Local queues are kept in component state for the current session
@@ -364,15 +370,140 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
   const handleRecordingStop = async () => {
     const audioBlob = new Blob(chunksRef.current, { type: 'audio/webm' });
     const audioUrl = URL.createObjectURL(audioBlob);
-    
-    // Deduct minutes for live recording
+
+    const recordId = Math.random().toString(36).substr(2, 9);
+    let contentHash: string;
+    try {
+      contentHash = await computeAudioContentHash(audioBlob);
+      if (!isValidSha256Hex(contentHash)) {
+        throw new Error("Invalid cryptographic fingerprint generated.");
+      }
+    } catch (hErr: any) {
+      console.error("Live recording fingerprint calculation failed (fail-closed):", hErr);
+      const errorMsg = "Could not compute cryptographic fingerprint for live recording. Please retry.";
+      const failedLiveRecord: AudioToTextRecord = {
+        id: recordId,
+        userId: userProfile?.uid || 'guest',
+        date: new Date().toLocaleString(),
+        fileName: `Live Recording - ${new Date().toLocaleTimeString()}`,
+        sourceType: 'live',
+        originalAudioUrl: audioUrl,
+        _file: audioBlob,
+        transcript: [],
+        status: 'error',
+        errorMessage: errorMsg,
+        readStatus: 'not-read',
+        bookmarks: [],
+        speakerMap: {},
+        ownerEmail: userProfile?.email || 'guest',
+        collaborators: [],
+        group: 'General'
+      };
+      setLiveQueue(prev => [failedLiveRecord, ...prev]);
+      setActiveTab('live');
+      setSubWorkflow('recorded');
+      setIsFinalizingLive(false);
+      addNotification({
+        title: "Recording Verification Failed",
+        message: errorMsg,
+        recordId,
+        type: 'audio'
+      });
+      return; // STOP! Never proceed to transcribeAudio
+    }
+
+    const fileName = `Live Recording - ${new Date().toLocaleTimeString()}`;
     const estimatedMinutes = Math.max(1, Math.ceil(audioBlob.size / (1024 * 1024)));
-    
+
+    // Fail-closed duplicate detection check against history and active queues
+    let dupCheck: DuplicateDetectionResult;
+    try {
+      dupCheck = checkAudioDuplicate(
+        { id: recordId, contentHash, fileName, fileSize: audioBlob.size },
+        audioHistory || [],
+        userProfile?.uid,
+        authStatus,
+        [...recordedQueue, ...liveQueue]
+      );
+    } catch (dErr: any) {
+      console.error("Duplicate check failed for live recording (fail-closed):", dErr);
+      const errorMsg = "Could not verify audio duplicate status. Please retry verification.";
+      const failedLiveRecord: AudioToTextRecord = {
+        id: recordId,
+        userId: userProfile?.uid || 'guest',
+        date: new Date().toLocaleString(),
+        fileName,
+        sourceType: 'live',
+        originalAudioUrl: audioUrl,
+        _file: audioBlob,
+        transcript: [],
+        status: 'error',
+        errorMessage: errorMsg,
+        readStatus: 'not-read',
+        bookmarks: [],
+        speakerMap: {},
+        ownerEmail: userProfile?.email || 'guest',
+        collaborators: [],
+        group: 'General',
+        contentHash,
+        fileSize: audioBlob.size
+      };
+      setLiveQueue(prev => [failedLiveRecord, ...prev]);
+      setActiveTab('live');
+      setSubWorkflow('recorded');
+      setIsFinalizingLive(false);
+      addNotification({
+        title: "Verification Failed",
+        message: errorMsg,
+        recordId,
+        type: 'audio'
+      });
+      return; // STOP! Fail closed, do not transcribe
+    }
+
+    // If duplicate detected, halt transcription and display the established duplicate resolution modal
+    if (dupCheck.isDuplicate && dupCheck.matchingRecord) {
+      const duplicateLiveRecord: AudioToTextRecord = {
+        id: recordId,
+        userId: userProfile?.uid || 'guest',
+        date: new Date().toLocaleString(),
+        fileName,
+        sourceType: 'live',
+        originalAudioUrl: audioUrl,
+        _file: audioBlob,
+        transcript: [],
+        status: 'error',
+        errorMessage: dupCheck.message || `Duplicate audio detected: Matches "${dupCheck.matchingRecord.fileName}".`,
+        readStatus: 'not-read',
+        bookmarks: [],
+        speakerMap: {},
+        ownerEmail: userProfile?.email || 'guest',
+        collaborators: [],
+        group: 'General',
+        contentHash,
+        fileSize: audioBlob.size
+      };
+      setLiveQueue(prev => [duplicateLiveRecord, ...prev]);
+      setActiveTab('live');
+      setSubWorkflow('recorded');
+      setIsFinalizingLive(false);
+
+      setDuplicateModal({
+        isOpen: true,
+        matchType: dupCheck.matchType,
+        matchingRecord: dupCheck.matchingRecord,
+        candidateFileName: fileName,
+        pendingRecordId: recordId,
+        sourceContext: dupCheck.sourceContext
+      });
+      return; // STOP! Do not proceed to transcribeAudio without explicit user resolution
+    }
+
     const newLiveRecord: AudioToTextRecord = {
-      id: Math.random().toString(36).substr(2, 9),
+      id: recordId,
       userId: userProfile?.uid || 'guest',
       date: new Date().toLocaleString(),
-      fileName: `Live Recording - ${new Date().toLocaleTimeString()}`,
+      fileName,
       sourceType: 'live',
       originalAudioUrl: audioUrl,
       _file: audioBlob,
@@ -384,7 +515,9 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
       speakerMap: {},
       ownerEmail: userProfile?.email || 'guest',
       collaborators: [],
-      group: 'General'
+      group: 'General',
+      contentHash,
+      fileSize: audioBlob.size
     };
 
     setLiveQueue(prev => [newLiveRecord, ...prev]);
@@ -393,6 +526,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
 
     if (!checkTranscriptionLimit(estimatedMinutes)) {
       setLiveQueue(prev => prev.map(item => item.id === newLiveRecord.id ? { ...item, status: 'error', errorMessage: 'Transcription limit reached.' } : item));
+      setIsFinalizingLive(false);
       return;
     }
 
@@ -404,7 +538,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
       });
       
       const audioMime = audioBlob.type || 'audio/webm';
-      const { transcript, qualityScore, summary } = await transcribeAudio(b64, audioMime, liveLanguage, 'live_recording.webm');
+      const { transcript, qualityScore, summary } = await transcribeAudio(b64, audioMime, liveLanguage, fileName, false);
       await incrementTranscriptionUsage(estimatedMinutes);
       
       // Show module selection modal instead of auto-processing
@@ -428,11 +562,145 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
     }
   };
 
+  const processLiveRecord = async (id: string, allowDuplicate = false) => {
+    if (minutesUsage.isExceeded) {
+      setShowUsageModal(true);
+      return;
+    }
+
+    if (activeProcessingIdsRef.current.has(id)) {
+      console.warn(`Record ${id} is already actively processing. Ignoring repeated click.`);
+      return;
+    }
+
+    const record = liveQueue.find(r => r.id === id);
+    if (!record) return;
+
+    const audioBlob = (record as any)._file as Blob;
+    if (!audioBlob) return;
+
+    activeProcessingIdsRef.current.add(id);
+
+    try {
+      let hash = record.contentHash;
+      if (!hash || !isValidSha256Hex(hash)) {
+        try {
+          hash = await computeAudioContentHash(audioBlob);
+          if (!isValidSha256Hex(hash)) {
+            throw new Error("Invalid cryptographic fingerprint generated.");
+          }
+          setLiveQueue(prev => prev.map(r => r.id === id ? { ...r, contentHash: hash } : r));
+        } catch (hErr: any) {
+          console.error("Live recording fingerprint calculation failed (fail-closed):", hErr);
+          const errorMsg = "Could not compute cryptographic fingerprint for live recording. Please retry.";
+          setLiveQueue(prev => prev.map(r => r.id === id ? {
+            ...r,
+            status: 'error',
+            errorMessage: errorMsg
+          } : r));
+          addNotification({
+            title: "Verification Failed",
+            message: errorMsg,
+            recordId: id,
+            type: 'audio'
+          });
+          return;
+        }
+      }
+
+      if (!allowDuplicate) {
+        let dupCheck: DuplicateDetectionResult;
+        try {
+          dupCheck = checkAudioDuplicate(
+            { id, contentHash: hash, fileName: record.fileName, fileSize: record.fileSize || audioBlob.size },
+            audioHistory || [],
+            userProfile?.uid,
+            authStatus,
+            [...recordedQueue, ...liveQueue]
+          );
+        } catch (dErr: any) {
+          console.error("Duplicate check failed for processLiveRecord (fail-closed):", dErr);
+          const errorMsg = "Could not verify audio duplicate status. Please retry verification.";
+          setLiveQueue(prev => prev.map(r => r.id === id ? { ...r, status: 'error', errorMessage: errorMsg } : r));
+          addNotification({
+            title: "Verification Failed",
+            message: errorMsg,
+            recordId: id,
+            type: 'audio'
+          });
+          return;
+        }
+
+        if (dupCheck.isDuplicate && dupCheck.matchingRecord) {
+          setDuplicateModal({
+            isOpen: true,
+            matchType: dupCheck.matchType,
+            matchingRecord: dupCheck.matchingRecord,
+            candidateFileName: record.fileName,
+            pendingRecordId: id,
+            sourceContext: dupCheck.sourceContext
+          });
+          return;
+        }
+      }
+
+      const estimatedMinutes = Math.max(1, Math.ceil(audioBlob.size / (1024 * 1024)));
+      setLiveQueue(prev => prev.map(r => r.id === id ? { ...r, status: 'processing', processingStep: "Validating stream...", errorMessage: null } : r));
+
+      if (!checkTranscriptionLimit(estimatedMinutes)) {
+        setLiveQueue(prev => prev.map(r => r.id === id ? { ...r, status: 'pending' } : r));
+        return;
+      }
+
+      const reader = new FileReader();
+      const b64 = await new Promise<string>(res => {
+        reader.onload = () => res((reader.result as string).split(',')[1]);
+        reader.readAsDataURL(audioBlob);
+      });
+
+      const audioMime = audioBlob.type || 'audio/webm';
+      const { transcript, qualityScore, summary } = await transcribeAudio(b64, audioMime, liveLanguage, record.fileName || 'live_recording.webm', allowDuplicate);
+      await incrementTranscriptionUsage(estimatedMinutes);
+
+      setModuleSelectionModal({
+        id: record.id,
+        transcript,
+        summary,
+        qualityScore,
+        estimatedMinutes,
+        isLive: true
+      });
+    } catch (e: any) {
+      const errorMsg = e?.message || 'Transcription service temporarily unavailable. Please try again or check connection.';
+      setLiveQueue(prev => prev.map(r => r.id === id ? { 
+        ...r, 
+        status: 'error', 
+        errorMessage: errorMsg 
+      } : r));
+    } finally {
+      activeProcessingIdsRef.current.delete(id);
+      setIsFinalizingLive(false);
+    }
+  };
+
   const [selectedProject, setSelectedProject] = useState<string>('General');
   const [activeDropdownId, setActiveDropdownId] = useState<string | null>(null);
   const [isGlobalDropdownOpen, setIsGlobalDropdownOpen] = useState(false);
 
   // AI Module Selection Modal State
+  const [duplicateModal, setDuplicateModal] = useState<{
+    isOpen: boolean;
+    matchType: DuplicateMatchType;
+    matchingRecord?: AudioToTextRecord;
+    candidateFileName: string;
+    pendingRecordId?: string;
+    sourceContext?: 'history' | 'queue_pending' | 'queue_processing' | 'batch_selection';
+  }>({
+    isOpen: false,
+    matchType: 'none',
+    candidateFileName: ''
+  });
+
   const [moduleSelectionModal, setModuleSelectionModal] = useState<{
     id: string;
     transcript: TranscriptSegment[];
@@ -456,7 +724,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
 
     setIsGeneratingRecap(true);
     try {
-      const project = projects.find(p => p.name === record.group || p.id === record.projectId);
+      const project = (record.projectId && record.projectId !== 'general') ? projects.find(p => p.id === record.projectId) : undefined;
       const recap = await generateSmartRecap(
         record.id,
         record.transcript,
@@ -489,7 +757,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
     if (!smartRecapRecord) return;
     setIsGeneratingRecap(true);
     try {
-      const project = projects.find(p => p.name === smartRecapRecord.group || p.id === smartRecapRecord.projectId);
+      const project = (smartRecapRecord.projectId && smartRecapRecord.projectId !== 'general') ? projects.find(p => p.id === smartRecapRecord.projectId) : undefined;
       const recap = await generateSmartRecap(
         smartRecapRecord.id,
         smartRecapRecord.transcript,
@@ -611,7 +879,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
     </div>
   );
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement> | React.DragEvent) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement> | React.DragEvent) => {
     let files: File[] = [];
     if ('files' in e.target && e.target.files) {
       files = Array.from(e.target.files) as File[];
@@ -621,7 +889,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
 
     if (files.length > 0) {
       
-    if (isGuest && files.length > 1) {
+      if (isGuest && files.length > 1) {
         setUsageError("Batch processing is available in Pro plans.");
         return;
       }
@@ -631,19 +899,46 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
         return;
       }
 
-      const newEntries = files.map(file => {
+      const newEntries: any[] = [];
+      let duplicateToWarn: {
+        file: File;
+        recordId: string;
+        matchedRecord: AudioToTextRecord;
+        matchType: DuplicateMatchType;
+        sourceContext?: 'history' | 'queue_pending' | 'queue_processing' | 'batch_selection';
+      } | null = null;
+
+      for (const file of files) {
         const isMp4 = file.type === 'video/mp4' || file.name.toLowerCase().endsWith('.mp4');
-        
-        return {
-          id: Math.random().toString(36).substr(2, 9),
+        let contentHash: string | undefined;
+        let hashingFailed = false;
+
+        if (!isMp4) {
+          try {
+            contentHash = await computeAudioContentHash(file);
+            if (!isValidSha256Hex(contentHash)) {
+              throw new Error("Invalid cryptographic fingerprint generated.");
+            }
+          } catch (hErr) {
+            console.error("Audio content hashing failed for upload (fail-closed):", hErr);
+            hashingFailed = true;
+          }
+        }
+
+        const newRecId = Math.random().toString(36).substr(2, 9);
+        const newRecord = {
+          id: newRecId,
+          userId: userProfile?.uid || (authStatus === AuthStatus.GUEST ? 'guest' : undefined),
           date: new Date().toLocaleString(),
           fileName: file.name,
           sourceType: 'recorded',
           originalAudioUrl: isMp4 ? undefined : URL.createObjectURL(file),
           transcript: [],
-          status: isMp4 ? 'error' : 'pending',
+          status: isMp4 ? 'error' : hashingFailed ? 'error' : 'pending',
           errorMessage: isMp4 
             ? "MP4 video files are not supported in this version. Please upload an audio file such as MP3 or WAV."
+            : hashingFailed
+            ? "Could not verify audio file fingerprint. The file may be corrupted or unreadable. Please retry verification."
             : null,
           readStatus: 'not-read',
           bookmarks: [],
@@ -651,28 +946,141 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
           ownerEmail: userProfile?.email || 'guest',
           collaborators: [],
           group: selectedProject,
-          _file: file
-        } as any;
-      });
+          _file: file,
+          contentHash,
+          fileSize: file.size
+        };
+
+        // Check duplicates against history, existing queue, and earlier entries in this batch
+        if (!isMp4 && !hashingFailed && contentHash) {
+          const dupCheck = checkAudioDuplicate(
+            { contentHash, fileName: file.name, fileSize: file.size, id: newRecId },
+            audioHistory || [],
+            userProfile?.uid,
+            authStatus,
+            [...recordedQueue, ...newEntries]
+          );
+
+          if (dupCheck.isDuplicate && dupCheck.matchingRecord) {
+            const isBatchDuplicate = newEntries.some(e => e.id === dupCheck.matchingRecord?.id);
+            const context: DuplicateMatchType = dupCheck.matchType;
+            
+            // Mark duplicate batch entry clearly in queue so user is aware
+            newRecord.status = 'error';
+            newRecord.errorMessage = isBatchDuplicate
+              ? `Duplicate file in batch: Identical audio content to "${dupCheck.matchingRecord.fileName}".`
+              : (dupCheck.message || `Duplicate audio detected: Matches "${dupCheck.matchingRecord.fileName}".`);
+
+            if (!duplicateToWarn) {
+              duplicateToWarn = {
+                file,
+                recordId: newRecId,
+                matchedRecord: dupCheck.matchingRecord,
+                matchType: context,
+                sourceContext: isBatchDuplicate ? 'batch_selection' : dupCheck.sourceContext
+              };
+            }
+          }
+        }
+
+        newEntries.push(newRecord);
+      }
+
       setRecordedQueue(prev => [...prev, ...newEntries]);
       setActiveTab('recorded');
+
+      if (duplicateToWarn) {
+        setDuplicateModal({
+          isOpen: true,
+          matchType: duplicateToWarn.matchType,
+          matchingRecord: duplicateToWarn.matchedRecord,
+          candidateFileName: duplicateToWarn.file.name,
+          pendingRecordId: duplicateToWarn.recordId,
+          sourceContext: duplicateToWarn.sourceContext
+        });
+      }
     }
   };
 
-  const processSingleRecord = async (id: string) => {
+  const processSingleRecord = async (id: string, allowDuplicate = false) => {
+    if (liveQueue.some(r => r.id === id)) {
+      return processLiveRecord(id, allowDuplicate);
+    }
+
     if (minutesUsage.isExceeded) {
       setShowUsageModal(true);
       return;
     }
 
+    // Prevent repeated clicks from initiating multiple concurrent transcription operations
+    if (activeProcessingIdsRef.current.has(id)) {
+      console.warn(`Record ${id} is already actively processing. Ignoring repeated click.`);
+      return;
+    }
+
     const record = recordedQueue.find(r => r.id === id);
-    if (!record || record.status !== 'pending') return;
+    if (!record || (record.status !== 'pending' && !allowDuplicate)) return;
+    if (record.status === 'processing') return;
 
     const file = (record as any)._file as File;
+    if (!file) return;
+
+    activeProcessingIdsRef.current.add(id);
+
+    try {
+      // Fail-closed cryptographic fingerprint verification
+      let hash = record.contentHash;
+      if (!hash || !isValidSha256Hex(hash)) {
+        try {
+          hash = await computeAudioContentHash(file);
+          if (!isValidSha256Hex(hash)) {
+            throw new Error("Invalid cryptographic fingerprint generated.");
+          }
+          setRecordedQueue(prev => prev.map(r => r.id === id ? { ...r, contentHash: hash } : r));
+        } catch (hErr: any) {
+          console.error("Audio content hashing failed for processSingleRecord (fail-closed):", hErr);
+          const errorMsg = "Could not verify audio file fingerprint. The file may be corrupted or unreadable. Please retry verification.";
+          setRecordedQueue(prev => prev.map(r => r.id === id ? {
+            ...r,
+            status: 'error',
+            errorMessage: errorMsg
+          } : r));
+          addNotification({
+            title: "Verification Failed",
+            message: errorMsg,
+            recordId: id,
+            type: 'audio'
+          });
+          return; // STOP! Never call transcribeAudio
+        }
+      }
+
+      // Check duplicates against history and active queue (pending and in-progress)
+      if (!allowDuplicate) {
+        const dupCheck = checkAudioDuplicate(
+          { contentHash: hash, fileName: record.fileName, fileSize: record.fileSize || file.size, id },
+          audioHistory || [],
+          userProfile?.uid,
+          authStatus,
+          recordedQueue
+        );
+
+        if (dupCheck.isDuplicate && dupCheck.matchingRecord) {
+          setDuplicateModal({
+            isOpen: true,
+            matchType: dupCheck.matchType,
+            matchingRecord: dupCheck.matchingRecord,
+            candidateFileName: record.fileName,
+            pendingRecordId: id,
+            sourceContext: dupCheck.sourceContext
+          });
+          return; // STOP!
+        }
+      }
     
-    // Simulate duration check (assuming 1MB ~ 1 minute for this prototype)
-    const estimatedMinutes = Math.ceil(file.size / (1024 * 1024));
-    
+      // Simulate duration check (assuming 1MB ~ 1 minute for this prototype)
+      const estimatedMinutes = Math.ceil(file.size / (1024 * 1024));
+      
       if (estimatedMinutes > PLAN_FEATURES[usageStats.plan].minutesPerFileLimit) {
         setUsageError(`Plan limit: ${PLAN_FEATURES[usageStats.plan].minutesPerFileLimit} minutes per file.`);
         return;
@@ -682,65 +1090,68 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
         return;
       }
 
-    const strategy = fileStrategies[id] || (authStatus === AuthStatus.GUEST ? 'original' : null);
-    if (!strategy) {
-      addNotification({
-        title: 'Validation Error',
-        message: 'Please select a target language for this asset.',
-        type: 'error'
-      });
-      return;
-    }
-    
-    // Update status to processing
-    setRecordedQueue(prev => prev.map(r => r.id === id ? { ...r, status: 'processing', processingStep: "Initializing intelligence module..." } : r));
-    
-    if (!checkTranscriptionLimit(estimatedMinutes)) {
-      setRecordedQueue(prev => prev.map(r => r.id === id ? { ...r, status: 'pending' } : r));
-      return;
-    }
+      const strategy = fileStrategies[id] || (authStatus === AuthStatus.GUEST ? 'original' : null);
+      if (!strategy) {
+        addNotification({
+          title: 'Validation Error',
+          message: 'Please select a target language for this asset.',
+          type: 'error'
+        });
+        return;
+      }
+      
+      // Update status to processing
+      setRecordedQueue(prev => prev.map(r => r.id === id ? { ...r, status: 'processing', processingStep: "Initializing intelligence module..." } : r));
+      
+      if (!checkTranscriptionLimit(estimatedMinutes)) {
+        setRecordedQueue(prev => prev.map(r => r.id === id ? { ...r, status: 'pending' } : r));
+        return;
+      }
 
-    try {
-      const reader = new FileReader();
-      const b64 = await new Promise<string>(res => {
-        reader.onload = () => res((reader.result as string).split(',')[1]);
-        reader.readAsDataURL(file);
-      });
+      try {
+        const reader = new FileReader();
+        const b64 = await new Promise<string>(res => {
+          reader.onload = () => res((reader.result as string).split(',')[1]);
+          reader.readAsDataURL(file);
+        });
 
-      // Update processing step
-      setRecordedQueue(prev => prev.map(r => r.id === id ? { ...r, status: 'processing', processingStep: "Analyzing audio stream..." } : r));
-      
-      // Artificial delay for better UX
-      await new Promise(res => setTimeout(res, 1500));
+        // Update processing step
+        setRecordedQueue(prev => prev.map(r => r.id === id ? { ...r, status: 'processing', processingStep: "Analyzing audio stream..." } : r));
+        
+        // Artificial delay for better UX
+        await new Promise(res => setTimeout(res, 1500));
 
-      setRecordedQueue(prev => prev.map(r => r.id === id ? { ...r, status: 'processing', processingStep: "Generating intelligence summary..." } : r));
-      
-      const { transcript, qualityScore, summary } = await transcribeAudio(b64, file.type, strategy, file.name);
-      await incrementTranscriptionUsage(estimatedMinutes);
-      
-      // Show module selection modal instead of auto-processing
-      setModuleSelectionModal({
-        id,
-        transcript,
-        summary,
-        qualityScore,
-        estimatedMinutes,
-        isLive: false
-      });
-    } catch (e: any) {
-      const errorMsg = e?.message || "Transcription service temporarily unavailable. Please try again or upload a smaller audio file.";
-      setRecordedQueue(prev => prev.map(r => r.id === id ? { 
-        ...r, 
-        status: 'error', 
-        errorMessage: errorMsg 
-      } : r));
-      
-      addNotification({
-        title: "Intelligence Failure",
-        message: errorMsg,
-        recordId: id,
-        type: 'audio'
-      });
+        setRecordedQueue(prev => prev.map(r => r.id === id ? { ...r, status: 'processing', processingStep: "Generating intelligence summary..." } : r));
+        
+        const { transcript, qualityScore, summary } = await transcribeAudio(b64, file.type, strategy, file.name, allowDuplicate);
+        await incrementTranscriptionUsage(estimatedMinutes);
+        
+        // Show module selection modal instead of auto-processing
+        setModuleSelectionModal({
+          id,
+          transcript,
+          summary,
+          qualityScore,
+          estimatedMinutes,
+          isLive: false
+        });
+      } catch (e: any) {
+        const errorMsg = e?.message || "Transcription service temporarily unavailable. Please try again or upload a smaller audio file.";
+        setRecordedQueue(prev => prev.map(r => r.id === id ? { 
+          ...r, 
+          status: 'error', 
+          errorMessage: errorMsg 
+        } : r));
+        
+        addNotification({
+          title: "Intelligence Failure",
+          message: errorMsg,
+          recordId: id,
+          type: 'audio'
+        });
+      }
+    } finally {
+      activeProcessingIdsRef.current.delete(id);
     }
   };
 
@@ -805,7 +1216,9 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
         meetingIntelligence: !isGuest && finalSelectedModules.includes('meeting') ? unifiedIntelligence?.meetingIntelligence : undefined,
         executionTracker: !isGuest && finalSelectedModules.includes('execution') ? unifiedIntelligence?.executionTracker : undefined,
         calendarReminders: !isGuest && finalSelectedModules.includes('reminders') ? unifiedIntelligence?.calendarReminders : undefined,
-        unifiedIntelligence: !isGuest && finalSelectedModules.length > 0 ? unifiedIntelligence : undefined
+        unifiedIntelligence: !isGuest && finalSelectedModules.length > 0 ? unifiedIntelligence : undefined,
+        contentHash: record.contentHash,
+        fileSize: record.fileSize
       };
 
       setter(prev => prev.map(r => r.id === id ? finalRecord : r));
@@ -828,6 +1241,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
 
   const removePendingRecord = (id: string) => {
     setRecordedQueue(prev => prev.filter(r => r.id !== id));
+    setLiveQueue(prev => prev.filter(r => r.id !== id));
     setFileStrategies(prev => {
       const next = { ...prev };
       delete next[id];
@@ -988,6 +1402,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
       <div className="space-y-6">
         <FirstValueActivation
           authStatus={authStatus}
+          existingRecords={audioHistory}
           userProfile={userProfile}
           usageStats={usageStats}
           onSaveRecord={(rec) => {
@@ -995,9 +1410,9 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
             // Also append to recorded queue if needed
             setRecordedQueue(prev => [rec, ...prev.filter(r => r.id !== rec.id)]);
           }}
-          onNavigateToHistory={() => {
+          onNavigateToHistory={(recordId?: string) => {
             if (onNavigateToHistory) {
-              onNavigateToHistory();
+              onNavigateToHistory(recordId);
             } else {
               setSubWorkflow('recorded');
             }
@@ -1554,7 +1969,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
                         recordingTitle={item.fileName}
                         originalAudioUrl={item.originalAudioUrl}
                         onPlay={onPlay}
-                        project={projects.find(p => p.name === item.group || p.id === item.projectId)}
+                        project={(item.projectId && item.projectId !== 'general') ? projects.find(p => p.id === item.projectId) : undefined}
                         userProfile={userProfile}
                         userOrgRole={userOrgRole}
                         authStatus={authStatus}
@@ -2157,18 +2572,37 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
                       <p className="text-sm font-black text-red-900 uppercase tracking-widest">Intelligence Error</p>
                       <p className="text-xs text-red-700 font-medium max-w-md">{item.errorMessage || "Critical system failure during analysis. Please retry upload."}</p>
                    </div>
-                   <button 
-                     onClick={() => {
-                       if (activeTab === 'recorded') {
-                         setRecordedQueue(prev => prev.filter(q => q.id !== item.id));
-                       } else {
-                         setLiveQueue(prev => prev.filter(q => q.id !== item.id));
-                       }
-                     }}
-                     className="text-[10px] font-black uppercase tracking-widest text-red-500 hover:underline"
-                   >
-                     Clear Error Asset
-                   </button>
+                   <div className="flex items-center space-x-4">
+                     {item._file && (
+                       <button
+                         type="button"
+                         onClick={() => {
+                           if (activeTab === 'recorded') {
+                             setRecordedQueue(prev => prev.map(q => q.id === item.id ? { ...q, status: 'pending', errorMessage: null } : q));
+                             processSingleRecord(item.id);
+                           } else {
+                             setLiveQueue(prev => prev.map(q => q.id === item.id ? { ...q, status: 'pending', errorMessage: null } : q));
+                             processLiveRecord(item.id);
+                           }
+                         }}
+                         className="px-4 py-2 bg-brand-primary text-white rounded-lg text-[10px] font-bold uppercase tracking-widest hover:brightness-110 transition-all cursor-pointer"
+                       >
+                         Retry Verification
+                       </button>
+                     )}
+                     <button 
+                       onClick={() => {
+                         if (activeTab === 'recorded') {
+                           setRecordedQueue(prev => prev.filter(q => q.id !== item.id));
+                         } else {
+                           setLiveQueue(prev => prev.filter(q => q.id !== item.id));
+                         }
+                       }}
+                       className="text-[10px] font-black uppercase tracking-widest text-red-500 hover:underline"
+                     >
+                       Clear Error Asset
+                     </button>
+                   </div>
                 </div>
               )}
             </div>
@@ -2391,6 +2825,35 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
         recordingTitle={smartRecapRecord?.fileName}
         isGenerating={isGeneratingRecap}
         onRegenerate={handleRegenerateRecap}
+      />
+
+      {/* Duplicate Audio Modal */}
+      <DuplicateAudioModal
+        isOpen={duplicateModal.isOpen}
+        matchType={duplicateModal.matchType}
+        matchingRecord={duplicateModal.matchingRecord}
+        candidateFileName={duplicateModal.candidateFileName}
+        sourceContext={duplicateModal.sourceContext}
+        onViewInHistory={(rec) => {
+          setDuplicateModal({ isOpen: false, matchType: 'none', candidateFileName: '' });
+          if (onNavigateToHistory) {
+            onNavigateToHistory(rec.id);
+          }
+        }}
+        onTranscribeAgain={() => {
+          const recId = duplicateModal.pendingRecordId;
+          setDuplicateModal({ isOpen: false, matchType: 'none', candidateFileName: '' });
+          if (recId) {
+            processSingleRecord(recId, true);
+          }
+        }}
+        onCancel={() => {
+          const recId = duplicateModal.pendingRecordId;
+          setDuplicateModal({ isOpen: false, matchType: 'none', candidateFileName: '' });
+          if (recId) {
+            removePendingRecord(recId);
+          }
+        }}
       />
     </div>
   );

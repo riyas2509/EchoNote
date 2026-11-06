@@ -179,6 +179,59 @@ const CustomMemberTaskTooltip = ({ active, payload }: any) => {
   );
 };
 
+export interface UpdateLastActiveResult {
+  success: boolean;
+  memberId: string;
+  isNotFound?: boolean;
+  error?: unknown;
+}
+
+/**
+ * Updates a project member's lastActive timestamp in Firestore using the canonical
+ * document ID format: `${userId}_${projectId}`.
+ *
+ * Missing membership documents are non-fatal (e.g. project owners/creators who
+ * do not have an explicit projectMembers document).
+ */
+export async function updateProjectMemberLastActive(
+  firestoreDb: any,
+  userId: string,
+  projectId: string,
+  deps: {
+    docFn?: typeof doc;
+    updateDocFn?: typeof updateDoc;
+  } = {}
+): Promise<UpdateLastActiveResult> {
+  const docFn = deps.docFn || doc;
+  const updateDocFn = deps.updateDocFn || updateDoc;
+
+  // Canonical composite document ID: ${userId}_${projectId}
+  const memberId = `${userId}_${projectId}`;
+  const memberRef = docFn(firestoreDb, 'projectMembers', memberId);
+
+  try {
+    await updateDocFn(memberRef, {
+      lastActive: new Date().toISOString()
+    });
+    return { success: true, memberId };
+  } catch (err: any) {
+    const isNotFound =
+      err?.code === 'not-found' ||
+      (typeof err?.message === 'string' && err.message.toLowerCase().includes('no document to update'));
+
+    if (!isNotFound && process.env.NODE_ENV !== 'production') {
+      console.warn(`[CollaborationDashboard] Unexpected error updating presence lastActive: ${err?.code || err?.message || 'unknown'}`);
+    }
+
+    return {
+      success: false,
+      memberId,
+      isNotFound,
+      error: err
+    };
+  }
+}
+
 export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
   projects,
   selectedProjectName,
@@ -374,16 +427,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
     if (isDemoProject || !userProfile || !activeProject?.id || activeProject.id === 'general') return;
 
     const updateLastActive = async () => {
-      try {
-        const memberId = `${activeProject.id}_${userProfile.uid}`;
-        const memberRef = doc(db, 'projectMembers', memberId);
-        
-        await updateDoc(memberRef, {
-          lastActive: new Date().toISOString()
-        });
-      } catch (err) {
-        // If fail, user might be owner and not have a projectMember doc yet, which is fine
-      }
+      await updateProjectMemberLastActive(db, userProfile.uid, activeProject.id);
     };
 
     updateLastActive();
@@ -722,14 +766,24 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
              r.group === activeProject.name
       );
 
-  // Apply permission restrictions: Member owns activity only, Viewer read-only, Owner full visibility
-  const filteredAudioRecords = userRole === 'owner' || userRole === 'viewer'
-    ? projectAudioRecords
-    : projectAudioRecords.filter(r => r.userId === userProfile?.uid);
+  // Apply permission restrictions: Owner/Admin/Viewer see all project records, Commenter owns activity only
+  const filteredAudioRecords =
+    userRole === 'owner' ||
+    userRole === 'admin' ||
+    userRole === 'viewer'
+      ? projectAudioRecords
+      : projectAudioRecords.filter(
+          r => r.userId === userProfile?.uid
+        );
 
-  const filteredTextRecords = userRole === 'owner' || userRole === 'viewer'
-    ? projectTextRecords
-    : projectTextRecords.filter(r => r.userId === userProfile?.uid);
+  const filteredTextRecords =
+    userRole === 'owner' ||
+    userRole === 'admin' ||
+    userRole === 'viewer'
+      ? projectTextRecords
+      : projectTextRecords.filter(
+          r => r.userId === userProfile?.uid
+        );
 
   const transcriptCount = filteredAudioRecords.length;
   const filesUploaded = filteredAudioRecords.length + filteredTextRecords.length;
@@ -2934,13 +2988,25 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
 
   // Remove member action
   const handleRemoveMember = async (memberUid: string, memberEmail: string, memberName: string) => {
-    if (userRole !== 'owner') {
-      toast.error("Only Project Owners can remove team members.");
+    if (userRole !== 'owner' && userRole !== 'admin') {
+      toast.error("Only Project Owners and Admins can remove team members.");
       return;
     }
 
     if (memberEmail === userProfile?.email) {
       toast.error("You cannot remove yourself. To leave, please manage subscriptions.");
+      return;
+    }
+
+    const targetMember = members.find(m => (m.uid && m.uid === memberUid) || (m.email && m.email.toLowerCase() === memberEmail.toLowerCase()));
+    const isTargetOwner = 
+      (targetMember?.role ? normalizeProjectRole(targetMember.role) : undefined) === 'owner' ||
+      targetMember?.role === 'owner' ||
+      (Boolean(activeProject?.userId) && memberUid === activeProject.userId) ||
+      (Boolean(activeProject?.ownerEmail) && memberEmail.toLowerCase() === activeProject.ownerEmail.toLowerCase());
+
+    if (isTargetOwner) {
+      toast.error("Project Owners cannot be removed.");
       return;
     }
 
@@ -6134,6 +6200,11 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                     const memberPendingCount = tasks.filter(t => t.assigneeEmail?.toLowerCase() === member.email?.toLowerCase() && t.status !== 'completed').length;
                     const memberCompletedCount = tasks.filter(t => t.assigneeEmail?.toLowerCase() === member.email?.toLowerCase() && t.status === 'completed').length;
                     const memberTotalCount = memberPendingCount + memberCompletedCount;
+                    const isTargetOwner = 
+                      (member.role ? normalizeProjectRole(member.role) : undefined) === 'owner' ||
+                      member.role === 'owner' ||
+                      (Boolean(activeProject?.userId) && member.uid === activeProject.userId) ||
+                      (Boolean(activeProject?.ownerEmail) && member.email?.toLowerCase() === activeProject.ownerEmail.toLowerCase());
 
                     return (
                       <div key={i} className="flex flex-col sm:flex-row sm:items-center justify-between p-4 bg-white hover:bg-slate-50 rounded-xl border border-slate-100 transition-colors gap-3">
@@ -6221,8 +6292,8 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                             <p className="text-[10px] text-slate-400 font-bold uppercase tracking-wide">Last Active</p>
                           </div>
                           
-                          {/* Owner can delete/remove member */}
-                          {userRole === 'owner' && (
+                          {/* Owner and Admin can remove non-owner members */}
+                          {(userRole === 'owner' || userRole === 'admin') && !isTargetOwner && (
                             <button 
                               onClick={() => handleRemoveMember(member.uid, member.email, member.displayName || member.email)}
                               className="p-1.5 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-50 transition-colors"

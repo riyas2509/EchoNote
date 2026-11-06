@@ -53,7 +53,7 @@ export class FirestoreRulesEngine {
     if (!fs.existsSync(resolvedPath)) {
       throw new Error(`firestore.rules file not found at ${resolvedPath}`);
     }
-    this.rulesContent = fs.readFileSync(resolvedPath, 'utf-8');
+    this.rulesContent = fs.readFileSync(resolvedPath, 'utf-8').replace(/\r\n/g, '\n');
     this.dbState = {
       documents: new Map()
     };

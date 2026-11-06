@@ -536,10 +536,10 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
         createdAt: new Date().toISOString()
       });
 
-      // 3. Update Project records with orgId in Firestore
+      // 3. Update Project records with canonical organizationId in Firestore
       for (const p of projects) {
         await updateDoc(doc(db, 'projects', p.id), {
-          orgId,
+          organizationId: orgId,
           status: 'active'
         });
       }

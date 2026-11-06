@@ -628,7 +628,6 @@ export async function runStep2_5VerificationSuite() {
     { path: "/api/ai/analyze-strategically", operation: "read" as const },
     { path: "/api/ai/decision-intelligence", operation: "read" as const },
     { path: "/api/ai/unified-meeting-intelligence", operation: "read" as const },
-    { path: "/api/ai/process-audio-transcription", operation: "write" as const },
     { path: "/api/ai/assistant-chat", operation: "read" as const },
     { path: "/api/convert-base64", operation: "read" as const },
     { path: "/api/convert-audio", operation: "read" as const }

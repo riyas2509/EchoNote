@@ -5,7 +5,8 @@ export const transcribeAudio = async (
   base64Data: string, 
   mimeType: string, 
   targetLanguage: 'original' | 'english' = 'english',
-  fileName?: string
+  fileName?: string,
+  allowDuplicate?: boolean
 ): Promise<{ transcript: TranscriptSegment[], qualityScore: number, summary: CallSummary }> => {
   if (!base64Data || base64Data.trim().length === 0) {
     throw new Error("No audio data provided for transcription.");
@@ -74,13 +75,17 @@ export const transcribeAudio = async (
       body: JSON.stringify({
         base64Data: processedBase64,
         mimeType: processedMimeType,
-        targetLanguage
+        targetLanguage,
+        allowDuplicate: Boolean(allowDuplicate)
       })
     });
 
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
-      throw new Error(errorData.error || 'The audio was processed, but transcription could not be completed. Please try again.');
+      const err: any = new Error(errorData.message || errorData.error || 'The audio was processed, but transcription could not be completed. Please try again.');
+      err.status = response.status;
+      err.code = errorData.error;
+      throw err;
     }
 
     return await response.json();

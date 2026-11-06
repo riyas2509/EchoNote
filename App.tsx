@@ -1,3 +1,11 @@
+import {
+  hydrateMissingSharedProjects,
+  LiveContextManager,
+  OwnerLease,
+  LeaseRegistry,
+  RefreshEpochManager,
+  attachProjectListenerWithLease
+} from './lib/sharedProjectHydrationService';
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { Routes, Route, useNavigate, useLocation, Navigate, Link } from 'react-router-dom';
 import Navigation from './components/Navigation';
@@ -54,6 +62,128 @@ const ScrollToTop = () => {
   }, [pathname]);
   return null;
 };
+
+export interface MergeVisibleProjectsParams {
+  personalProjects: Project[];
+  orgProjects?: Project[];
+  sharedProjects?: Project[];
+  sharedProjectMemberships: ProjectMember[];
+  isPlatformAdmin: boolean;
+  currentOrg: any | null;
+  userOrgRole: string | undefined;
+  orgTeams: Team[];
+  currentOrgMember: OrgMember | null;
+  currentUserId: string;
+}
+
+export function mergeVisibleProjects({
+  personalProjects,
+  orgProjects = [],
+  sharedProjects = [],
+  sharedProjectMemberships,
+  isPlatformAdmin,
+  currentOrg,
+  userOrgRole,
+  orgTeams,
+  currentOrgMember,
+  currentUserId,
+}: MergeVisibleProjectsParams): Project[] {
+  // Deduplicating map for candidate projects keyed by project.id
+  const candidateMap = new Map<string, Project>();
+
+  for (const p of personalProjects) {
+    if (p && p.id) {
+      candidateMap.set(p.id, p);
+    }
+  }
+
+  // SEC-04: Add authoritatively hydrated shared projects to candidate map
+  for (const p of sharedProjects) {
+    if (p && p.id && !candidateMap.has(p.id)) {
+      candidateMap.set(p.id, p);
+    }
+  }
+
+  const isOrgSupervisor = Boolean(
+    currentOrg?.id && (userOrgRole === 'owner' || userOrgRole === 'org_admin')
+  );
+
+  if (isOrgSupervisor) {
+    for (const p of orgProjects) {
+      if (p && p.id) {
+        if (candidateMap.has(p.id)) {
+          const existing = candidateMap.get(p.id)!;
+          candidateMap.set(p.id, {
+            ...existing,
+            ...p,
+            organizationId: p.organizationId || existing.organizationId || null,
+            members: (p.members && p.members.length > 0) ? p.members : existing.members,
+          });
+        } else {
+          candidateMap.set(p.id, p);
+        }
+      }
+    }
+  }
+
+  const allCandidates = Array.from(candidateMap.values());
+  let visibleProjects: Project[] = [];
+
+  if (isPlatformAdmin) {
+    visibleProjects = [...allCandidates];
+  } else if (currentOrg) {
+    const orgOwnerEmail = currentOrg.ownerEmail;
+    const orgTeamProjIds = new Set(orgTeams.flatMap(t => t.projectIds || []));
+
+    if (isOrgSupervisor) {
+      // Org Owners and Admins see all projects belonging to the org plus own personal projects
+      visibleProjects = allCandidates.filter(p =>
+        p.userId === currentUserId ||
+        (p.organizationId && p.organizationId === currentOrg.id) ||
+        (p.orgId && p.orgId === currentOrg.id) ||
+        p.ownerEmail === orgOwnerEmail ||
+        orgTeamProjIds.has(p.id) ||
+        sharedProjectMemberships.some(m => m.projectId === p.id)
+      );
+    } else if (userOrgRole === 'team_manager') {
+      // Team Managers see assigned projects, plus owned or shared projects
+      visibleProjects = allCandidates.filter(p =>
+        p.userId === currentUserId ||
+        orgTeamProjIds.has(p.id) ||
+        sharedProjectMemberships.some(m => m.projectId === p.id)
+      );
+    } else {
+      // Members and Viewers see projects assigned to their specific team, or owned, or explicitly shared
+      const userTeamId = currentOrgMember?.teamId;
+      const userTeams = userTeamId ? orgTeams.filter(t => t.id === userTeamId) : orgTeams;
+      const teamProjIds = new Set(userTeams.flatMap(t => t.projectIds || []));
+
+      visibleProjects = allCandidates.filter(p =>
+        p.userId === currentUserId ||
+        teamProjIds.has(p.id) ||
+        sharedProjectMemberships.some(m => m.projectId === p.id)
+      );
+    }
+  } else {
+    // Personal scope: owned + shared
+    visibleProjects = allCandidates.filter(p =>
+      p.userId === currentUserId ||
+      sharedProjectMemberships.some(m => m.projectId === p.id)
+    );
+  }
+
+  // Add authoritatively hydrated shared projects if not already present
+  sharedProjectMemberships.forEach(membership => {
+    if (!visibleProjects.find(p => p.id === membership.projectId)) {
+      const originalProj = candidateMap.get(membership.projectId);
+      if (originalProj) {
+        visibleProjects.push(originalProj);
+      }
+    }
+  });
+
+  return visibleProjects;
+}
 
 const App: React.FC = () => {
   useDocumentSeo();
@@ -115,6 +245,7 @@ const App: React.FC = () => {
       if (user && profile) {
         setAuthStatus(AuthStatus.LOGGED_IN);
         setUserProfile(profile);
+        LiveContextManager.transitionAuth({ uid: user.uid }, isPlatformAdmin);
 
         const rememberMe = localStorage.getItem('echonote_remember_me') === 'true';
         if (rememberMe) {
@@ -143,11 +274,12 @@ const App: React.FC = () => {
         if (!user) {
           setAuthStatus(AuthStatus.GUEST);
           setUserProfile(undefined);
+          LiveContextManager.transitionAuth(null, false);
           localStorage.removeItem('remembered_user');
         }
       }
     }
-  }, [user, profile, isAuthReady, location.pathname, navigate]);
+  }, [user, profile, isAuthReady, isPlatformAdmin, location.pathname, navigate]);
 
   const [currentTab, setCurrentTab] = useState<AppWorkflow>(AppWorkflow.HOME);
   const [selectedGroupFilter, setSelectedGroupFilter] = useState<string | null>(null);
@@ -523,6 +655,16 @@ const App: React.FC = () => {
     if (authStatus === AuthStatus.LOGGED_IN && user) {
       setLoadingArchive(true);
 
+      // SEC-04 Step 2B.1: Synchronize LiveContextManager with current authenticated session & organization
+      LiveContextManager.transitionAuth({ uid: user.uid }, isPlatformAdmin);
+      if (currentOrg?.id) {
+        LiveContextManager.transitionOrganization(currentOrg.id, userOrgRole);
+      }
+
+      // Dedicated OwnerLease for App-level real-time subscriptions
+      const appLease = new OwnerLease();
+      LeaseRegistry.registerLease(appLease);
+
       const audioQuery = query(
         collection(db, 'recordings'),
         where('userId', '==', user.uid),
@@ -562,81 +704,40 @@ const App: React.FC = () => {
         where('userId', '==', user.uid)
       );
 
-      let allProjectsList: Project[] = [];
+      let personalProjectsList: Project[] = [];
+      let orgProjectsList: Project[] = [];
+      let sharedProjectsList: Project[] = [];
+      const sharedProjectsMap = new Map<string, Project>();
       let sharedProjectMemberships: ProjectMember[] = [];
 
       const updateMergedProjects = () => {
-        let visibleProjects: Project[] = [];
-
-        if (isPlatformAdmin) {
-          visibleProjects = [...allProjectsList];
-        } else if (currentOrg) {
-          const orgOwnerEmail = currentOrg.ownerEmail;
-          const orgTeamProjIds = new Set(orgTeams.flatMap(t => t.projectIds || []));
-
-          if (userOrgRole === 'owner' || userOrgRole === 'org_admin') {
-            // Org Owners and Admins see all projects belonging to the org
-            visibleProjects = allProjectsList.filter(p =>
-              p.userId === user.uid ||
-              p.ownerEmail === orgOwnerEmail ||
-              orgTeamProjIds.has(p.id)
-            );
-          } else if (userOrgRole === 'team_manager') {
-            // Team Managers see assigned projects, plus owned or shared projects
-            visibleProjects = allProjectsList.filter(p =>
-              p.userId === user.uid ||
-              orgTeamProjIds.has(p.id) ||
-              sharedProjectMemberships.some(m => m.projectId === p.id)
-            );
-          } else {
-            // Members and Viewers see projects assigned to their specific team, or owned, or explicitly shared
-            const userTeamId = currentOrgMember?.teamId;
-            const userTeams = userTeamId ? orgTeams.filter(t => t.id === userTeamId) : orgTeams;
-            const teamProjIds = new Set(userTeams.flatMap(t => t.projectIds || []));
-
-            visibleProjects = allProjectsList.filter(p =>
-              p.userId === user.uid ||
-              teamProjIds.has(p.id) ||
-              sharedProjectMemberships.some(m => m.projectId === p.id)
-            );
-          }
-        } else {
-          // Personal scope: owned + shared
-          visibleProjects = allProjectsList.filter(p =>
-            p.userId === user.uid ||
-            sharedProjectMemberships.some(m => m.projectId === p.id)
-          );
-        }
-
-        // Add shared projects if not already present
-        sharedProjectMemberships.forEach(membership => {
-          if (!visibleProjects.find(p => p.id === membership.projectId)) {
-            const originalProj = allProjectsList.find(p => p.id === membership.projectId);
-            visibleProjects.push(originalProj || {
-              id: membership.projectId,
-              name: (membership as any).projectName || 'Shared Project',
-              userId: 'shared',
-              ownerEmail: 'Team',
-              members: [],
-              createdAt: membership.joinedAt
-            });
-          }
+        const visible = mergeVisibleProjects({
+          personalProjects: personalProjectsList,
+          orgProjects: orgProjectsList,
+          sharedProjects: sharedProjectsList,
+          sharedProjectMemberships,
+          isPlatformAdmin,
+          currentOrg,
+          userOrgRole,
+          orgTeams,
+          currentOrgMember,
+          currentUserId: user.uid,
         });
 
         // Ensure General project is always present or created
-        const hasGeneral = visibleProjects.some(p => p.name.toLowerCase() === 'general');
-        if (!hasGeneral && visibleProjects.length > 0) {
+        const hasGeneral = visible.some(p => p.name.toLowerCase() === 'general');
+        if (!hasGeneral && visible.length > 0) {
           // Keep General at the top if possible
         }
 
-        setProjects(visibleProjects);
+        setProjects(visible);
       };
 
-      const unsubscribeAllProjects = onSnapshot(allProjectsQuery, (snapshot) => {
-        allProjectsList = snapshot.docs.map(doc => doc.data() as Project);
+      const unsubscribePersonal = onSnapshot(allProjectsQuery, (snapshot) => {
+        personalProjectsList = snapshot.docs.map(doc => doc.data() as Project);
         updateMergedProjects();
 
-        const hasGeneral = allProjectsList.some(p => p.name.toLowerCase() === 'general');
+        const hasGeneral = personalProjectsList.some(p => p.name.toLowerCase() === 'general');
         if (!hasGeneral) {
           addGroup('General').catch(err => console.error("Auto-create General failed", err));
         }
@@ -644,9 +745,99 @@ const App: React.FC = () => {
         handleFirestoreError(error, OperationType.LIST, 'projects', false);
       });
 
-      const unsubscribeShared = onSnapshot(sharedProjectsQuery, (snapshot) => {
+      // SEC-03: Organization-scoped project listener for verified organization supervisors
+      const isOrgSupervisor = Boolean(
+        currentOrg?.id && (userOrgRole === 'owner' || userOrgRole === 'org_admin')
+      );
+
+      let unsubscribeOrg: (() => void) | null = null;
+      if (isOrgSupervisor && !isPlatformAdmin) {
+        const orgProjectsQuery = query(
+          collection(db, 'projects'),
+          where('organizationId', '==', currentOrg.id)
+        );
+        unsubscribeOrg = onSnapshot(orgProjectsQuery, (snapshot) => {
+          orgProjectsList = snapshot.docs.map(doc => doc.data() as Project);
+          updateMergedProjects();
+        }, (error) => {
+          handleFirestoreError(error, OperationType.LIST, 'projects', false);
+        });
+      }
+
+      const unsubscribeShared = onSnapshot(sharedProjectsQuery, async (snapshot) => {
         sharedProjectMemberships = snapshot.docs.map(doc => doc.data() as ProjectMember);
         updateMergedProjects();
+
+        // SEC-04: Authoritatively hydrate missing shared project documents
+        try {
+          const membershipRecords = sharedProjectMemberships.map(m => ({
+            projectId: m.projectId,
+            role: (m.role as any) || 'viewer',
+            joinedAt: m.joinedAt || new Date().toISOString()
+          }));
+          LiveContextManager.transitionMemberships(membershipRecords, 'READY');
+
+          const token = LiveContextManager.issueToken();
+          if (token) {
+            const missingIds = sharedProjectMemberships
+              .map(m => m.projectId)
+              .filter(id => !personalProjectsList.some(p => p.id === id) && !orgProjectsList.some(p => p.id === id));
+
+            // Clean up subscriptions for revoked memberships
+            const currentMembershipIds = new Set(sharedProjectMemberships.map(m => m.projectId));
+            for (const existingId of Array.from(sharedProjectsMap.keys())) {
+              if (!currentMembershipIds.has(existingId)) {
+                sharedProjectsMap.delete(existingId);
+                const activeGen = appLease.getOrCreateGenRecord(existingId).activeGeneration;
+                if (activeGen !== null) {
+                  appLease.unregisterActive(existingId, activeGen);
+                }
+              }
+            }
+
+            if (missingIds.length > 0) {
+              const hydratedMap = await hydrateMissingSharedProjects(missingIds, token, db);
+              hydratedMap.forEach((p, pId) => {
+                sharedProjectsMap.set(pId, p);
+              });
+              sharedProjectsList = Array.from(sharedProjectsMap.values());
+              updateMergedProjects();
+
+              // Attach lease-managed real-time listener for each hydrated shared project
+              missingIds.forEach(projectId => {
+                const generation = appLease.issueNextGeneration(projectId);
+                if (generation !== null) {
+                  const epoch = RefreshEpochManager.getCurrentEpoch(projectId);
+                  attachProjectListenerWithLease(
+                    appLease,
+                    projectId,
+                    generation,
+                    epoch,
+                    token,
+                    db,
+                    {
+                      onProjectUpdated: (updatedProject) => {
+                        sharedProjectsMap.set(updatedProject.id, updatedProject);
+                        sharedProjectsList = Array.from(sharedProjectsMap.values());
+                        updateMergedProjects();
+                      },
+                      onRevoked: (_reason) => {
+                        sharedProjectsMap.delete(projectId);
+                        sharedProjectsList = Array.from(sharedProjectsMap.values());
+                        updateMergedProjects();
+                      },
+                      onCorrupted: (reason) => {
+                        console.warn(`[SEC-04] Corrupted project ${projectId}:`, reason);
+                      }
+                    }
+                  );
+                }
+              });
+            }
+          }
+        } catch (hydrateErr) {
+          console.error('[SEC-04] Failed to hydrate shared projects:', hydrateErr);
+        }
       }, (error) => {
         handleFirestoreError(error, OperationType.LIST, 'projectMembers', false);
       });
@@ -690,11 +881,16 @@ const App: React.FC = () => {
       return () => {
         unsubscribeAudio();
         unsubscribeText();
-        unsubscribeAllProjects();
+        unsubscribePersonal();
+        if (unsubscribeOrg) {
+          unsubscribeOrg();
+        }
         unsubscribeShared();
         unsubscribeNotifications();
+        appLease.destroy();
       };
     } else {
+      LiveContextManager.transitionAuth(null, false);
       setAudioHistory([]);
       setTextHistory([]);
       setProjects([{
@@ -705,7 +901,7 @@ const App: React.FC = () => {
       }]);
       setLoadingArchive(false);
     }
-  }, [authStatus, user, userOrgRole, currentOrg, orgTeams, currentOrgMember]);
+  }, [authStatus, user, userOrgRole, currentOrg, orgTeams, currentOrgMember, isPlatformAdmin]);
 
   // Real-time Organization, Teams, and Role tracking
   useEffect(() => {
@@ -993,6 +1189,12 @@ const App: React.FC = () => {
     setUserProfile(profile);
     setCurrentTab(AppWorkflow.HOME);
 
+    if (status === AuthStatus.LOGGED_IN && user) {
+      LiveContextManager.transitionAuth({ uid: user.uid }, isPlatformAdmin);
+    } else if (status === AuthStatus.GUEST || status === AuthStatus.UNAUTHENTICATED) {
+      LiveContextManager.transitionAuth(null, false);
+    }
+
     if (status === AuthStatus.GUEST) {
       localStorage.setItem('guest', 'true');
       setUsageStats({
@@ -1029,6 +1231,7 @@ const App: React.FC = () => {
     if (auth) {
       await auth.signOut();
     }
+    LiveContextManager.transitionAuth(null, false);
     localStorage.removeItem('guest');
     setAuthStatus(AuthStatus.UNAUTHENTICATED);
     setUserProfile(undefined);
@@ -1054,15 +1257,17 @@ const App: React.FC = () => {
   };
 
   const logProjectActivity = useCallback(async (
-    projectId: string,
+    projectId: string | undefined | null,
     actionType: ProjectActivity['actionType'],
     description: string,
     metadata?: any
   ) => {
     if (authStatus !== AuthStatus.LOGGED_IN || !user) return;
+    // Step 4O-R5: Skip project activity logging when no genuine project ID exists
+    if (!projectId || projectId === 'general') return;
     try {
       await addDoc(collection(db, 'projectActivities'), {
-        projectId: projectId || 'general',
+        projectId,
         userId: user.uid,
         userEmail: user.email || '',
         userName: userProfile?.displayName || user.displayName || user.email?.split('@')[0] || 'Member',
@@ -1089,7 +1294,10 @@ const App: React.FC = () => {
 
     if (authStatus === AuthStatus.LOGGED_IN && user) {
       const groupName = record.group || 'General';
-      const project = projects.find(p => p.name.toLowerCase() === groupName.toLowerCase());
+      // SEC-04 Step 2B.1: Preserve valid explicit projectId; never silently infer from group name
+      const explicitProjectId = (record.projectId && typeof record.projectId === 'string' && record.projectId.trim() && record.projectId.trim() !== 'general')
+        ? record.projectId.trim()
+        : null;
 
       // Extract transcript text and speakers for easier access in archive
       const transcriptText = record.transcript.map(s => s.text).join(' ');
@@ -1100,12 +1308,14 @@ const App: React.FC = () => {
         ...record,
         userId: user.uid,
         group: groupName,
-        projectId: project?.id || null,
+        projectId: explicitProjectId,
         storagePath: record.storagePath || `recordings/${user.uid}/${record.id}/${record.fileName || 'audio.webm'}`,
         createdAt: serverTimestamp(),
         transcriptText,
         speakers,
         status: 'completed',
+        contentHash: record.contentHash || null,
+        fileSize: record.fileSize || null,
         // Ensure only selected modules are saved
         summary: record.selectedModules?.includes('summary') ? record.summary : null,
         strategicAnalysis: record.selectedModules?.includes('strategy') ? record.strategicAnalysis : null,
@@ -1124,12 +1334,14 @@ const App: React.FC = () => {
           ...prev.filter(item => item.id !== record.id)
         ]);
 
-        const uName = userProfile?.displayName || user.displayName || user.email?.split('@')[0] || 'Someone';
-        await logProjectActivity(
-          project?.id || 'general',
-          'upload_file',
-          `${uName} uploaded recording "${record.fileName || 'Audio'}"`
-        );
+        if (explicitProjectId) {
+          const uName = userProfile?.displayName || user.displayName || user.email?.split('@')[0] || 'Someone';
+          await logProjectActivity(
+            explicitProjectId,
+            'upload_file',
+            `${uName} uploaded recording "${record.fileName || 'Audio'}"`
+          );
+        }
 
         if (currentOrg) {
           await logAction(currentOrg.id, {
@@ -1151,12 +1363,15 @@ const App: React.FC = () => {
     console.log("💾 Saving synthesis record to archive...", record.id);
     if (authStatus === AuthStatus.LOGGED_IN && user) {
       const groupName = record.group || 'General';
-      const project = projects.find(p => p.name.toLowerCase() === groupName.toLowerCase());
+      // SEC-04 Step 2B.1: Preserve valid explicit projectId; never silently infer from group name
+      const explicitProjectId = (record.projectId && typeof record.projectId === 'string' && record.projectId.trim() && record.projectId.trim() !== 'general')
+        ? record.projectId.trim()
+        : null;
       const recordWithUid = sanitize({
         ...record,
         userId: user.uid,
         group: groupName,
-        projectId: project?.id || null,
+        projectId: explicitProjectId,
         storagePath: record.storagePath || `recordings/${user.uid}/${record.id}/synthesis_${record.id}.mp3`,
         createdAt: serverTimestamp()
       });
@@ -1164,12 +1379,14 @@ const App: React.FC = () => {
         await setDoc(doc(db, 'transcriptions', record.id), recordWithUid);
         console.log("✅ Synthesis record saved successfully to Firestore");
 
-        const uName = userProfile?.displayName || user.displayName || user.email?.split('@')[0] || 'Someone';
-        await logProjectActivity(
-          project?.id || 'general',
-          'upload_file',
-          `${uName} synthesized audio file "${record.fullText.slice(0, 30)}..."`
-        );
+        if (explicitProjectId) {
+          const uName = userProfile?.displayName || user.displayName || user.email?.split('@')[0] || 'Someone';
+          await logProjectActivity(
+            explicitProjectId,
+            'upload_file',
+            `${uName} synthesized audio file "${record.fullText.slice(0, 30)}..."`
+          );
+        }
       } catch (error) {
         console.error("❌ Failed to save synthesis record:", error);
         handleFirestoreError(error, OperationType.WRITE, `transcriptions/${record.id}`);
@@ -1191,17 +1408,20 @@ const App: React.FC = () => {
 
     if (authStatus === AuthStatus.LOGGED_IN && user) {
       try {
-        const project = projects.find(p => p.name.toLowerCase() === (updated.group || 'General').toLowerCase());
+        // SEC-04 Step 2B.1: Preserve valid explicit projectId; do not overwrite with group-name match
+        const explicitProjectId = (updated.projectId && typeof updated.projectId === 'string' && updated.projectId.trim() && updated.projectId.trim() !== 'general')
+          ? updated.projectId.trim()
+          : null;
         const dataToUpdate = {
           ...updated,
-          projectId: project?.id || null
+          projectId: explicitProjectId
         };
         await updateDoc(doc(db, 'recordings', updated.id), sanitize(dataToUpdate) as any);
 
-        if (newBookmarksCount > oldBookmarksCount) {
+        if (explicitProjectId && newBookmarksCount > oldBookmarksCount) {
           const uName = userProfile?.displayName || user.displayName || user.email?.split('@')[0] || 'Someone';
           await logProjectActivity(
-            project?.id || 'general',
+            explicitProjectId,
             'create_bookmark',
             `${uName} bookmarked recording "${updated.fileName || 'Audio'}"`
           );
@@ -1220,10 +1440,13 @@ const App: React.FC = () => {
 
     if (authStatus === AuthStatus.LOGGED_IN && user) {
       try {
-        const project = projects.find(p => p.name.toLowerCase() === (updated.group || 'General').toLowerCase());
+        // SEC-04 Step 2B.1: Preserve valid explicit projectId; do not overwrite with group-name match
+        const explicitProjectId = (updated.projectId && typeof updated.projectId === 'string' && updated.projectId.trim() && updated.projectId.trim() !== 'general')
+          ? updated.projectId.trim()
+          : null;
         const dataToUpdate = {
           ...updated,
-          projectId: project?.id || null
+          projectId: explicitProjectId
         };
         await updateDoc(doc(db, 'transcriptions', updated.id), sanitize(dataToUpdate) as any);
       } catch (error) {
@@ -1268,17 +1491,21 @@ const App: React.FC = () => {
           }
         });
         if (!res.ok) {
-          // Fallback to client Firestore deletion
-          await deleteDoc(doc(db, 'recordings', id));
-          await deleteDoc(doc(db, 'transcriptions', id));
+          const errData = await res.json().catch(() => ({}));
+          const errMsg = errData.message || (res.status === 403 ? "You do not have permission to delete this recording." : "Failed to permanently delete recording.");
+          addNotification({
+            title: 'Delete Failed',
+            message: errMsg,
+            type: 'error'
+          });
+          return;
         }
-      } catch (error) {
-        try {
-          await deleteDoc(doc(db, 'recordings', id));
-          await deleteDoc(doc(db, 'transcriptions', id));
-        } catch (innerErr) {
-          handleFirestoreError(innerErr, OperationType.DELETE, `recordings/${id}`);
-        }
+      } catch (error: any) {
+        addNotification({
+          title: 'Delete Failed',
+          message: error?.message || 'Failed to permanently delete recording due to a network or server error.',
+          type: 'error'
+        });
       }
     } else if (authStatus === AuthStatus.GUEST) {
       setAudioHistory(prev => prev.filter(r => r.id !== id));
@@ -1409,6 +1636,7 @@ const App: React.FC = () => {
         ownerEmail: user?.email || 'guest',
         ownerName: userProfile?.displayName || userProfile?.name || user?.displayName || user?.email?.split('@')[0] || 'User',
         isDefault,
+        organizationId: currentOrg?.id || null,
         members: [],
         createdAt: new Date().toISOString()
       };
@@ -1698,7 +1926,8 @@ const App: React.FC = () => {
             incrementThinkingUsage={incrementThinkingUsage}
             incrementTranscriptionUsage={incrementTranscriptionUsage}
             userOrgRole={userOrgRole}
-            onNavigateToHistory={() => setCurrentTab(AppWorkflow.HISTORY)}
+            onNavigateToHistory={(recordId?: string) => (recordId && setSelectedRecordId(recordId), setCurrentTab(AppWorkflow.HISTORY))}
+            audioHistory={audioHistory}
           />
         );
       case AppWorkflow.TEXT_TO_AUDIO:

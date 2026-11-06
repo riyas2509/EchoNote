@@ -607,7 +607,7 @@ export async function resolveProjectAccess(
       }
     }
 
-    const projectOrgId = projectData.orgId || projectData.organizationId || null;
+    const projectOrgId = projectData.organizationId || projectData.orgId || null;
     const isDirectCreator = projectData.userId === userId;
 
     // 2. Platform Administrator Operational Override

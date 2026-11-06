@@ -384,10 +384,15 @@ export interface Comment {
 export interface Project {
   id: string;
   name: string;
+  description?: string;
   userId: string;
   ownerEmail?: string;
   ownerName?: string;
   isDefault?: boolean;
+  /** Canonical organization identifier for enterprise workspace projects */
+  organizationId?: string | null;
+  /** @deprecated Legacy organization identifier retained for backward compatibility */
+  orgId?: string | null;
   members: ProjectMember[];
   createdAt: string;
 }
@@ -549,6 +554,8 @@ export interface AudioToTextRecord {
   };
   deletedAt?: string; // ISO string when moved to trash
   _file?: Blob | File;
+  contentHash?: string;
+  fileSize?: number;
 }
 
 export interface TextToAudioRecord {

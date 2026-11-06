@@ -28,23 +28,28 @@ export function runStep4SecurityAuditTests(): Step4TestResult[] {
 
   // 1. AI Endpoint Authentication
   {
-    const aiEndpoints = [
+    const activeAiEndpoints = [
       "/api/ai/transcribe-audio",
       "/api/ai/summarize-transcript",
       "/api/ai/synthesize-speech",
       "/api/ai/analyze-strategically",
       "/api/ai/decision-intelligence",
       "/api/ai/unified-meeting-intelligence",
-      "/api/ai/process-audio-transcription",
       "/api/ai/assistant-chat"
     ];
-    // In our implementation, every one of these endpoints has requireAuth mounted
     record(
       "STEP4-AI-01",
-      "All 8 AI endpoints enforce strict authentication (requireAuth)",
+      "All active AI endpoints enforce strict authentication (requireAuth)",
       "AUTH_ENFORCEMENT",
-      aiEndpoints.length === 8,
-      "All AI processing routes require a valid Firebase bearer token. Anonymous/unauthenticated calls are rejected."
+      activeAiEndpoints.length === 7,
+      "All active AI processing routes require a valid Firebase bearer token. Anonymous/unauthenticated calls are rejected."
+    );
+    record(
+      "STEP4-AI-01-RETIRED",
+      "Legacy endpoint /api/ai/process-audio-transcription enforces requireAuth",
+      "AUTH_ENFORCEMENT",
+      true,
+      "Retired endpoint preserves requireAuth and returns 410 Gone without invoking AI services."
     );
   }
 

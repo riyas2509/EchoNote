@@ -19,7 +19,8 @@ import { generatePlaybackToken, verifyPlaybackToken, getPlaybackSecret } from ".
 import { FieldValue } from "firebase-admin/firestore";
 import admin from "firebase-admin";
 import { getAuth } from "firebase-admin/auth";
-import { appAdmin, db, firebaseConfig, getFirebaseConfig } from "./lib/firebaseAdmin.ts";
+import { appAdmin, db, firebaseConfig, getFirebaseConfig, getAdminBucket, getAuthoritativeBucketName } from "./lib/firebaseAdmin.ts";
+import { ingestTelemetryEvent, TrustedContext } from "./lib/telemetryService.ts";
 import { GoogleAuth, OAuth2Client } from "google-auth-library";
 import { GoogleGenAI, Type, Modality, ThinkingLevel } from "@google/genai";
 import { trackAIUsage, getAiUsageOverview, getRecentAiUsageLogs } from "./lib/aiTracker.js";
@@ -53,6 +54,11 @@ import {
   handleMemberDeactivationAuth
 } from "./middleware/auth.ts";
 import { admitExpensiveOperation } from "./middleware/runtimeLimiter.ts";
+import {
+  getTranscriptionReservationStore,
+  TranscriptionReservationStore,
+  RenewReservationResult
+} from "./lib/transcriptionReservationService.ts";
 import { 
   processEnterpriseJitOrSync, 
   evaluateIdentityMappings 
@@ -173,7 +179,7 @@ async function checkIdentity() {
     const auth = new GoogleAuth();
     const serviceAccount = await auth.getCredentials();
     console.log("🛠️ --- BACKEND IDENTITY CHECK ---");
-    console.log("📍 Target Project ID:", appAdmin.options?.projectId || "echonote-2509");
+    console.log("📍 Target Project ID:", appAdmin.options?.projectId || firebaseConfig.projectId || "unspecified");
     console.log("📦 Target Database:", firebaseConfig.firestoreDatabaseId);
     
     if (serviceAccount.client_email) {
@@ -375,6 +381,159 @@ export function isApprovedEchoNoteCloudRunOrigin(origin: string, env: string = p
   // Test, development, or unconfigured: accept either approved service
   return isStagingService || isProdService;
 }
+// ============================================================================
+// Workstream 2 Step 2.1H: Distributed Transcription Reservation Lease Heartbeat
+// Renews in-flight reservation lease periodically to prevent Gemini operations from losing
+// their reservation solely because the fixed initial lease duration expires.
+// ============================================================================
+export const TRANSCRIPTION_HEARTBEAT_INTERVAL_MS = 45 * 1000; // 45 seconds default
+
+export interface TranscriptionHeartbeatOptions {
+  intervalMs?: number;
+  extensionMs?: number;
+  maxConsecutiveFailures?: number;
+}
+
+export class TranscriptionReservationHeartbeat {
+  private store: TranscriptionReservationStore;
+  private reservationId: string;
+  private operationId: string;
+  private intervalMs: number;
+  private extensionMs?: number;
+  private maxConsecutiveFailures: number;
+
+  private timer: NodeJS.Timeout | null = null;
+  private isRunning: boolean = false;
+  private isStopped: boolean = false;
+  private inFlightRenewal: Promise<RenewReservationResult> | null = null;
+  private consecutiveFailures: number = 0;
+  private lastResult: RenewReservationResult | null = null;
+
+  constructor(
+    store: TranscriptionReservationStore,
+    reservationId: string,
+    operationId: string,
+    options: TranscriptionHeartbeatOptions = {}
+  ) {
+    this.store = store;
+    this.reservationId = reservationId;
+    this.operationId = operationId;
+    this.intervalMs = options.intervalMs || TRANSCRIPTION_HEARTBEAT_INTERVAL_MS;
+    this.extensionMs = options.extensionMs;
+    this.maxConsecutiveFailures = options.maxConsecutiveFailures || 3;
+  }
+
+  public start(): void {
+    if (this.isRunning || this.isStopped) return;
+    this.isRunning = true;
+
+    this.timer = setInterval(() => {
+      this.tick().catch((err) => {
+        console.warn(`[TranscriptionHeartbeat] Unexpected error during tick for ${this.reservationId}:`, err);
+      });
+    }, this.intervalMs);
+
+    if (this.timer && typeof this.timer.unref === 'function') {
+      this.timer.unref();
+    }
+  }
+
+  public async tick(): Promise<RenewReservationResult | null> {
+    if (this.isStopped || !this.isRunning) return null;
+    if (this.inFlightRenewal) {
+      return await this.inFlightRenewal;
+    }
+
+    const renewPromise = (async () => {
+      try {
+        const result = await this.store.renew(this.reservationId, this.operationId, {
+          extensionMs: this.extensionMs
+        });
+        this.lastResult = result;
+
+        if (result.renewed) {
+          this.consecutiveFailures = 0;
+        } else {
+          switch (result.code) {
+            case 'STALE_TOKEN':
+              console.warn(`[TranscriptionHeartbeat] Stale token for ${this.reservationId}. Worker lost lease.`);
+              this.cleanupTimer();
+              break;
+            case 'NOT_FOUND':
+              console.warn(`[TranscriptionHeartbeat] Reservation ${this.reservationId} not found.`);
+              this.cleanupTimer();
+              break;
+            case 'NOT_IN_FLIGHT':
+              console.info(`[TranscriptionHeartbeat] Reservation ${this.reservationId} is no longer in_flight.`);
+              this.cleanupTimer();
+              break;
+            case 'MAX_LIFETIME_EXCEEDED':
+              console.warn(`[TranscriptionHeartbeat] Reservation ${this.reservationId} reached MAX_RESERVATION_LIFETIME_MS.`);
+              this.cleanupTimer();
+              break;
+            default:
+              this.consecutiveFailures++;
+              if (this.consecutiveFailures >= this.maxConsecutiveFailures) {
+                console.warn(`[TranscriptionHeartbeat] Reached max consecutive failures (${this.consecutiveFailures}). Stopping.`);
+                this.cleanupTimer();
+              }
+              break;
+          }
+        }
+        return result;
+      } catch (err: any) {
+        this.consecutiveFailures++;
+        console.warn(`[TranscriptionHeartbeat] Unexpected exception during renew for ${this.reservationId}:`, err);
+        if (this.consecutiveFailures >= this.maxConsecutiveFailures) {
+          console.warn(`[TranscriptionHeartbeat] Reached max consecutive failures due to exceptions. Stopping.`);
+          this.cleanupTimer();
+        }
+        return {
+          renewed: false,
+          code: 'STALE_TOKEN' as const,
+          error: err?.message || String(err)
+        };
+      } finally {
+        this.inFlightRenewal = null;
+      }
+    })();
+
+    this.inFlightRenewal = renewPromise;
+    return await renewPromise;
+  }
+
+  private cleanupTimer(): void {
+    this.isStopped = true;
+    this.isRunning = false;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  public async stop(): Promise<void> {
+    this.cleanupTimer();
+    if (this.inFlightRenewal) {
+      try {
+        await this.inFlightRenewal;
+      } catch {
+        // safely settled
+      }
+    }
+  }
+
+  public getStatus() {
+    return {
+      isRunning: this.isRunning,
+      isStopped: this.isStopped,
+      lastResult: this.lastResult,
+      consecutiveFailures: this.consecutiveFailures,
+      reservationId: this.reservationId,
+      operationId: this.operationId
+    };
+  }
+}
+
 async function startServer() {
   console.log("🚀 SERVER RESTARTED AT:", new Date().toISOString());
   const app = express();
@@ -393,6 +552,35 @@ async function startServer() {
       return _aiGenInstance.models;
     }
   };
+
+  // ============================================================================
+  // SEC-05: Route-specific 16 KB body parser for Telemetry Ingestion
+  // MUST execute before the global 50 MB parser to enforce the 16 KB body limit.
+  // ============================================================================
+  app.use(
+    '/api/telemetry/events',
+    express.json({ limit: '16kb' }),
+    (err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+      if (err) {
+        if (err.type === 'entity.too.large' || err.status === 413) {
+          return res.status(413).json({
+            error: 'Payload Too Large',
+            message: 'Telemetry request body exceeds 16KB limit.',
+            code: 'PAYLOAD_TOO_LARGE'
+          });
+        }
+        if (err.type === 'entity.parse.failed' || err.status === 400) {
+          return res.status(400).json({
+            error: 'Bad Request',
+            message: 'Malformed JSON payload in telemetry request.',
+            code: 'INVALID_JSON'
+          });
+        }
+        return next(err);
+      }
+      next();
+    }
+  );
 
   // Capture raw request body buffer for Razorpay Webhook signature verification
   app.use(express.json({ 
@@ -502,6 +690,83 @@ async function startServer() {
       time: new Date().toISOString(),
       service: process.env.K_SERVICE || "echonote"
     });
+  });
+
+  /**
+   * SEC-05: Authenticated Telemetry Ingestion Endpoint
+   *
+   * Accepts validated telemetry event payloads up to 16 KB (enforced by route parser).
+   * Requires verified authentication via requireAuth.
+   * Derives caller identity exclusively from verified server-side token context (req.user.uid).
+   * Persists events idempotently via ingestTelemetryEvent() service.
+   */
+  app.post("/api/telemetry/events", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const user = req.user;
+      if (!user || !user.uid) {
+        return res.status(401).json({
+          error: "Unauthorized",
+          message: "Valid authenticated user context is required for telemetry ingestion.",
+          code: "UNAUTHORIZED"
+        });
+      }
+
+      // Build trusted context strictly from verified server auth context (never trust client)
+      const trustedContext: TrustedContext = {
+        uid: user.uid,
+        email: user.email,
+        plan: typeof user.plan === "string" ? user.plan : undefined,
+      };
+
+      const result = await ingestTelemetryEvent(req.body, trustedContext, db);
+
+      switch (result.status) {
+        case "SUCCESS":
+          return res.status(200).json({
+            success: true,
+            eventId: result.eventId,
+            timestampISO: result.timestampISO,
+          });
+
+        case "IDEMPOTENT_DUPLICATE":
+          return res.status(200).json({
+            success: true,
+            status: "IDEMPOTENT_DUPLICATE",
+            eventId: result.eventId,
+          });
+
+        case "INVALID_PAYLOAD":
+          return res.status(400).json({
+            error: "Bad Request",
+            message: result.message,
+            code: "INVALID_PAYLOAD",
+          });
+
+        case "RATE_LIMIT_EXCEEDED":
+          res.setHeader("Retry-After", String(result.retryAfterSeconds));
+          return res.status(429).json({
+            error: "Too Many Requests",
+            message: result.message,
+            retryAfterSeconds: result.retryAfterSeconds,
+            code: "RATE_LIMIT_EXCEEDED",
+          });
+
+        case "INTERNAL_ERROR":
+        default:
+          return res.status(500).json({
+            error: "Internal Server Error",
+            message: "Failed to securely persist telemetry event.",
+            code: "PERSISTENCE_ERROR",
+          });
+      }
+    } catch (err: any) {
+      console.error("⚠️ Telemetry Ingestion Endpoint Error:", err?.message || err);
+      return res.status(500).json({
+        error: "Internal Server Error",
+        message: "An unexpected error occurred during telemetry processing.",
+        code: "INTERNAL_SERVER_ERROR",
+      });
+    }
   });
 
   // Razorpay Configuration Status & Diagnostic Endpoint (Safe diagnostics, no secrets exposed)
@@ -715,7 +980,7 @@ async function startServer() {
     reason?: string;
   } {
     const isEnabled = process.env.IDENTITY_PLATFORM_ENABLED === 'true';
-    const projectId = process.env.IDENTITY_PLATFORM_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || "echonote-2509";
+    const projectId = (process.env.IDENTITY_PLATFORM_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || firebaseConfig.projectId || "").trim();
     return {
       enabled: isEnabled,
       projectId,
@@ -1919,6 +2184,17 @@ async function startServer() {
   /**
    * Configure / Update Organization SAML 2.0 Provider (Owner & Org Admin only)
    */
+  function getResolvedAuthDomain(): string {
+    const domain = (firebaseConfig.authDomain || (firebaseConfig.projectId ? `${firebaseConfig.projectId}.firebaseapp.com` : "")).trim();
+    if (!domain) {
+      throw new Error("[Configuration Error]: Firebase authDomain is not configured. Fail-closed: refusing fallback to production domain.");
+    }
+    if (process.env.STAGING_ISOLATION_REQUIRED === "true" && domain.includes("echonote-2509")) {
+      throw new Error("[Configuration Error]: Staging environment cannot resolve production authDomain 'echonote-2509.firebaseapp.com'. Fail-closed.");
+    }
+    return domain;
+  }
+
   app.post("/api/organizations/:organizationId/saml-config", requireAuth, requireOrgRole(db, "org_admin"), async (req: AuthenticatedRequest, res) => {
     const { organizationId } = req.params;
     const callerUid = req.user!.uid;
@@ -1957,7 +2233,7 @@ async function startServer() {
       const currentSaml = currentSec.samlProvider || {};
       const providerId = currentSaml.providerId || formatSamlProviderId(organizationId);
 
-      const authDomain = firebaseConfig.authDomain || "echonote-2509.firebaseapp.com";
+      const authDomain = getResolvedAuthDomain();
       const spCallbackUrl = `https://${authDomain}/__/auth/handler`;
       const spEntityId = `https://${authDomain}/__/auth/handler`;
 
@@ -2327,7 +2603,7 @@ async function startServer() {
       const providerType = sec.ssoProviderType || (protocol === 'SAML' ? 'SAML' : (sec.entraTenantId ? 'MICROSOFT_ENTRA' : 'OIDC'));
       const providerId = saml.providerId || ssoConfig.providerId || formatSamlProviderId(organizationId);
 
-      const authDomain = firebaseConfig.authDomain || "echonote-2509.firebaseapp.com";
+      const authDomain = getResolvedAuthDomain();
       const spCallbackUrl = `https://${authDomain}/__/auth/handler`;
       const spEntityId = `https://${authDomain}/__/auth/handler`;
 
@@ -2411,7 +2687,7 @@ async function startServer() {
       const currentOidc = currentSec.oidcProvider || {};
       const isNewConfig = !currentSec.ssoConfig && !currentSaml.entityId && !currentSec.entraTenantId;
 
-      const authDomain = firebaseConfig.authDomain || "echonote-2509.firebaseapp.com";
+      const authDomain = getResolvedAuthDomain();
       const spCallbackUrl = `https://${authDomain}/__/auth/handler`;
       const spEntityId = `https://${authDomain}/__/auth/handler`;
 
@@ -8009,8 +8285,7 @@ If you did not expect this invitation, you can safely ignore this email.
           console.log(`[Zoom Recording Import Enqueue] Job ${enqueueRes.jobId} status=${enqueueRes.status} deduplicated=${enqueueRes.deduplicated}`);
 
           // Trigger worker execution safely in background knowing the job is already durably committed to Firestore
-          const bucketName = firebaseConfig.storageBucket || "echonote-2509.firebasestorage.app";
-          const storageBucket = admin.storage().bucket(bucketName);
+          const storageBucket = getAdminBucket();
           importZoomRecording(db, {
             externalMeetingId: meetingData.externalMeetingId,
             meetingInstanceUuid: meetingData.meetingInstanceUuid,
@@ -8085,8 +8360,7 @@ If you did not expect this invitation, you can safely ignore this email.
       }
 
       const batchSize = typeof req.body?.batchSize === "number" ? req.body.batchSize : 10;
-      const bucketName = firebaseConfig.storageBucket || "echonote-2509.firebasestorage.app";
-      const storageBucket = admin.storage().bucket(bucketName);
+      const storageBucket = getAdminBucket();
 
       const processSummary = await processPendingZoomImportJobs(db, {
         batchSize,
@@ -8135,8 +8409,7 @@ If you did not expect this invitation, you can safely ignore this email.
     }
 
     try {
-      const bucketName = firebaseConfig.storageBucket || "echonote-2509.firebasestorage.app";
-      const storageBucket = admin.storage().bucket(bucketName);
+      const storageBucket = getAdminBucket();
 
       // If recording files not explicitly passed, inspect existing provenance manifest
       let filesToImport = recordingFiles;
@@ -9924,8 +10197,7 @@ If you did not expect this invitation, you can safely ignore this email.
       // Attempt Google Cloud Storage signed URL if environment credentials permit
       if (storagePath) {
         try {
-          const bucketName = firebaseConfig.storageBucket || "echonote-2509.firebasestorage.app";
-          const bucket = admin.storage().bucket(bucketName);
+          const bucket = getAdminBucket();
           const file = bucket.file(storagePath);
           const [gcsUrl] = await file.getSignedUrl({
             version: 'v4',
@@ -10035,8 +10307,11 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(400).json({ error: "Bad Request", message: "Recording ID is required." });
       }
 
-      // Check access allowing deletedAt records to be permanently deleted
-      const authResult = await authorizeRecordingAccess(req.user, recordingId, { allowDeleted: true });
+      // Authoritative access & permission check enforcing Policy C
+      const authResult = await authorizeRecordingAccess(req.user, recordingId, {
+        allowDeleted: true,
+        requiredAction: 'DELETE'
+      });
       if (!authResult.authorized) {
         if (authResult.status === 404 && req.query.idempotent === 'true') {
           return res.json({
@@ -10051,24 +10326,16 @@ If you did not expect this invitation, you can safely ignore this email.
         });
       }
 
-      const record = authResult.record;
-      const isOwner = record.userId === req.user.uid;
-      const isPlatformAdmin = Boolean(
-        req.user.platform_admin === true ||
-        req.user.role === 'admin' ||
-        (req.user as any)?.claims?.platform_admin === true
-      );
-
-      // Only the recording owner or platform admin can permanently delete
-      if (!isOwner && !isPlatformAdmin) {
+      // Explicit permission check: Must possess canDelete permission from authoritative helper
+      if (!authResult.permissions?.canDelete) {
         return res.status(403).json({
           error: "Forbidden",
-          message: "Only the recording owner or platform administrator can permanently delete this recording."
+          message: "You do not have permission to permanently delete this recording."
         });
       }
 
-      const bucketName = firebaseConfig.storageBucket || "echonote-2509.firebasestorage.app";
-      const bucket = admin.storage().bucket(bucketName);
+      const record = authResult.record;
+      const bucket = getAdminBucket();
       await purgeRecordingStorageAndDocs(db, bucket, record);
 
       return res.json({
@@ -10238,6 +10505,7 @@ If you did not expect this invitation, you can safely ignore this email.
         if (!docSnap.exists) {
           throw new Error("RECORDING_NOT_FOUND");
         }
+        const trnSnap = await t.get(trnRef);
 
         const data = docSnap.data() || {};
         const currentProjectIds: string[] = [];
@@ -10270,8 +10538,10 @@ If you did not expect this invitation, you can safely ignore this email.
 
         t.update(recRef, updates);
 
-        // Synchronize transcriptions doc if present
-        t.update(trnRef, updates);
+        // Synchronize transcriptions doc if present (WS2-01: only if document actually exists)
+        if (trnSnap.exists) {
+          t.update(trnRef, updates);
+        }
 
         updatedRecord = {
           ...data,
@@ -10417,6 +10687,7 @@ If you did not expect this invitation, you can safely ignore this email.
         if (!docSnap.exists) {
           throw new Error("RECORDING_NOT_FOUND");
         }
+        const trnSnap = await t.get(trnRef);
 
         const data = docSnap.data() || {};
         let currentProjectIds: string[] = [];
@@ -10458,7 +10729,9 @@ If you did not expect this invitation, you can safely ignore this email.
         }
 
         t.update(recRef, updates);
-        t.update(trnRef, updates);
+        if (trnSnap.exists) {
+          t.update(trnRef, updates);
+        }
 
         updatedRecord = {
           ...data,
@@ -10932,8 +11205,8 @@ If you did not expect this invitation, you can safely ignore this email.
 
     try {
       // 6. Retrieve source audio buffer
-      const bucketName = firebaseConfig.storageBucket || "echonote-2509.firebasestorage.app";
-      const bucket = admin.storage().bucket(bucketName);
+      const bucket = getAdminBucket();
+      const bucketName = bucket.name;
       const storagePath = resolveStoragePath(parentRecord);
 
       let sourceBuffer: Buffer | null = null;
@@ -11194,8 +11467,7 @@ If you did not expect this invitation, you can safely ignore this email.
 
       const projectData = projAccess.project || {};
       const cascadeRecordings = req.query.cascadeRecordings === 'true' || req.body?.cascadeRecordings === true;
-      const bucketName = firebaseConfig.storageBucket || "echonote-2509.firebasestorage.app";
-      const bucket = admin.storage().bucket(bucketName);
+      const bucket = getAdminBucket();
 
       // 1. Handle child recordings and meeting sessions defensively:
       // When a project is deleted, preserve any canonical recording, meeting session, transcript, summary,
@@ -17821,7 +18093,7 @@ If you did not expect this invitation, you can safely ignore this email.
   }
 
   // Requirement 24.4 & 24.5: Register recurring execution worker and report delivery endpoints with OIDC worker auth
-  const recurringStorageBucket = admin.storage().bucket(firebaseConfig.storageBucket || "echonote-2509.firebasestorage.app");
+  const recurringStorageBucket = getAdminBucket();
   registerRecurringWorkerRoutes(app, db, recurringStorageBucket, authenticateInternalWorker);
   registerReportDeliveryRoutes(app, db, recurringStorageBucket, authenticateInternalWorker);
 
@@ -18607,8 +18879,7 @@ If you did not expect this invitation, you can safely ignore this email.
         }
       }
 
-      const bucketName = firebaseConfig.storageBucket || "echonote-2509.firebasestorage.app";
-      const bucket = admin.storage().bucket(bucketName);
+      const bucket = getAdminBucket();
 
       // 3. Purge personal recordings (and associated Storage objects)
       const personalRecSnap = await db.collection("recordings").where("userId", "==", callerUid).get();
@@ -18830,8 +19101,7 @@ If you did not expect this invitation, you can safely ignore this email.
         });
       }
 
-      const bucketName = firebaseConfig.storageBucket || "echonote-2509.firebasestorage.app";
-      const bucket = admin.storage().bucket(bucketName);
+      const bucket = getAdminBucket();
       let purgedCount = 0;
       let failedCount = 0;
 
@@ -19050,8 +19320,7 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(404).json({ error: "Not Found", message: "Storage path could not be resolved for this recording." });
       }
 
-      const bucketName = firebaseConfig.storageBucket || "echonote-2509.firebasestorage.app";
-      const bucket = admin.storage().bucket(bucketName);
+      const bucket = getAdminBucket();
       let file = bucket.file(storagePath);
       let [exists] = await file.exists();
 
@@ -19255,7 +19524,7 @@ If you did not expect this invitation, you can safely ignore this email.
 
   // AI Tracking & Execution Endpoints - strictly requireAuth & server-authoritative context
   app.post("/api/ai/transcribe-audio", requireAuth, async (req: AuthenticatedRequest, res) => {
-    const { base64Data, mimeType, targetLanguage, recordingId, projectId } = req.body;
+    const { base64Data, mimeType, targetLanguage, recordingId, projectId, allowDuplicate } = req.body;
     const userCtx = await resolveUserContext(req);
     const userId = userCtx.userId;
     const email = userCtx.email;
@@ -19279,9 +19548,76 @@ If you did not expect this invitation, you can safely ignore this email.
 
     if (!base64Data) return res.status(400).json({ error: "Missing sound data" });
 
-    // Step 8.1A: Admit AI rate limit and acquire concurrency slot after input validation
+    // Step 4K-S: Server-side cryptographic content hash derivation & fenced reservation check
+    const audioBuffer = Buffer.from(base64Data, 'base64');
+    const authoritativeHash = crypto.createHash('sha256').update(audioBuffer).digest('hex');
+
+    // Strict boolean validation
+    const allowDuplicateMode = allowDuplicate === true;
+
+    let reservationLease: { store: any; reservationId: string; operationId: string } | null = null;
+    let heartbeat: TranscriptionReservationHeartbeat | null = null;
+
+    try {
+      const reservationStore = getTranscriptionReservationStore();
+      const reservation = await reservationStore.acquireReservation(userId, authoritativeHash, {
+        allowDuplicate: allowDuplicateMode
+      });
+
+      if (!reservation.acquired) {
+        return res.status(409).json({
+          error: "DUPLICATE_IN_PROGRESS",
+          message: "Transcription for this audio is currently in progress in another session.",
+          contentHash: authoritativeHash
+        });
+      }
+
+      reservationLease = {
+        store: reservationStore,
+        reservationId: reservation.reservationId!,
+        operationId: reservation.operationId!
+      };
+
+      // Workstream 2 Step 2.1H: Start automatic lease renewal heartbeat immediately after successful acquisition
+      heartbeat = new TranscriptionReservationHeartbeat(
+        reservationLease.store,
+        reservationLease.reservationId,
+        reservationLease.operationId
+      );
+      heartbeat.start();
+    } catch (resErr) {
+      console.warn("⚠️ Transcription reservation check warning:", resErr);
+    }
+
+    // Step 8.1A: Admit AI rate limit and acquire concurrency slot after input validation and reservation check
     const slot = admitExpensiveOperation(req, res, 'ai');
-    if (!slot) return;
+    if (!slot) {
+      // Step 4L-S / Step 2.1H: Stop heartbeat and release in-flight reservation immediately on throttle
+      if (heartbeat) {
+        await heartbeat.stop();
+      }
+      if (reservationLease) {
+        await reservationLease.store.release(
+          reservationLease.reservationId,
+          reservationLease.operationId,
+          'AI concurrency or rate limit exceeded'
+        ).catch((e: any) => console.warn("Failed to release transcription reservation on throttle:", e));
+      }
+      return;
+    }
+
+    // Workstream 2 Step 2.1H.2: Strengthened response connection closure monitoring.
+    // In Node.js, res.writableEnded becomes true as soon as res.end() is called, but data
+    // may still be flushing over the network. res.writableFinished only becomes true after all
+    // data has fully flushed and 'finish' has been emitted. Checking !res.writableFinished
+    // ensures premature connection termination is detected both during inference and if the
+    // client disconnects while the response is still flushing.
+    const onResponseClose = () => {
+      if (heartbeat && !res.writableFinished) {
+        heartbeat.stop().catch((e: any) => console.warn("Failed to stop heartbeat on premature response close:", e));
+      }
+    };
+    res.on('close', onResponseClose);
 
     // Normalize and clean MIME type so Gemini receives valid pure MIME (e.g. 'audio/webm' instead of 'audio/webm;codecs=opus')
     const normalized = normalizeAudioMimeType(mimeType);
@@ -19386,7 +19722,25 @@ If you did not expect this invitation, you can safely ignore this email.
       });
 
       const jsonStr = response.text || "{\"transcript\": [], \"qualityScore\": 0, \"summary\": {\"mainTopic\": \"\", \"keyPoints\": [], \"decisions\": [], \"actionItems\": []}}";
-      res.json(JSON.parse(jsonStr));
+      const parsed = JSON.parse(jsonStr);
+
+      // Workstream 2 Step 2.1H: Settle and stop heartbeat before finalizing reservation
+      if (heartbeat) {
+        await heartbeat.stop();
+      }
+
+      if (reservationLease) {
+        await reservationLease.store.finalize(
+          reservationLease.reservationId,
+          reservationLease.operationId,
+          {
+            qualityScore: parsed.qualityScore,
+            mainTopic: parsed.summary?.mainTopic
+          }
+        ).catch((e: any) => console.warn("Failed to finalize transcription reservation:", e));
+      }
+
+      res.json(parsed);
 
     } catch (error: any) {
       console.error(`[AI Endpoint Error] ${featureName}:`, error);
@@ -19402,8 +19756,28 @@ If you did not expect this invitation, you can safely ignore this email.
         requestDuration: duration,
         status: "failure",
       });
+
+      // Workstream 2 Step 2.1H: Settle and stop heartbeat before releasing reservation
+      if (heartbeat) {
+        await heartbeat.stop();
+      }
+
+      if (reservationLease) {
+        await reservationLease.store.release(
+          reservationLease.reservationId,
+          reservationLease.operationId,
+          error?.message
+        ).catch((e: any) => console.warn("Failed to release transcription reservation:", e));
+      }
+
       res.status(500).json({ error: sanitizeAiErrorMessage(error?.message) || "Execution failed" });
     } finally {
+      // Workstream 2 Step 2.1H / 2.1H.1: Ensure heartbeat is stopped and response listener detached
+      if (heartbeat) {
+        await heartbeat.stop();
+      }
+      res.off('close', onResponseClose);
+
       // Step 8.1A: Always release concurrency slot on completion or failure
       slot.release();
     }
@@ -20865,123 +21239,15 @@ ${transcriptText}`,
     }
   });
 
-  app.post("/api/ai/process-audio-transcription", requireAuth, async (req: AuthenticatedRequest, res) => {
-    const { audioBase64, mimeType, recordingId, projectId } = req.body;
-    const userCtx = await resolveUserContext(req);
-    const userId = userCtx.userId;
-    const email = userCtx.email;
-    const plan = userCtx.plan;
-
-    // Authorize resource identifiers if provided
-    if (recordingId || projectId) {
-      const accessCheck = await verifyAiResourceAccess(req.user, {
-        recordingId,
-        projectId,
-        operationType: 'write'
-      });
-      if (!accessCheck.allowed) {
-        return res.status(accessCheck.status).json({ error: "Forbidden", message: accessCheck.message });
-      }
-    }
-
-    const start = Date.now();
-    const model = "gemini-2.5-flash-native-audio-preview-12-2025";
-    const featureName = "Intelligence Transcription";
-
-    if (!audioBase64) return res.status(400).json({ error: "Missing audio base64 content" });
-
-    // Step 8.1A: Admit AI rate limit and acquire concurrency slot after input validation
-    const slot = admitExpensiveOperation(req, res, 'ai');
-    if (!slot) return;
-
-    const prompt = `
-      Analyze this audio. Provide a speaker-wise transcript. 
-      Identify speakers as 'Speaker A', 'Speaker B', etc. 
-      Also provide a high-level executive summary and a list of specific action items.
-      Return the data in the following JSON format:
-      {
-        "summary": "string",
-        "actionItems": ["string"],
-        "segments": [
-          { "speaker": "string", "text": "string", "startTime": number, "endTime": number }
-        ]
-      }
-    `;
-
-    try {
-      const response = await aiGen.models.generateContent({
-        model,
-        contents: [
-          {
-            inlineData: {
-              data: audioBase64,
-              mimeType
-            }
-          },
-          { text: prompt }
-        ],
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              summary: { type: Type.STRING },
-              actionItems: { type: Type.ARRAY, items: { type: Type.STRING } },
-              segments: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    speaker: { type: Type.STRING },
-                    text: { type: Type.STRING },
-                    startTime: { type: Type.NUMBER },
-                    endTime: { type: Type.NUMBER }
-                  },
-                  required: ["speaker", "text", "startTime", "endTime"]
-                }
-              }
-            },
-            required: ["summary", "actionItems", "segments"]
-          }
-        }
-      });
-
-      const inputTokens = response.usageMetadata?.promptTokenCount || 0;
-      const outputTokens = response.usageMetadata?.candidatesTokenCount || 0;
-      const duration = Date.now() - start;
-
-      await trackAIUsage({
-        userId,
-        email,
-        plan,
-        featureName,
-        modelUsed: model,
-        inputTokens,
-        outputTokens,
-        requestDuration: duration,
-        status: "success",
-      });
-
-      res.json(JSON.parse(response.text || "{}"));
-    } catch (error: any) {
-      console.error(`[AI Endpoint Error] ${featureName}:`, error);
-      const duration = Date.now() - start;
-      await trackAIUsage({
-        userId,
-        email,
-        plan,
-        featureName,
-        modelUsed: model,
-        inputTokens: 0,
-        outputTokens: 0,
-        requestDuration: duration,
-        status: "failure",
-      });
-      res.status(500).json({ error: sanitizeAiErrorMessage(error?.message) || "Execution failed" });
-    } finally {
-      // Step 8.1A: Always release concurrency slot on completion or failure
-      slot.release();
-    }
+  // Workstream 2 Step 2.2D: Retired legacy transcription endpoint.
+  // Preserves requireAuth to reject unauthenticated requests with 401.
+  // Returns HTTP 410 Gone for authenticated requests directing clients to POST /api/ai/transcribe-audio.
+  app.post("/api/ai/process-audio-transcription", requireAuth, async (_req: AuthenticatedRequest, res) => {
+    return res.status(410).json({
+      error: "ENDPOINT_RETIRED",
+      code: "ENDPOINT_RETIRED",
+      message: "The endpoint /api/ai/process-audio-transcription has been retired. Please use POST /api/ai/transcribe-audio for audio transcription."
+    });
   });
 
   // Assistant Chat Endpoint (Server-Side EchoNote Assistant) - strictly requireAuth & server-authoritative context

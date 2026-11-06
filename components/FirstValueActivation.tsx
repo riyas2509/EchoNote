@@ -21,13 +21,17 @@ import {
   markFirstValueCompleted 
 } from '../services/activationTracker';
 import { getMinutesUsage } from '../lib/usageUtils';
+import { computeAudioContentHash, isValidSha256Hex } from '../lib/audioHashUtils';
+import { checkAudioDuplicate, DuplicateMatchType } from '../lib/audioDuplicateUtils';
+import { DuplicateAudioModal } from './DuplicateAudioModal';
 
 interface FirstValueActivationProps {
   authStatus: AuthStatus;
+  existingRecords?: AudioToTextRecord[];
   userProfile?: UserProfile;
   usageStats: UsageStats;
   onSaveRecord: (record: AudioToTextRecord) => void;
-  onNavigateToHistory: () => void;
+  onNavigateToHistory: (recordId?: string) => void;
   onSignInClick: () => void;
   checkThinkingLimit: () => boolean;
   checkTranscriptionLimit: (minutes: number) => boolean;
@@ -41,6 +45,7 @@ type ActivationStage = 'ready' | 'processing' | 'decision_view' | 'retrieval_vie
 
 export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
   authStatus,
+  existingRecords = [],
   userProfile,
   usageStats,
   onSaveRecord,
@@ -58,7 +63,23 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
   const [recordingDuration, setRecordingDuration] = useState(0);
   const [activeStepIndex, setActiveStepIndex] = useState(0);
   const [statusMessage, setStatusMessage] = useState('');
+  const [duplicateModal, setDuplicateModal] = useState<{
+    isOpen: boolean;
+    matchType: DuplicateMatchType;
+    matchingRecord?: AudioToTextRecord;
+    pendingBlobOrFile?: Blob | File;
+    pendingFileName?: string;
+    pendingSource?: 'live' | 'upload';
+  }>({
+    isOpen: false,
+    matchType: 'none'
+  });
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [lastFailedPayload, setLastFailedPayload] = useState<{
+    blobOrFile: Blob | File;
+    fileName: string;
+    source: 'live' | 'upload';
+  } | null>(null);
   
   // Completed record
   const [completedRecord, setCompletedRecord] = useState<AudioToTextRecord | null>(null);
@@ -450,8 +471,50 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
   };
 
   // Process Real Audio (Uploaded or Recorded)
-  const processCapturedAudio = async (blobOrFile: Blob | File, fileName: string, source: 'live' | 'upload') => {
+  const processCapturedAudio = async (
+    blobOrFile: Blob | File,
+    fileName: string,
+    source: 'live' | 'upload',
+    allowDuplicate = false
+  ) => {
     setErrorMessage(null);
+
+    let contentHash: string;
+    try {
+      contentHash = await computeAudioContentHash(blobOrFile);
+      if (!isValidSha256Hex(contentHash)) {
+        throw new Error("Invalid cryptographic fingerprint generated.");
+      }
+    } catch (err: any) {
+      console.error("Audio content hashing failed (fail-closed):", err);
+      setErrorMessage("Could not verify audio file fingerprint. The file may be corrupted or inaccessible. Please retry.");
+      setLastFailedPayload({ blobOrFile, fileName, source });
+      setStage('ready');
+      return;
+    }
+    setLastFailedPayload(null);
+
+    if (!allowDuplicate) {
+      const dupResult = checkAudioDuplicate(
+        { contentHash, fileName, fileSize: blobOrFile.size },
+        existingRecords || [],
+        userProfile?.uid,
+        authStatus
+      );
+
+      if (dupResult.isDuplicate && dupResult.matchingRecord) {
+        setDuplicateModal({
+          isOpen: true,
+          matchType: dupResult.matchType,
+          matchingRecord: dupResult.matchingRecord,
+          pendingBlobOrFile: blobOrFile,
+          pendingFileName: fileName,
+          pendingSource: source
+        });
+        return;
+      }
+    }
+
     setStage('processing');
     setActiveStepIndex(0);
     setStatusMessage('Validating audio stream & checking format...');
@@ -490,7 +553,9 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
       const { transcript, qualityScore, summary } = await transcribeAudio(
         base64Audio, 
         blobOrFile.type || 'audio/webm', 
-        'original'
+        'original',
+        fileName,
+        allowDuplicate
       );
       await incrementTranscriptionUsage(estimatedMinutes);
 
@@ -559,7 +624,9 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
         group: 'General',
         qualityScore: qualityScore || 95,
         summary,
-        unifiedIntelligence
+        unifiedIntelligence,
+        contentHash,
+        fileSize: blobOrFile.size
       };
 
       setCompletedRecord(newRecord);
@@ -778,6 +845,19 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
           <div className="space-y-1">
             <p className="font-semibold text-sm">Processing Alert</p>
             <p className="text-sm text-red-700">{errorMessage}</p>
+            {lastFailedPayload && (
+              <button
+                type="button"
+                onClick={() => {
+                  const { blobOrFile, fileName, source } = lastFailedPayload;
+                  setErrorMessage(null);
+                  processCapturedAudio(blobOrFile, fileName, source);
+                }}
+                className="mt-2 px-3 py-1 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-md transition-all cursor-pointer"
+              >
+                Retry Verification
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -1208,6 +1288,28 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
           )}
         </div>
       )}
+
+      <DuplicateAudioModal
+        isOpen={duplicateModal.isOpen}
+        matchType={duplicateModal.matchType}
+        matchingRecord={duplicateModal.matchingRecord}
+        candidateFileName={duplicateModal.pendingFileName || ''}
+        onViewInHistory={(rec) => {
+          setDuplicateModal({ isOpen: false, matchType: 'none' });
+          onNavigateToHistory(rec.id);
+        }}
+        onTranscribeAgain={() => {
+          const { pendingBlobOrFile, pendingFileName, pendingSource } = duplicateModal;
+          setDuplicateModal({ isOpen: false, matchType: 'none' });
+          if (pendingBlobOrFile && pendingFileName && pendingSource) {
+            processCapturedAudio(pendingBlobOrFile, pendingFileName, pendingSource, true);
+          }
+        }}
+        onCancel={() => {
+          setDuplicateModal({ isOpen: false, matchType: 'none' });
+          setStage('ready');
+        }}
+      />
     </div>
   );
 };

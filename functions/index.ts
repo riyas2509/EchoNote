@@ -13,7 +13,7 @@ import { GoogleGenAI } from '@google/genai';
 import { Resend } from 'resend';
 import * as crypto from 'crypto';
 import axios from 'axios';
-import { db } from '../lib/firebaseAdmin.ts';
+import { db, firebaseConfig, DEFAULT_LOCAL_DEV_BUCKET, KNOWN_PRODUCTION_BUCKET } from '../lib/firebaseAdmin.ts';
 import {
   encryptSecret,
   decryptSecret,
@@ -50,7 +50,140 @@ const PLAN_LIMITS = {
   enterprise: 10000,
 };
 
-const STORAGE_BUCKET = process.env.FIREBASE_STORAGE_BUCKET || 'echonote-2509.firebasestorage.app';
+/**
+ * Validates that the event bucket is present and strictly matches the authoritative configured trigger bucket.
+ * Rejects mismatches and missing payloads fail-closed before any Storage operations.
+ */
+export function validateEventBucket(eventBucket: string | undefined | null, authoritativeBucket: string): string {
+  const bucket = eventBucket?.trim();
+  if (!bucket) {
+    throw new Error("[Storage Event Security]: Event payload missing or empty bucket name. Rejecting event before Storage access.");
+  }
+  if (bucket !== authoritativeBucket) {
+    throw new Error(
+      `[Storage Event Security]: Event bucket mismatch! Incoming event bucket '${bucket}' does not match authoritative configured bucket '${authoritativeBucket}'. Refusing Storage access.`
+    );
+  }
+  return bucket;
+}
+
+export function resolveFunctionsStorageBucket(): string {
+  const rawFirebaseStorageBucket = process.env.FIREBASE_STORAGE_BUCKET?.trim();
+  const rawStorageBucket = process.env.STORAGE_BUCKET?.trim();
+  if (rawStorageBucket && rawFirebaseStorageBucket && rawStorageBucket !== rawFirebaseStorageBucket) {
+    throw new Error(
+      `[Functions Configuration Error]: Conflicting storage bucket configuration: STORAGE_BUCKET='${rawStorageBucket}' and FIREBASE_STORAGE_BUCKET='${rawFirebaseStorageBucket}' do not match. When both are configured, their values must be identical.`
+    );
+  }
+  const envBucket = rawFirebaseStorageBucket || rawStorageBucket;
+  const nodeEnv = process.env.NODE_ENV?.trim();
+  const isProduction = nodeEnv === 'production';
+  const isStaging = process.env.STAGING_ISOLATION_REQUIRED === 'true' || nodeEnv === 'staging';
+  const isTest = nodeEnv === 'test';
+  const allowProduction = process.env.ALLOW_PRODUCTION_RESOURCES === 'true';
+
+  const kService = process.env.K_SERVICE?.trim();
+  const functionTarget = process.env.FUNCTION_TARGET?.trim();
+  const kRevision = process.env.K_REVISION?.trim();
+  const isDeployed = Boolean(kService || functionTarget || kRevision);
+
+  const hasEmulator = Boolean(
+    process.env.FUNCTIONS_EMULATOR === 'true' ||
+    process.env.FIRESTORE_EMULATOR_HOST?.trim() ||
+    process.env.FIREBASE_STORAGE_EMULATOR_HOST?.trim()
+  );
+
+  // --- 1. Conflicting Environment Checks ---
+  if (isProduction && isStaging) {
+    throw new Error(
+      "[Functions Configuration Error]: Conflicting environment configuration: both production and staging modes are indicated."
+    );
+  }
+  if (allowProduction && isStaging) {
+    throw new Error(
+      "[Functions Configuration Error]: ALLOW_PRODUCTION_RESOURCES=true cannot be combined with staging mode."
+    );
+  }
+  if (allowProduction && hasEmulator) {
+    throw new Error(
+      "[Functions Configuration Error]: ALLOW_PRODUCTION_RESOURCES=true cannot be combined with active Firebase emulators."
+    );
+  }
+  if (allowProduction && isTest) {
+    throw new Error(
+      "[Functions Configuration Error]: ALLOW_PRODUCTION_RESOURCES=true cannot be combined with test mode."
+    );
+  }
+  if (isDeployed && hasEmulator) {
+    throw new Error(
+      "[Functions Configuration Error]: Deployed Cloud Functions runtime cannot run with local emulator indicators."
+    );
+  }
+
+  // --- 2. Bucket Provided ---
+  if (envBucket) {
+    if (isStaging && envBucket === KNOWN_PRODUCTION_BUCKET) {
+      throw new Error(`[Functions Configuration Error]: Staging cannot target production bucket '${KNOWN_PRODUCTION_BUCKET}'.`);
+    }
+    if ((isDeployed || isStaging) && envBucket === DEFAULT_LOCAL_DEV_BUCKET) {
+      const runtimeContext = isStaging ? "Staging" : "Deployed Cloud Functions";
+      throw new Error(
+        `[Functions Configuration Error]: ${runtimeContext} runtime cannot target local development bucket '${DEFAULT_LOCAL_DEV_BUCKET}'. An authoritative non-development bucket must be explicitly configured.`
+      );
+    }
+    if (envBucket === KNOWN_PRODUCTION_BUCKET && (!isProduction || !allowProduction)) {
+      throw new Error(
+        `[Functions Configuration Error]: Implicit or unauthorized selection of production bucket '${KNOWN_PRODUCTION_BUCKET}' is prohibited in non-production environments.`
+      );
+    }
+    return envBucket;
+  }
+
+  // --- 3. Missing Bucket: Staging Mode Priority ---
+  if (isStaging) {
+    throw new Error(
+      "[Functions Configuration Error]: Staging isolation is required, but STORAGE_BUCKET or FIREBASE_STORAGE_BUCKET is missing or empty. Fail-closed: refusing fallback to development bucket in staging mode."
+    );
+  }
+
+  // --- 4. Missing Bucket: Deployed Runtime Priority ---
+  if (isDeployed) {
+    const serviceIdentifier = kService || functionTarget || kRevision || "unknown";
+    throw new Error(
+      `[Functions Configuration Error]: Deployed Cloud Functions runtime detected (identifier: '${serviceIdentifier}'), but STORAGE_BUCKET or FIREBASE_STORAGE_BUCKET is not configured. Fail-closed: refusing fallback to development bucket.`
+    );
+  }
+
+  // --- 5. Missing Bucket: Production Mode ---
+  if (isProduction) {
+    if (allowProduction) {
+      return KNOWN_PRODUCTION_BUCKET;
+    }
+    throw new Error("[Functions Configuration Error]: Production mode requires ALLOW_PRODUCTION_RESOURCES=true.");
+  }
+
+  // --- 6. Missing Bucket: Genuine Local Emulator Mode ---
+  if (hasEmulator) {
+    return DEFAULT_LOCAL_DEV_BUCKET;
+  }
+
+  // --- 7. Missing Bucket: Local Automated Test Mode ---
+  if (isTest) {
+    return DEFAULT_LOCAL_DEV_BUCKET;
+  }
+
+  // --- 8. Missing Bucket: Local Development Mode ---
+  if (nodeEnv === 'development') {
+    return DEFAULT_LOCAL_DEV_BUCKET;
+  }
+
+  // --- 9. Missing Bucket: Unspecified Mode ---
+  throw new Error(
+    "[Functions Configuration Error]: STORAGE_BUCKET or FIREBASE_STORAGE_BUCKET must be explicitly configured. Fail-closed: refusing fallback to development bucket in deployed mode."
+  );
+}
+
+export const STORAGE_BUCKET = resolveFunctionsStorageBucket();
 
 /**
  * Triggered when a new audio file is uploaded to Storage.
@@ -58,6 +191,14 @@ const STORAGE_BUCKET = process.env.FIREBASE_STORAGE_BUCKET || 'echonote-2509.fir
  */
 export const onAudioUpload = onObjectFinalized({ bucket: STORAGE_BUCKET }, async (event) => {
   const object = event.data;
+  if (!object) {
+    console.error("[Storage Event Security]: Event data payload is missing. Rejecting event.");
+    return;
+  }
+
+  // Validate event bucket before ANY storage access or status mutation
+  validateEventBucket(object.bucket, STORAGE_BUCKET);
+
   const filePath = object.name; // e.g., recordings/{uid}/{recordingId}/{fileName}
   if (!filePath?.startsWith('recordings/')) return;
 
@@ -76,8 +217,8 @@ export const onAudioUpload = onObjectFinalized({ bucket: STORAGE_BUCKET }, async
     // 1. Update status to processing
     await recordingRef.update({ status: 'processing' });
 
-    // 2. Fetch file from Storage
-    const bucket = admin.storage().bucket(object.bucket);
+    // 2. Fetch file from Storage using verified authoritative bucket
+    const bucket = admin.storage().bucket(STORAGE_BUCKET);
     const file = bucket.file(filePath);
     const [buffer] = await file.download();
     const base64Audio = buffer.toString('base64');

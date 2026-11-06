@@ -15,6 +15,7 @@ import { SmartRecapModal } from './SmartRecapModal';
 import { AudioTrimmerModal } from './AudioTrimmerModal';
 import { ReportExportModal } from './ReportExportModal';
 import { getRecordingProjects, addRecordingToProject, removeRecordingFromProject } from '../lib/apiClient';
+import { resolveRecordingProjectAssociation } from '../lib/sharedProjectHydrationService';
 
 interface HistoryDashboardProps {
   audioHistory: AudioToTextRecord[];
@@ -218,11 +219,21 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
     sourceType: 'meeting_action_item' | 'meeting_decision',
     sourceRef: string
   ) => {
-    const project = (projects as Project[]).find(p => p.name === record.group || p.id === record.projectId);
+    let project: Project | undefined;
+    if (record.projectId && typeof record.projectId === 'string' && record.projectId.trim() && record.projectId.trim() !== 'general') {
+      project = (projects as Project[]).find(p => p.id === record.projectId.trim());
+    }
+
     if (!project) {
+      const assoc = resolveRecordingProjectAssociation(record, projects as Project[]);
+      const candidateMsg = assoc.candidates && assoc.candidates.length === 1
+        ? ` (Suggested project: "${assoc.candidates[0].name}" - explicit confirmation required)`
+        : assoc.status === 'AMBIGUOUS'
+          ? ' (Multiple candidate projects match this name - explicit confirmation required)'
+          : '';
       addNotification({
         title: 'Project Required',
-        message: 'This meeting must be associated with a project before converting to a project task.',
+        message: `This meeting must be explicitly associated with a project by ID before converting to a project task.${candidateMsg}`,
         type: 'warning'
       });
       return;
@@ -299,7 +310,9 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
 
     setIsGeneratingRecap(true);
     try {
-      const project = (projects as Project[]).find(p => p.name === record.group || p.id === record.projectId);
+      const project = (record.projectId && record.projectId !== 'general')
+        ? (projects as Project[]).find(p => p.id === record.projectId)
+        : undefined;
       const recap = await generateSmartRecap(
         record.id,
         record.transcript,
@@ -331,7 +344,9 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
     if (!smartRecapRecord) return;
     setIsGeneratingRecap(true);
     try {
-      const project = (projects as Project[]).find(p => p.name === smartRecapRecord.group || p.id === smartRecapRecord.projectId);
+      const project = (smartRecapRecord.projectId && smartRecapRecord.projectId !== 'general')
+        ? (projects as Project[]).find(p => p.id === smartRecapRecord.projectId)
+        : undefined;
       const recap = await generateSmartRecap(
         smartRecapRecord.id,
         smartRecapRecord.transcript,
@@ -2547,7 +2562,7 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
                                       }
                                     }
 
-                                    onUpdateAudio({ ...item, group: value });
+                                    onUpdateAudio({ ...item, group: value, projectId: targetProject?.id || null });
                                   }} 
                                   disabled={!checkPermission(item, 'edit')}
                                   className={`bg-slate-50 border border-slate-200 px-2 py-1 text-[10px] font-bold uppercase tracking-tight rounded-md focus:ring-1 focus:ring-brand-primary/30 outline-none transition-all ${!checkPermission(item, 'edit') ? 'text-slate-400 cursor-not-allowed opacity-60' : 'text-brand-primary'}`}
@@ -3392,7 +3407,7 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
                                     }
                                   }
 
-                                  onUpdateText({ ...item, group: value });
+                                  onUpdateText({ ...item, group: value, projectId: targetProject?.id || null });
                                 }} 
                                 className="bg-slate-50 border border-slate-200 px-2 py-1 text-[10px] font-bold uppercase tracking-tight rounded-md focus:ring-1 focus:ring-brand-primary/30 outline-none transition-all text-brand-primary"
                               >
