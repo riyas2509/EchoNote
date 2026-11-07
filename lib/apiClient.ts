@@ -1614,6 +1614,7 @@ export async function createProjectFromTemplate(templateId: string, payload: {
 
 import type {
   UnassociatedMeetingItem,
+  UnassociatedMeetingsResponse,
   AssociateMeetingResponse
 } from '../types';
 
@@ -1638,13 +1639,12 @@ export async function getProjectMeetings(
 /**
  * Retrieves unassociated meetings available to the current user / organization.
  */
-export async function getUnassociatedMeetings(): Promise<ApiResponse<{
-  success: boolean;
-  meetings: UnassociatedMeetingItem[];
-  count: number;
-}>> {
-  const res = await apiFetch('/api/meetings/unassociated', { method: 'GET' });
-  return parseApiResponse(res);
+export async function getUnassociatedMeetings(
+  limit?: number
+): Promise<ApiResponse<UnassociatedMeetingsResponse>> {
+  const query = limit && !isNaN(limit) && limit > 0 ? `?limit=${encodeURIComponent(limit)}` : '';
+  const res = await apiFetch(`/api/meetings/unassociated${query}`, { method: 'GET' });
+  return parseApiResponse<UnassociatedMeetingsResponse>(res);
 }
 
 /**

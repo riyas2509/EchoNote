@@ -91,7 +91,8 @@ import {
   generateZoomValidationResponse,
   extractZoomMeetingEvent,
   processZoomWebhookEvent,
-  computeZoomProvenanceManifestId
+  computeZoomProvenanceManifestId,
+  extractNormalizedParticipantEmails
 } from "./lib/zoomWebhookSecurity.ts";
 import {
   importZoomRecording,
@@ -8472,69 +8473,155 @@ If you did not expect this invitation, you can safely ignore this email.
     try {
       const callerUid = req.user!.uid;
       const callerEmail = req.user!.email || "";
+      const callerEmailLower = callerEmail.trim().toLowerCase();
 
-      // 1. Resolve organizations caller belongs to
+      // 1. Resolve authorized organization IDs for the caller
       const authorizedOrgIds = new Set<string>();
 
-      // Check claims
-      if (req.user?.orgId) {
-        authorizedOrgIds.add(req.user.orgId);
-      }
-
-      // Check orgMembers collection
-      const orgMemSnap = await db.collection("orgMembers")
-        .where("userId", "==", callerUid)
-        .get()
-        .catch(() => ({ empty: true, docs: [] } as any));
-
-      for (const doc of orgMemSnap.docs) {
-        const d = doc.data();
-        if (d.organizationId && d.status !== "deactivated" && d.status !== "revoked") {
-          authorizedOrgIds.add(d.organizationId);
+      // Check user profile for organization membership
+      const userDoc = await db.collection("users").doc(callerUid).get();
+      if (userDoc.exists) {
+        const uData = userDoc.data() || {};
+        if (uData.organizationId && typeof uData.organizationId === "string") {
+          authorizedOrgIds.add(uData.organizationId);
+        }
+        if (Array.isArray(uData.organizationIds)) {
+          uData.organizationIds.forEach((oid: any) => {
+            if (typeof oid === "string" && oid.trim()) authorizedOrgIds.add(oid.trim());
+          });
         }
       }
 
-      // Check organizations owned by caller
-      const ownedOrgsSnap = await db.collection("organizations")
-        .where("ownerId", "==", callerUid)
-        .get()
-        .catch(() => ({ empty: true, docs: [] } as any));
+      // Check organizationMemberships collection for explicit org roles
+      try {
+        const membershipsSnap = await db.collection("organizationMemberships")
+          .where("userId", "==", callerUid)
+          .get();
 
-      for (const doc of ownedOrgsSnap.docs) {
-        authorizedOrgIds.add(doc.id);
+        membershipsSnap.docs.forEach((doc) => {
+          const mData = doc.data() || {};
+          if (mData.organizationId && typeof mData.organizationId === "string") {
+            authorizedOrgIds.add(mData.organizationId);
+          }
+        });
+      } catch (err: any) {
+        console.warn("⚠️ Failed to query organizationMemberships for unassociated meetings:", err?.message || err);
       }
 
-      if (callerEmail) {
-        const ownedEmailOrgsSnap = await db.collection("organizations")
-          .where("ownerEmail", "==", callerEmail)
+      // 2. Compute bounded candidate overfetch limits
+      // Default limit is 50, maximum cap is 100
+      const limitParam = req.query.limit ? parseInt(req.query.limit as string, 10) : undefined;
+      const responseLimit = limitParam && !isNaN(limitParam) && limitParam > 0 ? Math.min(limitParam, 100) : 50;
+      // Overfetch headroom to prevent associated records from crowding out unassociated records
+      const candidateFetchLimit = Math.min(Math.max(responseLimit * 3, 150), 300);
+
+      const queryPromises: Promise<any>[] = [];
+
+      // Query A: Personal meetings owned directly by caller (indexed by single-field userId)
+      queryPromises.push(
+        db.collection("meetingSessions")
+          .where("userId", "==", callerUid)
+          .limit(candidateFetchLimit)
           .get()
-          .catch(() => ({ empty: true, docs: [] } as any));
+      );
 
-        for (const doc of ownedEmailOrgsSnap.docs) {
-          authorizedOrgIds.add(doc.id);
+      // Query B: Organization meetings for authorized orgs (indexed by single-field organizationId)
+      const orgIdsList = Array.from(authorizedOrgIds);
+      if (orgIdsList.length > 0) {
+        // Firestore 'in' query allows up to 30 items per query chunk
+        for (let i = 0; i < orgIdsList.length; i += 30) {
+          const chunk = orgIdsList.slice(i, i + 30);
+          queryPromises.push(
+            db.collection("meetingSessions")
+              .where("organizationId", "in", chunk)
+              .limit(candidateFetchLimit)
+              .get()
+          );
         }
       }
 
-      // 2. Fetch unassociated meeting sessions
-      // Scan meetingSessions where projectId is null, undefined, or 'unassigned'
-      const sessionsSnap = await db.collection("meetingSessions").get();
+      // Query C: Participant meetings where caller is listed in participantEmails
+      // Scoped strictly by caller's email identity (indexed by single-field participantEmails array-contains)
+      if (callerEmailLower) {
+        queryPromises.push(
+          db.collection("meetingSessions")
+            .where("participantEmails", "array-contains", callerEmailLower)
+            .limit(candidateFetchLimit)
+            .get()
+        );
+      }
+
+      // If any candidate query fails, Promise.all will reject directly to HTTP 500 handler
+      const snapshots = await Promise.all(queryPromises);
+
+      // 3. Deduplicate candidate records across overlapping query results
+      const candidateDocsMap = new Map<string, any>();
+      for (const snap of snapshots) {
+        if (snap && Array.isArray(snap.docs)) {
+          for (const doc of snap.docs) {
+            if (!candidateDocsMap.has(doc.id)) {
+              candidateDocsMap.set(doc.id, doc);
+            }
+          }
+        }
+      }
+
+      // Helper: Canonical association predicate
+      // A meeting is associated if projectId OR projectIds contains a valid project reference.
+      // A valid reference must be a non-empty trimmed string and not equal to "unassigned".
+      const isAssociatedWithProject = (projectId: any, projectIds: any): boolean => {
+        if (typeof projectId === "string" && projectId.trim() !== "" && projectId.trim() !== "unassigned") {
+          return true;
+        }
+        if (Array.isArray(projectIds)) {
+          for (const pid of projectIds) {
+            if (typeof pid === "string" && pid.trim() !== "" && pid.trim() !== "unassigned") {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+
+      // 4. Apply authoritative authorization, canonical association predicate, and lazy backfill
       const unassociatedList: any[] = [];
 
-      for (const doc of sessionsSnap.docs) {
-        const data = doc.data();
-        const hasProject = Boolean(data.projectId && data.projectId !== "unassigned" && data.projectId.trim() !== "");
-        if (hasProject) continue;
+      for (const doc of candidateDocsMap.values()) {
+        const data = doc.data() || {};
+
+        // Canonical association filter: exclude meetings associated via primary projectId or multi-project projectIds
+        if (isAssociatedWithProject(data.projectId, data.projectIds)) {
+          continue;
+        }
 
         // Verify eligibility for caller:
         // Must belong to caller directly, or belong to one of caller's authorized organizations,
-        // or have a participant with caller's email
+        // or have a participant matching caller's email identity
         const isDirectOwner = data.userId === callerUid;
-        const matchesOrg = data.organizationId && authorizedOrgIds.has(data.organizationId);
-        const matchesParticipant = callerEmail && Array.isArray(data.participants) && data.participants.some(
-          (p: any) => p.email && p.email.toLowerCase() === callerEmail.toLowerCase()
+        const matchesOrg = Boolean(data.organizationId && authorizedOrgIds.has(data.organizationId));
+        const matchesParticipant = Boolean(
+          callerEmailLower && (
+            (Array.isArray(data.participantEmails) && data.participantEmails.includes(callerEmailLower)) ||
+            (Array.isArray(data.participants) && data.participants.some(
+              (p: any) => p && typeof p.email === "string" && p.email.toLowerCase() === callerEmailLower
+            ))
+          )
         );
 
         if (isDirectOwner || matchesOrg || matchesParticipant) {
+          // Safe non-blocking lazy backfill for legacy documents lacking participantEmails
+          if (!Array.isArray(data.participantEmails) && Array.isArray(data.participants) && data.participants.length > 0) {
+            const normalizedEmails = extractNormalizedParticipantEmails(data.participants);
+            if (normalizedEmails.length > 0) {
+              doc.ref.update({
+                participantEmails: normalizedEmails,
+                updatedAt: new Date().toISOString()
+              }).catch((backfillErr: any) => {
+                console.warn(`[LazyBackfill] Non-blocking backfill skipped for ${doc.id}:`, backfillErr?.message || backfillErr);
+              });
+            }
+          }
+
           unassociatedList.push({
             id: doc.id,
             externalMeetingId: data.externalMeetingId || "",
@@ -8542,8 +8629,10 @@ If you did not expect this invitation, you can safely ignore this email.
             title: data.title || "Untitled Meeting",
             provider: data.provider || "zoom",
             actualStartTime: data.actualStartTime || data.scheduledStartTime || data.createdAt || null,
+            scheduledStartTime: data.scheduledStartTime || null,
             durationSeconds: data.durationSeconds || null,
             participants: data.participants || [],
+            participantEmails: data.participantEmails || (Array.isArray(data.participants) ? extractNormalizedParticipantEmails(data.participants) : []),
             recordingId: data.recordingId || null,
             transcriptId: data.transcriptId || null,
             provenanceManifestId: data.provenanceManifestId || null,
@@ -8555,17 +8644,26 @@ If you did not expect this invitation, you can safely ignore this email.
         }
       }
 
-      // Sort by actualStartTime or createdAt descending (most recent first)
+      // 5. Stable sorting: precedence actualStartTime -> scheduledStartTime -> createdAt -> 0, then doc.id ascending tie-breaker
       unassociatedList.sort((a, b) => {
-        const timeA = new Date(a.actualStartTime || a.createdAt || 0).getTime();
-        const timeB = new Date(b.actualStartTime || b.createdAt || 0).getTime();
-        return timeB - timeA;
+        const timeA = new Date(a.actualStartTime || a.scheduledStartTime || a.createdAt || 0).getTime();
+        const timeB = new Date(b.actualStartTime || b.scheduledStartTime || b.createdAt || 0).getTime();
+        if (timeB !== timeA) {
+          return timeB - timeA;
+        }
+        return a.id.localeCompare(b.id);
       });
+
+      // 6. Bounded candidate slicing and honest truncation semantics
+      const isTruncated = unassociatedList.length > responseLimit;
+      const results = unassociatedList.slice(0, responseLimit);
 
       return res.status(200).json({
         success: true,
-        meetings: unassociatedList,
-        count: unassociatedList.length
+        meetings: results,
+        count: results.length,
+        isTruncated,
+        maxLimit: responseLimit
       });
     } catch (err: any) {
       console.error("[Unassociated Meetings Error]:", err?.message || err);

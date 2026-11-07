@@ -1557,6 +1557,7 @@ export interface MeetingProvenanceManifest {
   schemaVersion: '1.0';
   rawArtifacts: MeetingArtifactReference[];
   participants: MeetingParticipant[];
+  participantEmails?: string[];
   metadataHash?: string;
 }
 
@@ -1575,6 +1576,7 @@ export interface MeetingSessionRecord {
   actualEndTime?: string;
   durationSeconds?: number;
   participants: MeetingParticipant[];
+  participantEmails?: string[];
   sourceReference: MeetingSourceReference;
   recordingId?: string;
   transcriptId?: string;
@@ -1649,6 +1651,7 @@ export interface IngestMeetingPayload {
   startTime?: string;
   endTime?: string;
   participants: MeetingParticipant[];
+  participantEmails?: string[];
   sourceReference: MeetingSourceReference;
   artifacts?: {
     recordingAudioBase64?: string;
@@ -1687,6 +1690,7 @@ export interface UnassociatedMeetingItem {
   actualStartTime?: string | null;
   durationSeconds?: number | null;
   participants: MeetingParticipant[];
+  participantEmails?: string[];
   recordingId?: string | null;
   transcriptId?: string | null;
   provenanceManifestId?: string | null;
@@ -1694,6 +1698,14 @@ export interface UnassociatedMeetingItem {
   status: string;
   createdAt?: string | null;
   updatedAt?: string | null;
+}
+
+export interface UnassociatedMeetingsResponse {
+  success: boolean;
+  meetings: UnassociatedMeetingItem[];
+  count: number;
+  isTruncated: boolean;
+  maxLimit: number;
 }
 
 export interface AssociateMeetingPayload {

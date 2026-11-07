@@ -56,6 +56,7 @@ export const ProjectMeetingsView: React.FC<ProjectMeetingsViewProps> = ({
   const [unassociatedMeetings, setUnassociatedMeetings] = useState<UnassociatedMeetingItem[]>([]);
   const [loadingUnassociated, setLoadingUnassociated] = useState<boolean>(false);
   const [modalSearch, setModalSearch] = useState<string>('');
+  const [isTruncatedUnassociated, setIsTruncatedUnassociated] = useState<boolean>(false);
   const [associatingId, setAssociatingId] = useState<string | null>(null);
   const [disassociatingId, setDisassociatingId] = useState<string | null>(null);
 
@@ -107,6 +108,7 @@ export const ProjectMeetingsView: React.FC<ProjectMeetingsViewProps> = ({
       const res = await getUnassociatedMeetings();
       if (res.ok && res.data) {
         setUnassociatedMeetings(res.data.meetings || []);
+        setIsTruncatedUnassociated(Boolean(res.data.isTruncated));
       } else {
         toast.error(res.error || 'Failed to load unassociated meetings');
       }
@@ -591,9 +593,16 @@ export const ProjectMeetingsView: React.FC<ProjectMeetingsViewProps> = ({
 
             {/* Modal Footer */}
             <div className="p-4 bg-slate-50 border-t border-slate-100 flex items-center justify-between">
-              <span className="text-xs text-slate-500">
-                {unassociatedMeetings.length} total unassociated meeting(s) available
-              </span>
+              <div className="flex flex-col text-xs text-slate-500">
+                <span>
+                  Showing {unassociatedMeetings.length} recent unassociated meeting{unassociatedMeetings.length !== 1 ? 's' : ''}.
+                </span>
+                {isTruncatedUnassociated && (
+                  <span className="text-[11px] text-amber-600 font-medium">
+                    This is a bounded recent-results list. Older meetings may not appear here.
+                  </span>
+                )}
+              </div>
               <button
                 onClick={() => setIsAssociateModalOpen(false)}
                 className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-200 transition-colors"
