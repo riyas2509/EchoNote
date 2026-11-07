@@ -293,6 +293,120 @@ export function getApiBaseUrl(): string {
   return '';
 }
 
+export interface WebhookUrlResolution {
+  url: string | null;
+  status: 'resolved' | 'unavailable';
+  reason?: string;
+}
+
+/**
+ * Resolves the confirmed public Zoom webhook endpoint URL.
+ * Safely fails closed if the host is untrusted, invalid, or cannot be determined.
+ * Never falls back to window.location.origin after an untrusted host exception.
+ */
+export function resolveZoomWebhookUrl(options?: {
+  hostname?: string;
+  origin?: string;
+  baseUrl?: string;
+}): WebhookUrlResolution {
+  try {
+    // 1. If explicit baseUrl provided in options, validate and use it
+    if (options?.baseUrl) {
+      const trimmed = options.baseUrl.trim().replace(/\/+$/, '');
+      if (trimmed && trimmed.startsWith('http')) {
+        return { url: `${trimmed}/api/webhooks/zoom`, status: 'resolved' };
+      }
+    }
+
+    // 2. Resolve active host parameters
+    let apiBase = '';
+    const hasWindow = typeof window !== 'undefined' && Boolean(window.location);
+    const activeHostname = options?.hostname ?? (hasWindow ? window.location.hostname : '');
+    const activeOrigin = options?.origin ?? (hasWindow ? window.location.origin : '');
+
+    if (options?.hostname) {
+      // Direct host parameter simulation (unit tests and custom invocation)
+      const normHost = normalizeHostname(options.hostname);
+      if (isApprovedStagingCloudRunHost(normHost) || isApprovedProductionCloudRunHost(normHost)) {
+        apiBase = activeOrigin || `https://${normHost}`;
+      } else if (APPROVED_PRODUCTION_HOSTS.includes(normHost)) {
+        apiBase = CLOUD_RUN_PRODUCTION_BACKEND;
+      } else if (APPROVED_STAGING_HOSTS.includes(normHost)) {
+        apiBase = CLOUD_RUN_STAGING_BACKEND;
+      } else if (normHost === 'localhost' || normHost === '127.0.0.1') {
+        apiBase = activeOrigin || `http://${normHost}:3000`;
+      } else {
+        return {
+          url: null,
+          status: 'unavailable',
+          reason: `Untrusted host "${normHost}" cannot resolve confirmed public webhook endpoint`
+        };
+      }
+    } else {
+      // Runtime browser/Node resolution via getApiBaseUrl()
+      try {
+        apiBase = getApiBaseUrl();
+      } catch (err: any) {
+        // Strict fail-closed: never fall back to window.location.origin after an untrusted host exception
+        return {
+          url: null,
+          status: 'unavailable',
+          reason: err?.message || 'Untrusted host environment'
+        };
+      }
+
+      // If getApiBaseUrl returned empty string (same-origin Cloud Run or localhost), use activeOrigin
+      if (!apiBase && hasWindow) {
+        const normHost = normalizeHostname(window.location.hostname);
+        if (normHost === 'localhost' || normHost === '127.0.0.1' || isApprovedStagingCloudRunHost(normHost) || isApprovedProductionCloudRunHost(normHost)) {
+          apiBase = window.location.origin || '';
+        }
+      }
+    }
+
+    if (!apiBase || !apiBase.startsWith('http')) {
+      return {
+        url: null,
+        status: 'unavailable',
+        reason: 'Public API base URL cannot be determined'
+      };
+    }
+
+    const cleanBase = apiBase.replace(/\/+$/, '');
+    return {
+      url: `${cleanBase}/api/webhooks/zoom`,
+      status: 'resolved'
+    };
+  } catch (err: any) {
+    return {
+      url: null,
+      status: 'unavailable',
+      reason: err?.message || 'Resolution failed safely'
+    };
+  }
+}
+
+/**
+ * Safely masks a Microsoft Teams incoming webhook URL by preserving only the domain
+ * and top-level path prefix, while stripping and masking all query parameters, tokens,
+ * and sensitive channel signature identifiers.
+ */
+export function maskHistoricalTeamsWebhookUrl(rawUrl: string | undefined | null): string {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.host;
+    const pathSegments = parsed.pathname.split('/').filter(Boolean);
+    const firstSegment = pathSegments.length > 0 ? `/${pathSegments[0]}` : '';
+    return `${parsed.protocol}//${host}${firstSegment}/••••••••••••••••`;
+  } catch {
+    return trimmed.slice(0, 15) + '••••••••••••••••';
+  }
+}
+
 export interface MfaPolicyChallengeDetail {
   code: 'MFA_ENROLLMENT_REQUIRED' | 'MFA_REQUIRED';
   message: string;

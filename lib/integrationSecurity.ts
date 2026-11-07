@@ -42,7 +42,8 @@ export const SENSITIVE_INTEGRATION_FIELDS = new Set<string>([
   "encryptedCredentials",
   "webhookSecretEncrypted",
   "rawKey",
-  "keySecret"
+  "keySecret",
+  "teamsWebhookUrl"
 ]);
 
 export interface EncryptedPayload {
@@ -640,4 +641,160 @@ export function containsSensitiveSecrets(config: any): boolean {
   }
 
   return false;
+}
+
+/**
+ * Evaluates whether a candidate masked string is the authentic, legitimate mask
+ * of a known raw secret produced by maskSecretValue().
+ *
+ * Prevents arbitrary caller-supplied bullet strings (e.g. "••••bogus") from masquerading
+ * as legitimate masks when no secret exists, or when the mask does not match the actual secret.
+ */
+export function isLegitimateSecretMask(maskedCandidate: string | undefined | null, rawSecret: string | undefined | null): boolean {
+  if (!rawSecret || typeof rawSecret !== "string" || !rawSecret.trim()) {
+    return false;
+  }
+  if (!maskedCandidate || typeof maskedCandidate !== "string") {
+    return false;
+  }
+  const expectedMask = maskSecretValue(rawSecret);
+  return maskedCandidate.trim() === expectedMask;
+}
+
+export interface ResolveSecretsOptions {
+  incomingConfig: any;
+  existingData?: any;
+}
+
+export interface ResolvedSecretsResult {
+  hasNewSensitiveSecrets: boolean;
+  invalidMaskFields: string[];
+  mergedSecrets: Record<string, any>;
+  finalConfigToStore: Record<string, any>;
+  secretsEncryptedPayload: EncryptedPayload | null;
+}
+
+/**
+ * Authoritatively resolves and merges integration secrets when saving configuration:
+ * 1. Recovers existing raw secrets from encrypted payloads or legacy records.
+ * 2. Authenticates masked round-trip values (preserves raw secret if legitimate; flags counterfeit masks).
+ * 3. Incorporates new raw secrets and flags them for mandatory encryption.
+ * 4. Preserves existing secrets when fields are omitted from partial updates.
+ * 5. Prepares sanitized configuration view for document storage.
+ */
+export function resolveIntegrationSecretsForSave(options: ResolveSecretsOptions): ResolvedSecretsResult {
+  const { incomingConfig = {}, existingData = {} } = options;
+
+  // 1. Recover existing decrypted secrets if available
+  let existingDecryptedSecrets: Record<string, any> = {};
+  if (existingData._encryptedSecrets && isIntegrationEncryptionConfigured()) {
+    try {
+      const decryptedText = decryptSecret(existingData._encryptedSecrets);
+      const parsed = JSON.parse(decryptedText);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existingDecryptedSecrets = parsed;
+      }
+    } catch {
+      existingDecryptedSecrets = {};
+    }
+  }
+
+  // Also check legacy plaintext fields in existingData.config (if _encryptedSecrets was absent)
+  if (existingData.config && typeof existingData.config === "object") {
+    for (const [k, v] of Object.entries(existingData.config)) {
+      const isSens = SENSITIVE_INTEGRATION_FIELDS.has(k) ||
+        k.toLowerCase().includes("secret") ||
+        k.toLowerCase().includes("token") ||
+        k.toLowerCase().includes("serviceaccount");
+      if (isSens && typeof v === "string" && v.trim().length > 0 && !v.includes("••••")) {
+        if (existingDecryptedSecrets[k] === undefined) {
+          existingDecryptedSecrets[k] = v;
+        }
+      }
+    }
+  }
+
+  let hasNewSensitiveSecrets = false;
+  const invalidMaskFields: string[] = [];
+  const mergedSecrets: Record<string, any> = { ...existingDecryptedSecrets };
+  const safeIncomingConfig = (incomingConfig && typeof incomingConfig === "object" && !Array.isArray(incomingConfig))
+    ? incomingConfig
+    : {};
+
+  // 2. Process incoming fields
+  for (const [key, value] of Object.entries(safeIncomingConfig)) {
+    const isSens = SENSITIVE_INTEGRATION_FIELDS.has(key) ||
+      key.toLowerCase().includes("secret") ||
+      key.toLowerCase().includes("token") ||
+      key.toLowerCase().includes("serviceaccount");
+
+    if (isSens) {
+      if (typeof value === "string") {
+        const trimmed = value.trim();
+        if (trimmed.length > 0) {
+          if (trimmed.includes("••••")) {
+            // Masked candidate: check whether it is a legitimate mask of the existing secret
+            const existingSecret = existingDecryptedSecrets[key];
+            if (isLegitimateSecretMask(trimmed, existingSecret)) {
+              // Legitimate mask: preserve existing raw secret
+              mergedSecrets[key] = existingSecret;
+            } else {
+              // Counterfeit or arbitrary caller-supplied string that merely resembles a mask!
+              invalidMaskFields.push(key);
+            }
+          } else {
+            // New raw secret provided
+            hasNewSensitiveSecrets = true;
+            mergedSecrets[key] = trimmed;
+          }
+        } else {
+          // Explicitly cleared with empty string
+          delete mergedSecrets[key];
+        }
+      } else if (value === null) {
+        // Explicitly cleared with null
+        delete mergedSecrets[key];
+      }
+    }
+  }
+
+  // 3. Prepare finalConfigToStore (sanitized view stored in document.config)
+  const baseConfig = { ...(existingData.config || {}), ...safeIncomingConfig };
+  const sanitizedMergedSecrets = sanitizeIntegrationConfig(mergedSecrets);
+  const finalConfigToStore: Record<string, any> = {
+    ...baseConfig,
+    ...sanitizedMergedSecrets
+  };
+
+  // Clean up any sensitive keys that were explicitly deleted
+  for (const [key, value] of Object.entries(safeIncomingConfig)) {
+    const isSens = SENSITIVE_INTEGRATION_FIELDS.has(key) ||
+      key.toLowerCase().includes("secret") ||
+      key.toLowerCase().includes("token") ||
+      key.toLowerCase().includes("serviceaccount");
+    if (isSens && (value === null || value === "")) {
+      delete finalConfigToStore[key];
+      delete finalConfigToStore[`has_${key}`];
+    }
+  }
+
+  // 4. Determine secretsEncryptedPayload
+  let secretsEncryptedPayload: EncryptedPayload | null = existingData._encryptedSecrets || null;
+
+  if (hasNewSensitiveSecrets) {
+    if (isIntegrationEncryptionConfigured()) {
+      secretsEncryptedPayload = encryptSecret(JSON.stringify(mergedSecrets));
+    }
+  } else if (!secretsEncryptedPayload && Object.keys(mergedSecrets).length > 0 && isIntegrationEncryptionConfigured()) {
+    // Opportunistically upgrade legacy unencrypted secrets to encrypted payload
+    secretsEncryptedPayload = encryptSecret(JSON.stringify(mergedSecrets));
+  }
+
+  return {
+    hasNewSensitiveSecrets,
+    invalidMaskFields,
+    mergedSecrets,
+    finalConfigToStore,
+    secretsEncryptedPayload
+  };
 }

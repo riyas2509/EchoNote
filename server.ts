@@ -84,7 +84,8 @@ import {
   decryptSecret,
   isIntegrationEncryptionConfigured,
   containsSensitiveSecrets,
-  maskSecretValue
+  maskSecretValue,
+  resolveIntegrationSecretsForSave
 } from "./lib/integrationSecurity.ts";
 import {
   verifyZoomWebhookSignature,
@@ -6647,11 +6648,25 @@ If you did not expect this invitation, you can safely ignore this email.
       const existingSnap = await docRef.get();
       const existingData = existingSnap.exists ? (existingSnap.data() || {}) : {};
 
-      const hasSensitiveSecrets = containsSensitiveSecrets(config);
-      let secretsEncryptedPayload: any = existingData._encryptedSecrets || null;
-      let finalConfigToStore = { ...(config || {}) };
+      const {
+        hasNewSensitiveSecrets,
+        invalidMaskFields,
+        finalConfigToStore,
+        secretsEncryptedPayload
+      } = resolveIntegrationSecretsForSave({
+        incomingConfig: config,
+        existingData
+      });
 
-      if (hasSensitiveSecrets) {
+      if (invalidMaskFields.length > 0) {
+        return res.status(400).json({
+          error: "INVALID_MASKED_CREDENTIAL",
+          message: `One or more masked credential values are invalid or unrecognized for fields: ${invalidMaskFields.join(", ")}. To retain an existing credential, submit the exact masked value previously returned by the API; to update it, provide the new raw credential.`,
+          fields: invalidMaskFields
+        });
+      }
+
+      if (hasNewSensitiveSecrets) {
         if (!isIntegrationEncryptionConfigured()) {
           return res.status(422).json({
             error: "ENCRYPTION_KEY_REQUIRED",
@@ -6659,13 +6674,6 @@ If you did not expect this invitation, you can safely ignore this email.
             requiresConfig: "INTEGRATION_ENCRYPTION_KEY"
           });
         }
-
-        // Encrypt the sensitive secret bundle
-        const encryptedBundle = encryptSecret(JSON.stringify(config));
-        secretsEncryptedPayload = encryptedBundle;
-
-        // In the primary document, store ONLY sanitized masked values
-        finalConfigToStore = sanitizeIntegrationConfig(config);
       }
 
       const isNextEnabled = enabled !== undefined ? Boolean(enabled) : (existingData.enabled ?? true);

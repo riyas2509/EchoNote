@@ -22,11 +22,18 @@ import {
   Database, 
   Power,
   Shield,
-  FileText
+  FileText,
+  Mic
 } from 'lucide-react';
 import { auth } from '../firebase';
 import { logAction } from '../services/auditService';
-import { getApiBaseUrl, getAuthHeaders, parseApiResponse } from '../lib/apiClient';
+import {
+  getApiBaseUrl,
+  getAuthHeaders,
+  parseApiResponse,
+  resolveZoomWebhookUrl,
+  maskHistoricalTeamsWebhookUrl
+} from '../lib/apiClient';
 import { Toaster, toast } from 'sonner';
 
 interface IntegrationsViewProps {
@@ -48,6 +55,8 @@ interface IntegrationItem {
   icon: React.ReactNode;
   brandColor: string;
   docsUrl: string;
+  isPlanned?: boolean;
+  phase?: string;
 }
 
 export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization, userProfile }) => {
@@ -111,30 +120,34 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
     },
     {
       id: 'zoom',
-      name: 'Zoom',
-      description: 'Auto-import Zoom cloud recordings, generating transcripts and intelligence analysis instantly.',
+      name: 'Zoom Cloud Recordings',
+      description: 'Auto-import Zoom cloud recordings via Server-to-Server OAuth and webhook subscriptions, generating transcripts and decision extraction.',
       category: 'video',
       icon: <Video className="text-sky-600" size={20} />,
       brandColor: 'border-l-sky-500 bg-sky-50/10',
-      docsUrl: 'https://zoom.us'
+      docsUrl: 'https://marketplace.zoom.us'
     },
     {
       id: 'google-meet',
-      name: 'Google Meet',
-      description: 'Leverage our real-time recorder plugin to automatically capture and process Google Meet sessions.',
+      name: 'Google Meet — Google Drive Sync',
+      description: 'Import recorded Google Meet sessions from your Google Drive Meet Recordings folder. Integration is planned for Phase 2.',
       category: 'video',
       icon: <Video className="text-teal-600" size={20} />,
       brandColor: 'border-l-teal-500 bg-teal-50/10',
-      docsUrl: 'https://meet.google.com'
+      docsUrl: 'https://meet.google.com',
+      isPlanned: true,
+      phase: 'Phase 2'
     },
     {
       id: 'microsoft-teams',
-      name: 'Microsoft Teams',
-      description: 'Live-feed integration for Teams video calls, processing meetings in secure corporate workspaces.',
+      name: 'Microsoft Teams — OneDrive & SharePoint Sync',
+      description: 'Import recorded Teams meetings through Microsoft Graph from OneDrive and SharePoint. Integration is planned for Phase 2.',
       category: 'video',
       icon: <Video className="text-indigo-600" size={20} />,
       brandColor: 'border-l-indigo-500 bg-indigo-50/10',
-      docsUrl: 'https://microsoft.com/microsoft-teams'
+      docsUrl: 'https://microsoft.com/microsoft-teams',
+      isPlanned: true,
+      phase: 'Phase 2'
     },
     {
       id: 'zapier',
@@ -255,10 +268,14 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
 
   const handleToggleIntegration = async (id: string, currentEnabled: boolean) => {
     try {
+      const item = availableIntegrations.find(i => i.id === id);
+      if (item?.isPlanned) {
+        toast.info(`"${item.name}" is planned for Phase 2 and cannot be activated yet.`);
+        return;
+      }
+
       const nextEnabled = !currentEnabled;
       const nextStatus = nextEnabled ? 'connected' : 'disconnected';
-      const item = availableIntegrations.find(i => i.id === id);
-
       const existingConfig = integrationStates[id]?.config || {};
 
       if (!auth?.currentUser) {
@@ -327,6 +344,11 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
 
     try {
       const item = availableIntegrations.find(i => i.id === configuringId);
+      if (item?.isPlanned) {
+        toast.info(`"${item.name}" is planned for Phase 2 and cannot be configured yet.`);
+        setConfiguringId(null);
+        return;
+      }
 
       if (!auth?.currentUser) {
         // Guest Mode: Update local state only
@@ -844,6 +866,28 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
         </div>
       </div>
 
+      {/* Phase 1 Local & Direct Audio Banner */}
+      <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+        <div className="flex items-start gap-3.5">
+          <div className="p-2.5 bg-indigo-50 border border-indigo-150 rounded-xl text-indigo-600 shrink-0 mt-0.5 sm:mt-0">
+            <Mic size={20} />
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                Direct Audio Upload & Local Microphone Recording
+              </h3>
+              <span className="text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                Phase 1 Active
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-600 font-medium leading-relaxed max-w-3xl">
+              EchoNote currently supports in-browser microphone capture for live in-person conversations and drag-and-drop audio uploads (MP3, WAV, M4A, AAC). To record or upload directly, navigate to the <strong className="text-slate-800">Record & Transcribe</strong> workflow in the top navigation.
+            </p>
+          </div>
+        </div>
+      </div>
+
       {/* Grid Subtab Selectors */}
       <div className="flex flex-wrap gap-1 bg-slate-100 p-1 rounded-xl self-start">
         {[
@@ -888,26 +932,48 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
 
                   {/* Toggle Switch */}
                   <div className="flex items-center gap-2">
-                    <span className={`text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full ${
-                      isEnabled 
-                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-100' 
-                        : 'bg-slate-100 text-slate-500 border border-slate-200'
-                    }`}>
-                      {isEnabled ? 'Active' : 'Disabled'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleToggleIntegration(item.id, isEnabled)}
-                      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                        isEnabled ? 'bg-indigo-600' : 'bg-slate-200'
-                      }`}
-                    >
-                      <span
-                        className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                          isEnabled ? 'translate-x-4' : 'translate-x-0'
+                    {item.isPlanned ? (
+                      <span className="text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                        Coming in Phase 2
+                      </span>
+                    ) : (
+                      <span className={`text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full ${
+                        isEnabled
+                          ? (item.id === 'zoom'
+                              ? (state.config?.zoomAccountId || state.config?.zoomClientId
+                                  ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                                  : 'bg-slate-100 text-slate-600 border border-slate-200')
+                              : 'bg-emerald-50 text-emerald-700 border border-emerald-100')
+                          : 'bg-slate-100 text-slate-500 border border-slate-200'
+                      }`}>
+                        {isEnabled ? (item.id === 'zoom' ? 'Configured' : 'Configured') : 'Disabled'}
+                      </span>
+                    )}
+
+                    {item.isPlanned ? (
+                      <button
+                        type="button"
+                        disabled={true}
+                        aria-label={`${item.name} is planned for Phase 2 and cannot be activated`}
+                        className="relative inline-flex h-5 w-9 shrink-0 cursor-not-allowed rounded-full border-2 border-transparent bg-slate-200 opacity-50"
+                      >
+                        <span className="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 translate-x-0" />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleToggleIntegration(item.id, isEnabled)}
+                        className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                          isEnabled ? 'bg-indigo-600' : 'bg-slate-200'
                         }`}
-                      />
-                    </button>
+                      >
+                        <span
+                          className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                            isEnabled ? 'translate-x-4' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -927,8 +993,17 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
                   onClick={() => handleOpenConfig(item.id)}
                   className="flex-1 py-1.5 px-3 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg text-[10px] font-bold text-slate-700 uppercase tracking-wider flex items-center justify-center gap-1 transition-all"
                 >
-                  <Settings size={12} className="text-slate-500" />
-                  Configure
+                  {item.isPlanned ? (
+                    <>
+                      <Info size={12} className="text-slate-500" />
+                      Roadmap Details
+                    </>
+                  ) : (
+                    <>
+                      <Settings size={12} className="text-slate-500" />
+                      Configure
+                    </>
+                  )}
                 </button>
                 <a
                   href={item.docsUrl}
@@ -1102,8 +1177,77 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
 
                 {/* Zoom fields */}
                 {configuringId === 'zoom' && (
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-4">
+                    <div className="p-3.5 bg-sky-50/60 border border-sky-150 rounded-xl space-y-1.5 text-[11px] text-sky-950">
+                      <div className="font-bold flex items-center gap-1.5 text-sky-900 text-xs">
+                        <Video size={14} className="text-sky-600" /> Zoom Server-to-Server OAuth Setup
+                      </div>
+                      <p className="text-[10px] text-sky-800 leading-relaxed font-medium">
+                        EchoNote integrates with Zoom using <strong>Server-to-Server OAuth</strong>. Create a Server-to-Server app in your <a href="https://marketplace.zoom.us/develop/create" target="_blank" rel="noreferrer" className="underline font-semibold hover:text-sky-950">Zoom App Marketplace</a> and provide the Account ID, Client ID, and Client Secret below. EchoNote securely encrypts these credentials at rest.
+                      </p>
+                    </div>
+
+                    <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1 text-[10px] text-slate-600">
+                      <div className="font-semibold text-slate-700 flex items-center gap-1">
+                        <Zap size={12} className="text-amber-500" /> Required Zoom Event Subscription
+                      </div>
+                      <p className="leading-relaxed">
+                        In your Zoom app's <strong>Feature &gt; Event Subscriptions</strong>, add an event subscription with the event: <code className="bg-slate-200/80 text-slate-900 px-1 py-0.5 rounded font-mono font-semibold">recording.completed</code>.
+                      </p>
+                    </div>
+
+                    {(() => {
+                      const resolution = resolveZoomWebhookUrl();
+                      const isResolved = resolution.status === 'resolved' && Boolean(resolution.url);
+                      const displayValue = isResolved
+                        ? resolution.url!
+                        : 'Webhook URL unavailable for this environment';
+
+                      return (
+                        <div className="space-y-1">
+                          <label className="block text-[9px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                            EchoNote Webhook Endpoint URL
+                          </label>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              readOnly
+                              value={displayValue}
+                              className={`w-full px-3 py-1.5 rounded-xl border text-[10px] font-mono focus:outline-none select-all ${
+                                isResolved
+                                  ? 'border-slate-200 bg-slate-50 text-slate-700'
+                                  : 'border-amber-200 bg-amber-50/60 text-amber-800 italic'
+                              }`}
+                            />
+                            {isResolved ? (
+                              <button
+                                type="button"
+                                onClick={() => copyToClipboard(displayValue, "Zoom Webhook URL copied to clipboard")}
+                                className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-xl text-[10px] font-bold text-slate-600 flex items-center gap-1 whitespace-nowrap transition-colors"
+                              >
+                                <Copy size={12} /> Copy
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={true}
+                                title="Webhook URL resolution is unavailable in this environment"
+                                className="px-3 py-1.5 bg-slate-100 border border-slate-200 rounded-xl text-[10px] font-bold text-slate-400 flex items-center gap-1 whitespace-nowrap cursor-not-allowed opacity-50"
+                              >
+                                <Copy size={12} /> Copy
+                              </button>
+                            )}
+                          </div>
+                          <p className="text-[9px] text-slate-400">
+                            {isResolved
+                              ? "Paste this endpoint into your Zoom App's Event Notification Endpoint URL. Zoom will verify it automatically using our CRC challenge responder."
+                              : "The public webhook endpoint cannot be safely determined in this environment. In production deployments, this field displays your confirmed Cloud Run webhook address."}
+                          </p>
+                        </div>
+                      );
+                    })()}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                       <div>
                         <label className="block text-[9px] font-bold text-slate-500 uppercase tracking-wider mb-1">Zoom Account ID</label>
                         <input
@@ -1152,54 +1296,63 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
 
                 {/* Google Meet fields */}
                 {configuringId === 'google-meet' && (
-                  <div className="space-y-3">
-                    <div>
-                      <label className="block text-[9px] font-bold text-slate-500 uppercase tracking-wider mb-1">Google API Client ID (Meet integration)</label>
-                      <input
-                        type="text"
-                        placeholder="apps.googleusercontent.com Client ID"
-                        value={formData.meetClientId || ''}
-                        onChange={(e) => setFormData(prev => ({ ...prev, meetClientId: e.target.value }))}
-                        className="w-full px-3 py-1.5 rounded-xl border border-slate-200 text-[11px] bg-white focus:outline-none focus:border-indigo-600"
-                        required
-                      />
+                  <div className="space-y-4">
+                    <div className="p-4 bg-teal-50/50 border border-teal-200/80 rounded-xl space-y-2">
+                      <div className="flex items-center gap-2 text-teal-800 font-bold text-xs uppercase tracking-wider">
+                        <Video size={14} className="text-teal-600" /> Google Meet Integration (Planned for Phase 2)
+                      </div>
+                      <p className="text-[11px] text-teal-900 leading-relaxed font-medium">
+                        Import recorded Google Meet sessions directly from your Google Drive <code className="bg-teal-100/80 px-1.5 py-0.5 rounded text-teal-900 font-mono text-[10px]">Meet Recordings</code> folder. EchoNote will watch for new recordings, download the audio, transcribe via Gemini AI, and extract project-level action items.
+                      </p>
+                      <div className="p-3 bg-white border border-teal-100 rounded-lg text-[10px] text-slate-600 space-y-1.5">
+                        <div className="font-semibold text-slate-800">Architecture & Roadmap Note:</div>
+                        <div>• In-call live bot capture is not currently available and is deferred to Phase 3.</div>
+                        <div>• Phase 2 uses read-only Google Workspace Drive sync for completed meeting recordings.</div>
+                        <div>• Configuration inputs and activation controls are disabled until the Phase 2 release.</div>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        id="meetAutoRecord"
-                        checked={formData.meetAutoRecord || false}
-                        onChange={(e) => setFormData(prev => ({ ...prev, meetAutoRecord: e.target.checked }))}
-                        className="rounded text-indigo-600"
-                      />
-                      <label htmlFor="meetAutoRecord" className="text-[10px] font-semibold text-slate-600">Auto-inject EchoNote bot when calendar matches meet.google.com link</label>
+                    <div className="flex items-center justify-between text-xs text-slate-500 bg-slate-50 p-3 rounded-xl border border-slate-200/60">
+                      <span className="font-medium text-[11px] text-slate-600">Roadmap Milestone: Phase 2 (Enterprise Cloud Sync)</span>
+                      <span className="text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">Coming in Phase 2</span>
                     </div>
                   </div>
                 )}
 
                 {/* Microsoft Teams fields */}
                 {configuringId === 'microsoft-teams' && (
-                  <div className="space-y-3">
-                    <div>
-                      <label className="block text-[9px] font-bold text-slate-500 uppercase tracking-wider mb-1">Teams Channel Webhook URL</label>
-                      <input
-                        type="url"
-                        placeholder="https://outlook.office.com/webhook/..."
-                        value={formData.teamsWebhookUrl || ''}
-                        onChange={(e) => setFormData(prev => ({ ...prev, teamsWebhookUrl: e.target.value }))}
-                        className="w-full px-3 py-1.5 rounded-xl border border-slate-200 text-[11px] bg-white focus:outline-none focus:border-indigo-600"
-                        required
-                      />
+                  <div className="space-y-4">
+                    <div className="p-4 bg-indigo-50/50 border border-indigo-200/80 rounded-xl space-y-2">
+                      <div className="flex items-center gap-2 text-indigo-800 font-bold text-xs uppercase tracking-wider">
+                        <Video size={14} className="text-indigo-600" /> Microsoft Teams Integration (Planned for Phase 2)
+                      </div>
+                      <p className="text-[11px] text-indigo-900 leading-relaxed font-medium">
+                        Import recorded Teams meetings through Microsoft Graph from OneDrive and SharePoint. EchoNote will monitor recorded meetings, download audio streams via secure delegated permissions, and link decisions to organizational memory.
+                      </p>
+                      <div className="p-3 bg-white border border-indigo-100 rounded-lg text-[10px] text-slate-600 space-y-1.5">
+                        <div className="font-semibold text-slate-800">Architecture & Roadmap Note:</div>
+                        <div>• Real-time in-call video/audio feed capture is not implemented.</div>
+                        <div>• Incoming channel webhooks do not support meeting audio ingestion and are not active.</div>
+                        <div>• Phase 2 will introduce official Azure AD Microsoft Graph recording sync.</div>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        id="teamsBroadcaster"
-                        checked={formData.teamsBroadcaster || false}
-                        onChange={(e) => setFormData(prev => ({ ...prev, teamsBroadcaster: e.target.checked }))}
-                        className="rounded text-indigo-600"
-                      />
-                      <label htmlFor="teamsBroadcaster" className="text-[10px] font-semibold text-slate-600">Broadcast key decision items and transcripts directly on Teams Channels</label>
+                    {/* Preserve existing historical webhook configuration if present */}
+                    {formData.teamsWebhookUrl && (
+                      <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-[10px] text-slate-500 space-y-1.5">
+                        <div className="font-semibold text-slate-600 flex items-center justify-between">
+                          <span>Preserved Historical Webhook URL:</span>
+                          <span className="text-[9px] font-mono font-medium text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded">Masked</span>
+                        </div>
+                        <div className="font-mono text-slate-600 bg-slate-100/70 px-2.5 py-1.5 rounded-lg border border-slate-200/60 truncate select-none">
+                          {maskHistoricalTeamsWebhookUrl(formData.teamsWebhookUrl)}
+                        </div>
+                        <p className="text-[9px] text-slate-400 leading-normal">
+                          Stored safely at rest. Query signatures and tokens are masked to protect channel integrity. Backend dispatcher is inactive pending notification service release.
+                        </p>
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between text-xs text-slate-500 bg-slate-50 p-3 rounded-xl border border-slate-200/60">
+                      <span className="font-medium text-[11px] text-slate-600">Roadmap Milestone: Phase 2 (Enterprise Cloud Sync)</span>
+                      <span className="text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">Coming in Phase 2</span>
                     </div>
                   </div>
                 )}
@@ -1249,19 +1402,31 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
                 )}
 
                 <div className="flex gap-2 pt-2">
-                  <button
-                    type="submit"
-                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[11px] font-bold uppercase tracking-wider transition-all shadow-sm"
-                  >
-                    Save Configuration
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfiguringId(null)}
-                    className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl text-[11px] font-bold uppercase tracking-wider transition-all"
-                  >
-                    Cancel
-                  </button>
+                  {item.isPlanned ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfiguringId(null)}
+                      className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-xl text-[11px] font-bold uppercase tracking-wider transition-all"
+                    >
+                      Close Roadmap Details
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="submit"
+                        className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[11px] font-bold uppercase tracking-wider transition-all shadow-sm"
+                      >
+                        Save Configuration
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfiguringId(null)}
+                        className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl text-[11px] font-bold uppercase tracking-wider transition-all"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  )}
                 </div>
               </form>
             </motion.div>
