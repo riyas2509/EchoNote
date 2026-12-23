@@ -1912,8 +1912,13 @@ export function registerOrganizationSecurityRoutes(
 
         return res.json({ success: true, eventId, status: "resolved" });
       } catch (err: any) {
+        const status = err?.statusCode === 404 ? 404 : 500;
         console.error("❌ Failed to resolve security event:", err?.message || err);
-        return res.status(500).json({ error: "Internal Server Error", message: "Failed to resolve security event." });
+        return res.status(status).json({
+          error: status === 404 ? "Not Found" : "Internal Server Error",
+          ...(err?.code ? { code: err.code } : {}),
+          message: status === 404 ? (err?.message || "Security event not found.") : "Failed to resolve security event."
+        });
       }
     }
   );
