@@ -1866,31 +1866,38 @@ export function registerOrganizationSecurityRoutes(
       const { organizationId, eventId } = req.params;
       try {
         const orgRef = db.collection("organizations").doc(organizationId);
-        const orgSnap = await orgRef.get();
-        if (!orgSnap.exists) {
-          return res.status(404).json({ error: "Not Found", message: "Organization not found." });
-        }
-
-        const sec = orgSnap.data()?.securitySettings || {};
-        const events: any[] = Array.isArray(sec.securityEvents) ? sec.securityEvents : [];
-        let resolvedEventName = eventId;
-        let found = false;
-
-        const updatedEvents = events.map((ev) => {
-          if (ev && String(ev.id) === eventId) {
-            found = true;
-            resolvedEventName = String(ev.event || eventId);
-            return { ...ev, status: "resolved", resolvedAt: new Date().toISOString(), resolvedBy: req.user!.uid };
+        const resolvedAt = new Date().toISOString();
+        const resolvedEventName = await db.runTransaction(async (tx: admin.firestore.Transaction) => {
+          const orgSnap = await tx.get(orgRef);
+          if (!orgSnap.exists) {
+            const err: any = new Error("Organization not found.");
+            err.statusCode = 404;
+            err.code = "ORGANIZATION_NOT_FOUND";
+            throw err;
           }
-          return ev;
-        });
 
-        if (!found) {
-          return res.status(404).json({ error: "Not Found", message: "Security event not found." });
-        }
+          const sec = orgSnap.data()?.securitySettings || {};
+          const events: any[] = Array.isArray(sec.securityEvents) ? sec.securityEvents : [];
+          let eventName: string | null = null;
+          const updatedEvents = events.map((ev) => {
+            if (ev && String(ev.id) === eventId) {
+              eventName = String(ev.event || eventId);
+              return { ...ev, status: "resolved", resolvedAt, resolvedBy: req.user!.uid };
+            }
+            return ev;
+          });
 
-        await orgRef.update({
-          "securitySettings.securityEvents": updatedEvents
+          if (eventName === null) {
+            const err: any = new Error("Security event not found.");
+            err.statusCode = 404;
+            err.code = "SECURITY_EVENT_NOT_FOUND";
+            throw err;
+          }
+
+          tx.update(orgRef, {
+            "securitySettings.securityEvents": updatedEvents
+          });
+          return eventName;
         });
 
         await recordOrgAuditEvent(db, {
@@ -1898,7 +1905,7 @@ export function registerOrganizationSecurityRoutes(
           actorUserId: req.user!.uid,
           actorEmail: req.user!.email || "Admin",
           action: "SECURITY_EVENT_RESOLVED",
-          timestamp: new Date().toISOString(),
+          timestamp: resolvedAt,
           source: "api",
           details: `Resolved alert: "${resolvedEventName}".`
         });
