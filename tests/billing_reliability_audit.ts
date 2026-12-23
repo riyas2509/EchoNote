@@ -1105,10 +1105,14 @@ async function runTests() {
       subscriptionId: "sub_exp", event: "subscription.cancelled", notesUserId: "u_attacker", eventTimestampSec: pastSec + 1, nowMs
     });
     assert(
-      expRes.downgradedUser === true && haltRes.downgradedUser === true &&
+      expRes.downgradedUser === true && haltRes.downgradedUser === false &&
+      haltRes.skippedUserDowngradeReason === "PAYMENT_SUSPENDED" &&
+      (await db.collection("subscriptions").doc("sub_halt").get()).data().status === "halted" &&
+      (await db.collection("users").doc("u_halt").get()).data().plan === "pro" &&
+      (await db.collection("users").doc("u_halt").get()).data().subscriptionId === "sub_halt" &&
       missingRes.quarantined === true && missingRes.errorCode === "SUBSCRIPTION_NOT_FOUND" &&
       mismatchRes.quarantined === true && mismatchRes.errorCode === "OWNERSHIP_MISMATCH",
-      "Expired/halted downgrade current subscriptions; missing or mismatched ownership quarantines non-destructively"
+      "Expired subscriptions downgrade; halted subscriptions preserve the paid profile while recording payment suspension; missing or mismatched ownership quarantines non-destructively"
     );
   }
 
@@ -1447,12 +1451,16 @@ async function runTests() {
       nowMs
     });
     const manualAfterHalt = await assertManualTranscriptionAllowed(db as any, "u_imm");
+    const userAfterHalt = (await db.collection("users").doc("u_imm").get()).data();
+    const subAfterHalt = (await db.collection("subscriptions").doc("sub_imm").get()).data();
 
     assert(
       entBefore.ok === true && entBefore.entitlement.effectivePlan === "pro" && entBefore.entitlement.manualTranscriptionAllowed === true &&
       entAfter.ok === true && entAfter.entitlement.effectivePlan === "free" && entAfter.entitlement.manualTranscriptionAllowed === false &&
-      manualAfterHalt.allowed === false && manualAfterHalt.code === "MANUAL_TRANSCRIPTION_NOT_ALLOWED",
-      "Real quota authorization preserves paid access before paid-through boundary, expires at boundary, and blocks after immediate terminal event"
+      manualAfterHalt.allowed === false && manualAfterHalt.code === "MANUAL_TRANSCRIPTION_NOT_ALLOWED" &&
+      userAfterHalt.plan === "pro" && userAfterHalt.subscriptionId === "sub_imm" &&
+      subAfterHalt.status === "halted",
+      "Real quota authorization preserves paid access before paid-through boundary, expires at boundary, and suspends entitlements on halt without erasing paid-plan linkage"
     );
   }
 
