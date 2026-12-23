@@ -25424,7 +25424,13 @@ export function createVerifyPaymentHandler(options: {
           paymentId: razorpay_payment_id,
           callerUserId: userId,
           source: "verify-payment",
-          paymentAmount: paymentAmountPaise / 100
+          planIdHint: planId,
+          billingCycleHint: billingCycle,
+          currentEndTimestamp: providerSub.current_end,
+          paymentAmount: paymentAmountPaise / 100,
+          ...(typeof providerPayment.created_at === "number" && Number.isFinite(providerPayment.created_at)
+            ? { eventTimestampSec: providerPayment.created_at }
+            : {})
         });
 
         if (!fulfillment.success) {
