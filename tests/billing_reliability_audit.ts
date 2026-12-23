@@ -1878,18 +1878,17 @@ async function runTests() {
     const subAfter = (await db.collection("subscriptions").doc("sub_dg_team").get()).data();
 
     assert(
-      resStatus === 200 && resBody?.success === true && resBody?.plan === "free" &&
-      cancelCalls.length === 1 && cancelCalls[0].id === "sub_dg_team" && cancelCalls[0].atCycleEnd === false &&
-      userAfter.plan === "free" &&
-      userAfter.monthlyMinuteLimit === SERVER_PLAN_LIMITS.free.minutes &&
-      userAfter.monthlyThinkingLimit === SERVER_PLAN_LIMITS.free.thinking &&
-      userAfter.subscriptionId === null &&
-      userAfter.subscriptionStatus === "free" &&
-      userAfter.downgradeInProgress === false &&
-      subAfter.status === "cancelled" &&
-      subAfter.downgradeInProgress === false &&
-      typeof subAfter.terminalEventTimestampMs === "number",
-      "30.1 & 30.16 Team -> Free immediate downgrade cancels Razorpay sub, marks sub cancelled, and sets Free limits"
+      resStatus === 200 && resBody?.success === true && resBody?.pendingPlan === "free" &&
+      resBody?.plan === "team" && resBody?.cancelAtCycleEnd === true &&
+      cancelCalls.length === 1 && cancelCalls[0].id === "sub_dg_team" && cancelCalls[0].atCycleEnd === true &&
+      userAfter.plan === "team" &&
+      userAfter.monthlyMinuteLimit === 5000 &&
+      userAfter.monthlyThinkingLimit === 1500 &&
+      userAfter.subscriptionId === "sub_dg_team" &&
+      subAfter.cancelAtCycleEndRequested === true &&
+      subAfter.cancelRequestedBy === "u_dg_team" &&
+      subAfter.status === "active",
+      "30.1 & 30.16 Team -> Free schedules cycle-end cancellation and preserves paid plan, limits, and subscription linkage"
     );
 
     assert(
@@ -1902,7 +1901,7 @@ async function runTests() {
       userAfter.aiTopupReservedCount === 1 &&
       userAfter.transcriptionReservedMinutes === 15 &&
       userAfter.displayName === "Team User",
-      "30.15 Immediate downgrade preserves top-up balances, usage counters, active reservations, and profile fields"
+      "30.15 Cycle-end downgrade request preserves top-up balances, usage counters, active reservations, and profile fields"
     );
   }
 
