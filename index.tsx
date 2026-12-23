@@ -1,7 +1,7 @@
 
 import React, { Component, ErrorInfo, ReactNode } from 'react';
 import ReactDOM from 'react-dom/client';
-import { BrowserRouter } from 'react-router-dom';
+import { createBrowserRouter, RouterProvider } from 'react-router-dom';
 import App from './App';
 import { FirebaseProvider } from './components/FirebaseProvider';
 import { DemoWorkspaceProvider } from './lib/demoStateManager';
@@ -97,15 +97,20 @@ if (!rootElement) {
   throw new Error("Could not find root element to mount to");
 }
 
+const router = createBrowserRouter([
+  {
+    path: '*',
+    element: <App />
+  }
+]);
+
 const root = ReactDOM.createRoot(rootElement);
 root.render(
   <React.StrictMode>
     <AppErrorBoundary>
       <FirebaseProvider>
         <DemoWorkspaceProvider>
-          <BrowserRouter>
-            <App />
-          </BrowserRouter>
+          <RouterProvider router={router} />
         </DemoWorkspaceProvider>
       </FirebaseProvider>
     </AppErrorBoundary>

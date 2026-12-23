@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from "express";
 import admin from "firebase-admin";
-import { getAdminFirestore, getFirebaseConfig } from "../lib/firebaseAdmin.ts";
+import crypto from "crypto";
+import { getAdminFirestore, getFirebaseConfig, getFirestoreRestBaseUrl } from "../lib/firebaseAdmin.ts";
 import { isProductionEnvironment } from "./billingFulfillment.ts";
 import { verifyRecoveryTicket } from "../lib/recoveryCodes.ts";
 import {
@@ -44,16 +45,8 @@ export function parseFirestoreRestFields(fields: Record<string, any>): Record<st
   return result;
 }
 
-export interface AuthenticatedRequest extends Request {
-  user?: admin.auth.DecodedIdToken & {
-    orgId?: string;
-    orgRole?: AuthoritativeOrgRole;
-    role?: 'admin' | 'user';
-    platform_admin?: boolean;
-    isOwner?: boolean;
-    idToken?: string;
-  };
-}
+import type { AuthenticatedRequest } from '../types.ts';
+export type { AuthenticatedRequest };
 
 export const ROLE_HIERARCHY: Record<AuthoritativeOrgRole, number> = {
   owner: 5,
@@ -152,7 +145,7 @@ export function evaluateOrgMfaPolicy(
   userRole: AuthoritativeOrgRole | string,
   hasMfaActive: boolean
 ): { allowed: boolean; violationReason?: string; requirement: MfaRequirementPolicy } {
-  const rawReq = policy?.mfaRequirement;
+  const rawReq = policy?.mfaRequirement || (policy as any)?.mfaPolicy;
   let requirement: MfaRequirementPolicy = 'MFA_OPTIONAL';
 
   if (rawReq === 'MFA_ENFORCED_ALL' || rawReq === 'MFA_REQUIRED_ALL') {
@@ -224,6 +217,1005 @@ export function createMfaForbiddenResponse(
     mfaEnrolled: isEnrolled,
     ...extra
   };
+}
+
+/**
+ * Verifies whether the authenticated session user has a verified email claim.
+ * Requires explicit boolean true; fails closed on missing, false, malformed, or non-boolean claims.
+ */
+export function isUserEmailVerified(user?: any): boolean {
+  if (!user || typeof user !== 'object') {
+    return false;
+  }
+  if (user.email_verified === true) {
+    return true;
+  }
+  if (user.token && typeof user.token === 'object' && user.token.email_verified === true) {
+    return true;
+  }
+  if (user.claims && typeof user.claims === 'object' && user.claims.email_verified === true) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Normalizes email address for consistent, case-insensitive comparison.
+ */
+export function normalizeEmail(email?: any): string {
+  if (typeof email !== 'string') {
+    return '';
+  }
+  return email.trim().toLowerCase();
+}
+
+/**
+ * Authoritative check for Organization Ownership.
+ * Enforces:
+ * 1. UID-based ownership (ownerId === authenticated UID) is authoritative.
+ * 2. If UID is available on the organization doc and caller has a UID, but they do NOT match,
+ *    do NOT fall back to email ownership ("Do not introduce an email-based fallback when the UID is available but does not match").
+ * 3. If the organization doc specifies an ownerId, only that matching UID may establish ownership.
+ * 4. Email-based ownership fallback is ONLY permitted when:
+ *    - The organization document does NOT specify an ownerId (owner identified only by email),
+ *    - The caller's authenticated Firebase token explicitly contains email_verified === true,
+ *    - The caller's email matches orgData.ownerEmail (case-insensitively, trimmed).
+ *    Fails closed on missing, false, malformed, or non-boolean email_verified claim.
+ */
+export function isVerifiedOrgOwner(
+  orgData: any,
+  sessionUser?: any,
+  explicitUserEmail?: string
+): boolean {
+  if (!orgData || typeof orgData !== 'object') {
+    return false;
+  }
+
+  const callerUid = typeof sessionUser?.uid === 'string' && sessionUser.uid.trim()
+    ? sessionUser.uid.trim()
+    : undefined;
+
+  const orgOwnerId = typeof orgData.ownerId === 'string' && orgData.ownerId.trim()
+    ? orgData.ownerId.trim()
+    : undefined;
+
+  // 1. Authoritative UID match
+  if (callerUid && orgOwnerId) {
+    if (callerUid === orgOwnerId) {
+      return true;
+    }
+    // UID is available on both organization doc and caller session, but does not match.
+    // Do not introduce an email-based fallback when the UID is available but does not match.
+    return false;
+  }
+
+  // 2. If organization doc explicitly specifies an ownerId, ownership is bound to that UID.
+  // A caller without a matching UID cannot claim ownership via email fallback.
+  if (orgOwnerId) {
+    return false;
+  }
+
+  // 3. Email-based ownership fallback (for organizations where owner is identified only by email)
+  const normalizedOrgOwnerEmail = normalizeEmail(orgData.ownerEmail);
+  const effectiveCallerEmail = normalizeEmail(
+    explicitUserEmail || sessionUser?.email || sessionUser?.token?.email
+  );
+
+  if (!normalizedOrgOwnerEmail || !effectiveCallerEmail) {
+    return false;
+  }
+
+  if (normalizedOrgOwnerEmail !== effectiveCallerEmail) {
+    return false;
+  }
+
+  // Caller's email matches orgData.ownerEmail.
+  // Authenticated token MUST explicitly contain email_verified === true.
+  if (!isUserEmailVerified(sessionUser)) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Authoritative check for Recording Ownership.
+ * Enforces:
+ * 1. UID-based ownership (record.userId === authenticated UID) is authoritative.
+ * 2. If UID is available on the recording doc and caller has a UID, but they do NOT match,
+ *    an email match is NOT allowed to override a present but non-matching recording owner UID.
+ * 3. If the recording doc specifies an owner UID, only that matching UID may establish ownership.
+ * 4. Legacy email-based ownership fallback is ONLY permitted when:
+ *    - The recording has no authoritative owner UID (record.userId is absent, empty, or unusable).
+ *    - The caller's email matches the recording's owner email (ownerEmail or userEmail) after safe normalization.
+ *    - The authenticated Firebase token explicitly contains email_verified === true as a boolean.
+ *    Fails closed on missing, false, malformed, or non-boolean email_verified claim.
+ */
+export function isVerifiedRecordingOwner(
+  record: any,
+  sessionUser?: any,
+  explicitUserEmail?: string
+): boolean {
+  if (!record || typeof record !== 'object') {
+    return false;
+  }
+
+  const callerUid = typeof sessionUser?.uid === 'string' && sessionUser.uid.trim()
+    ? sessionUser.uid.trim()
+    : undefined;
+
+  const recordOwnerId = typeof record.userId === 'string' && record.userId.trim()
+    ? record.userId.trim()
+    : undefined;
+
+  // 1. Authoritative UID match
+  if (callerUid && recordOwnerId) {
+    if (callerUid === recordOwnerId) {
+      return true;
+    }
+    // UID is available on both the recording and caller session, but does not match.
+    // Do not allow an email match to override a present but non-matching recording owner UID.
+    return false;
+  }
+
+  // 2. If recording doc explicitly specifies an ownerId, ownership is bound to that UID.
+  // A caller without a matching UID cannot claim ownership via email fallback.
+  if (recordOwnerId) {
+    return false;
+  }
+
+  // 3. Legacy email-only recording ownership fallback (when record has no usable userId):
+  const rawRecordOwnerEmail = record.ownerEmail || record.userEmail;
+  const normalizedRecordOwnerEmail = normalizeEmail(rawRecordOwnerEmail);
+  const effectiveCallerEmail = normalizeEmail(
+    explicitUserEmail || sessionUser?.email || sessionUser?.token?.email
+  );
+
+  if (!normalizedRecordOwnerEmail || !effectiveCallerEmail) {
+    return false;
+  }
+
+  if (normalizedRecordOwnerEmail !== effectiveCallerEmail) {
+    return false;
+  }
+
+  // Caller's email matches recording owner email.
+  // Authenticated Firebase token MUST explicitly contain email_verified === true.
+  if (!isUserEmailVerified(sessionUser)) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Evaluates authorization for removing a recording association from a project
+ * (DELETE /api/recordings/:id/projects/:projectId).
+ *
+ * Requirements:
+ * - Platform administrator: authorized unconditionally.
+ * - Target project administrator (role: owner/admin or canEditContent: true): authorized.
+ * - Recording owner (verified UID or verified legacy email): authorized ONLY IF they are also a member of the target project.
+ * - Otherwise denied.
+ */
+export function evaluateRecordingAssociationRemovalAuth(
+  user: any,
+  record: any,
+  targetProjAccess: any,
+  callerEmail?: string
+): {
+  authorized: boolean;
+  isPlatformAdmin: boolean;
+  isTargetProjAdmin: boolean;
+  isOwner: boolean;
+  isTargetProjMember: boolean;
+  denialReason?: string;
+} {
+  const isPlatformAdmin = targetProjAccess && typeof targetProjAccess.isPlatformAdmin === 'boolean'
+    ? targetProjAccess.isPlatformAdmin
+    : Boolean(
+        user?.platform_admin === true ||
+        user?.role === 'admin' ||
+        user?.claims?.platform_admin === true
+      );
+
+  const isTargetProjAdmin = Boolean(
+    targetProjAccess?.hasAccess && (
+      targetProjAccess.role === 'owner' ||
+      targetProjAccess.role === 'admin' ||
+      targetProjAccess.permissions?.canEditContent === true
+    )
+  );
+
+  const isOwner = isVerifiedRecordingOwner(record, user, callerEmail);
+  const isTargetProjMember = Boolean(targetProjAccess?.hasAccess);
+
+  const authorized = isPlatformAdmin || isTargetProjAdmin || (isOwner && isTargetProjMember);
+
+  const denialReason = authorized
+    ? undefined
+    : (isOwner && !isTargetProjMember
+        ? "Recording owner must be a member of the target project to remove association."
+        : "Only project administrators or project members who own the recording can remove this association.");
+
+  return {
+    authorized,
+    isPlatformAdmin,
+    isTargetProjAdmin,
+    isOwner,
+    isTargetProjMember,
+    denialReason
+  };
+}
+
+/**
+ * Revalidates authorization facts against the current recording document snapshot
+ * within a transaction or before mutation (S2.1.2).
+ *
+ * Checks:
+ * 1. Recording existence.
+ * 2. UID ownership precedence and non-override.
+ * 3. Verified email fallback for legacy records without a usable owner UID.
+ * 4. Target project admin and platform admin overrides.
+ * 5. Target project association presence in current snapshot.
+ *
+ * Note on Concurrency Boundaries:
+ * While recording ownership facts (userId, ownerEmail) and associations (projectId, projectIds)
+ * are revalidated atomically within the transaction against the recording snapshot, the caller's
+ * target project role and membership (targetProjAccess) are resolved prior to the transaction.
+ * Full cross-collection transactional locking across projects/projectMembers is not performed
+ * to maintain bounded transaction scope.
+ */
+export function revalidateRecordingAssociationRemovalTxn(
+  user: any,
+  currentRecordData: any,
+  targetProjAccess: any,
+  targetProjectId: string,
+  callerEmail?: string
+): {
+  authorized: boolean;
+  wasAssociated: boolean;
+  denialReason?: string;
+  isPlatformAdmin: boolean;
+  isTargetProjAdmin: boolean;
+  isOwner: boolean;
+} {
+  const removalAuth = evaluateRecordingAssociationRemovalAuth(
+    user,
+    currentRecordData,
+    targetProjAccess,
+    callerEmail
+  );
+
+  if (!removalAuth.authorized) {
+    return {
+      authorized: false,
+      wasAssociated: false,
+      denialReason: removalAuth.denialReason,
+      isPlatformAdmin: removalAuth.isPlatformAdmin,
+      isTargetProjAdmin: removalAuth.isTargetProjAdmin,
+      isOwner: removalAuth.isOwner
+    };
+  }
+
+  // Check if target project is actually associated in the current record snapshot
+  let currentProjectIds: string[] = [];
+  if (
+    currentRecordData?.projectId &&
+    typeof currentRecordData.projectId === 'string' &&
+    currentRecordData.projectId.trim()
+  ) {
+    currentProjectIds.push(currentRecordData.projectId.trim());
+  }
+  if (Array.isArray(currentRecordData?.projectIds)) {
+    for (const pid of currentRecordData.projectIds) {
+      if (typeof pid === 'string' && pid.trim() && !currentProjectIds.includes(pid.trim())) {
+        currentProjectIds.push(pid.trim());
+      }
+    }
+  }
+
+  const wasAssociated = currentProjectIds.includes(targetProjectId);
+
+  return {
+    authorized: true,
+    wasAssociated,
+    isPlatformAdmin: removalAuth.isPlatformAdmin,
+    isTargetProjAdmin: removalAuth.isTargetProjAdmin,
+    isOwner: removalAuth.isOwner
+  };
+}
+
+/**
+ * Evaluates authorization and tenant isolation for adding a recording to a project (Step 1.2.4).
+ *
+ * Enforces:
+ * 1. Platform administrator operational override.
+ * 2. Target project permission: caller must have EDIT_CONTENT permission on target project.
+ * 3. Multi-Factor Authentication: target organization MFA requirements must be met.
+ * 4. Tenant Isolation:
+ *    - If recording belongs to an organization (organizationId / orgId non-null):
+ *      The target project MUST belong to the exact same organization.
+ *      Cross-organization associations and associations to personal projects are strictly forbidden.
+ *    - If recording is personal/standalone (organizationId is null/undefined):
+ *      Only the verified recording owner or platform administrator can associate it.
+ *      If target project is personal, both remain in personal workspace.
+ *      If target project belongs to an organization, recording can be adopted into that organization.
+ */
+export function evaluateRecordingAssociationAddAuth(
+  user: any,
+  record: any,
+  targetProjAccess: any,
+  callerEmail?: string
+): {
+  authorized: boolean;
+  isPlatformAdmin: boolean;
+  isTargetProjAdmin: boolean;
+  isOwner: boolean;
+  isTargetProjMember: boolean;
+  isTenantMismatch?: boolean;
+  mfaRequired?: boolean;
+  mfaRequirement?: string;
+  denialReason?: string;
+} {
+  const isPlatformAdmin = targetProjAccess && typeof targetProjAccess.isPlatformAdmin === 'boolean'
+    ? targetProjAccess.isPlatformAdmin
+    : Boolean(
+        user?.platform_admin === true ||
+        user?.role === 'admin' ||
+        user?.claims?.platform_admin === true
+      );
+
+  const isTargetProjAdmin = Boolean(
+    targetProjAccess?.hasAccess && (
+      targetProjAccess.role === 'owner' ||
+      targetProjAccess.role === 'admin' ||
+      targetProjAccess.permissions?.canEditContent === true
+    )
+  );
+
+  const isOwner = isVerifiedRecordingOwner(record, user, callerEmail);
+  const isTargetProjMember = Boolean(targetProjAccess?.hasAccess);
+
+  // 1. Check target project access and content edit permission
+  if (!targetProjAccess?.hasAccess || !targetProjAccess?.permissions?.canEditContent) {
+    if (targetProjAccess?.mfaRequired) {
+      return {
+        authorized: false,
+        isPlatformAdmin,
+        isTargetProjAdmin: false,
+        isOwner,
+        isTargetProjMember,
+        mfaRequired: true,
+        mfaRequirement: targetProjAccess.mfaRequirement || "MFA_REQUIRED",
+        denialReason: targetProjAccess.reason || "MFA required by organization security policy"
+      };
+    }
+    return {
+      authorized: false,
+      isPlatformAdmin,
+      isTargetProjAdmin: false,
+      isOwner,
+      isTargetProjMember,
+      denialReason: targetProjAccess?.reason || "You do not have permission to associate recordings with this target project."
+    };
+  }
+
+  // 2. Extract authoritative organizations
+  const recOrgId = (typeof record?.organizationId === 'string' && record.organizationId.trim())
+    ? record.organizationId.trim()
+    : ((typeof record?.orgId === 'string' && record.orgId.trim())
+        ? record.orgId.trim()
+        : null);
+
+  const targetProjectOrgId = targetProjAccess?.organizationId ||
+    targetProjAccess?.project?.organizationId ||
+    targetProjAccess?.project?.orgId ||
+    null;
+
+  // 3. Tenant Boundary & Tenant Isolation Rules
+  if (recOrgId) {
+    // Enterprise organization recording:
+    // Destination project MUST belong to the exact same organization
+    if (targetProjectOrgId !== recOrgId) {
+      return {
+        authorized: false,
+        isPlatformAdmin,
+        isTargetProjAdmin,
+        isOwner,
+        isTargetProjMember,
+        isTenantMismatch: true,
+        denialReason: targetProjectOrgId
+          ? `Tenant mismatch: Recording belongs to organization '${recOrgId}', but target project belongs to organization '${targetProjectOrgId}'.`
+          : "Tenant mismatch: Organization recording cannot be associated with a personal project."
+      };
+    }
+  } else {
+    // Personal/standalone recording:
+    // Only the verified recording owner (or platform admin) can associate a personal recording
+    if (!isOwner && !isPlatformAdmin) {
+      return {
+        authorized: false,
+        isPlatformAdmin,
+        isTargetProjAdmin,
+        isOwner,
+        isTargetProjMember,
+        denialReason: "Only the recording owner or platform administrator can associate a personal recording with a project."
+      };
+    }
+  }
+
+  return {
+    authorized: true,
+    isPlatformAdmin,
+    isTargetProjAdmin,
+    isOwner,
+    isTargetProjMember
+  };
+}
+
+/**
+ * Revalidates recording association addition facts within a Firestore transaction (Step 1.2.4).
+ */
+export function revalidateRecordingAssociationAddTxn(
+  user: any,
+  currentRecordData: any,
+  currentProjAccess: any,
+  targetProjectId: string,
+  callerEmail?: string
+): {
+  authorized: boolean;
+  alreadyAssociated: boolean;
+  denialReason?: string;
+  isTenantMismatch?: boolean;
+  mfaRequired?: boolean;
+  mfaRequirement?: string;
+  isPlatformAdmin: boolean;
+  isTargetProjAdmin: boolean;
+  isOwner: boolean;
+} {
+  const addAuth = evaluateRecordingAssociationAddAuth(
+    user,
+    currentRecordData,
+    currentProjAccess,
+    callerEmail
+  );
+
+  if (!addAuth.authorized) {
+    return {
+      authorized: false,
+      alreadyAssociated: false,
+      denialReason: addAuth.denialReason,
+      isTenantMismatch: addAuth.isTenantMismatch,
+      mfaRequired: addAuth.mfaRequired,
+      mfaRequirement: addAuth.mfaRequirement,
+      isPlatformAdmin: addAuth.isPlatformAdmin,
+      isTargetProjAdmin: addAuth.isTargetProjAdmin,
+      isOwner: addAuth.isOwner
+    };
+  }
+
+  // Check if target project is already associated in current record snapshot
+  let currentProjectIds: string[] = [];
+  if (
+    currentRecordData?.projectId &&
+    typeof currentRecordData.projectId === 'string' &&
+    currentRecordData.projectId.trim()
+  ) {
+    currentProjectIds.push(currentRecordData.projectId.trim());
+  }
+  if (Array.isArray(currentRecordData?.projectIds)) {
+    for (const pid of currentRecordData.projectIds) {
+      if (typeof pid === 'string' && pid.trim() && !currentProjectIds.includes(pid.trim())) {
+        currentProjectIds.push(pid.trim());
+      }
+    }
+  }
+
+  const alreadyAssociated = currentProjectIds.includes(targetProjectId);
+
+  return {
+    authorized: true,
+    alreadyAssociated,
+    isPlatformAdmin: addAuth.isPlatformAdmin,
+    isTargetProjAdmin: addAuth.isTargetProjAdmin,
+    isOwner: addAuth.isOwner
+  };
+}
+
+/**
+ * Captures the exact projectMembers document ID for a caller on a target project (S2.1.4).
+ * Used during preflight authorization to provide a concrete document reference
+ * for transaction-time revalidation.
+ *
+ * Lookup order:
+ * 1. Deterministic ${callerUid}_${projectId} document.
+ * 2. Query by exact projectId and userId.
+ * 3. Legacy email query, used only to locate a candidate document.
+ *    For email candidates, prefers a document with matching UID or no UID.
+ *    Never treats email matching as authorization.
+ */
+export async function resolveProjectMemberDocId(
+  db: admin.firestore.Firestore,
+  callerUid: string,
+  projectId: string,
+  callerEmail?: string
+): Promise<string | null> {
+  if (!callerUid || !projectId) {
+    return null;
+  }
+
+  try {
+    // 1. Deterministic ${callerUid}_${projectId} document
+    const detRef = db.collection("projectMembers").doc(`${callerUid}_${projectId}`);
+    const detSnap = await detRef.get();
+    if (detSnap.exists) {
+      return detSnap.id;
+    }
+
+    // 2. Query by exact projectId and userId
+    const uidSnap = await db.collection("projectMembers")
+      .where("projectId", "==", projectId)
+      .where("userId", "==", callerUid)
+      .limit(1)
+      .get();
+    if (!uidSnap.empty) {
+      return uidSnap.docs[0].id;
+    }
+
+    // 3. Legacy email query, used ONLY to locate candidate document
+    const normalizedCallerEmail = normalizeEmail(callerEmail);
+    if (normalizedCallerEmail) {
+      const emailSnap = await db.collection("projectMembers")
+        .where("projectId", "==", projectId)
+        .where("email", "==", normalizedCallerEmail)
+        .limit(5)
+        .get();
+
+      if (!emailSnap.empty) {
+        // Prefer matching UID or no UID
+        const matchingUidDoc = emailSnap.docs.find(d => d.data()?.userId === callerUid);
+        if (matchingUidDoc) return matchingUidDoc.id;
+
+        const noUidDoc = emailSnap.docs.find(d => {
+          const u = d.data()?.userId;
+          return u === undefined || u === null || (typeof u === 'string' && u.trim() === '');
+        });
+        if (noUidDoc) return noUidDoc.id;
+
+        return emailSnap.docs[0].id;
+      }
+    }
+
+    return null;
+  } catch (err: any) {
+    console.warn("⚠️ resolveProjectMemberDocId failed:", err?.message || err);
+    return null;
+  }
+}
+
+/**
+ * Independently captures the exact active orgMembers document ID for a caller (S2.1.4).
+ * Captured during preflight even if the caller is currently an organization owner or supervisor.
+ *
+ * Requirements:
+ * - Query by orgId, userId, and status === 'active'.
+ * - If no UID match exists, query by orgId, normalized email, and status === 'active'.
+ * - Email is only a locator; transaction-time validation remains authoritative.
+ * - Do not capture or trust preflight roles as authorization.
+ * - If a reference cannot be captured, returns null.
+ */
+export async function resolveOrgMemberDocId(
+  db: admin.firestore.Firestore,
+  callerUid: string,
+  orgId: string,
+  callerEmail?: string
+): Promise<string | null> {
+  if (!callerUid || !orgId) {
+    return null;
+  }
+
+  try {
+    // 1. Query by orgId, userId, and status === 'active'
+    const uidSnap = await db.collection("orgMembers")
+      .where("orgId", "==", orgId)
+      .where("userId", "==", callerUid)
+      .where("status", "==", "active")
+      .limit(1)
+      .get();
+
+    if (!uidSnap.empty) {
+      return uidSnap.docs[0].id;
+    }
+
+    // 2. Query by orgId, normalized email, and status === 'active'
+    const normalizedCallerEmail = normalizeEmail(callerEmail);
+    if (normalizedCallerEmail) {
+      const emailSnap = await db.collection("orgMembers")
+        .where("orgId", "==", orgId)
+        .where("email", "==", normalizedCallerEmail)
+        .where("status", "==", "active")
+        .limit(5)
+        .get();
+
+      if (!emailSnap.empty) {
+        const matchingUidDoc = emailSnap.docs.find(d => d.data()?.userId === callerUid);
+        if (matchingUidDoc) return matchingUidDoc.id;
+
+        const noUidDoc = emailSnap.docs.find(d => {
+          const u = d.data()?.userId;
+          return u === undefined || u === null || (typeof u === 'string' && u.trim() === '');
+        });
+        if (noUidDoc) return noUidDoc.id;
+
+        return emailSnap.docs[0].id;
+      }
+    }
+
+    return null;
+  } catch (err: any) {
+    console.warn("⚠️ resolveOrgMemberDocId failed:", err?.message || err);
+    return null;
+  }
+}
+
+/**
+ * Shared identity validation for membership documents (S2.1.4).
+ *
+ * Rules:
+ * - Present non-empty userId: exact match with caller UID required.
+ * - Mismatched userId: immediate rejection, regardless of email.
+ * - Missing/empty userId: allow legacy email-only validation only when decoded
+ *   Firebase session has literal email_verified === true and normalized email matches.
+ */
+export function validateMembershipIdentity(
+  memberData: any,
+  callerUid: string,
+  sessionUser?: any,
+  callerEmail?: string
+): { valid: boolean; reason?: string } {
+  if (!memberData || typeof memberData !== 'object') {
+    return { valid: false, reason: "Invalid membership data" };
+  }
+
+  const rawDocUid = memberData.userId;
+  const docUid = typeof rawDocUid === 'string' && rawDocUid.trim() ? rawDocUid.trim() : undefined;
+
+  // 1. Present non-empty userId: exact match required
+  if (docUid !== undefined) {
+    if (docUid === callerUid) {
+      return { valid: true };
+    }
+    return { valid: false, reason: "Mismatched userId in membership document" };
+  }
+
+  // 2. Missing/empty userId: legacy email-only validation
+  const normalizedDocEmail = normalizeEmail(memberData.email);
+  const effectiveCallerEmail = normalizeEmail(
+    callerEmail || (sessionUser?.email ?? sessionUser?.token?.email)
+  );
+
+  if (!normalizedDocEmail || !effectiveCallerEmail) {
+    return { valid: false, reason: "Membership document has no userId and no usable email" };
+  }
+
+  if (normalizedDocEmail !== effectiveCallerEmail) {
+    return { valid: false, reason: "Email does not match membership document" };
+  }
+
+  if (!isUserEmailVerified(sessionUser)) {
+    return { valid: false, reason: "Legacy email membership requires verified email session (email_verified === true)" };
+  }
+
+  return { valid: true };
+}
+
+/**
+ * Validates organization member status (S2.1.4).
+ * Accept only status === 'active'.
+ * Missing, null, empty, pending, suspended, or any other status is rejected.
+ */
+export function validateOrgMemberStatus(memberData: any): { valid: boolean; reason?: string } {
+  if (memberData?.status === 'active') {
+    return { valid: true };
+  }
+  return {
+    valid: false,
+    reason: `Organization member status must be 'active' (received: ${memberData?.status ?? 'missing'})`
+  };
+}
+
+/**
+ * Validates project member status (S2.1.4).
+ * Accept: active, missing (undefined), null, empty string.
+ * Reject: pending, invited, inactive, deactivated, revoked, removed, suspended,
+ * and every other unknown non-empty status.
+ */
+export function validateProjectMemberStatus(memberData: any): { valid: boolean; reason?: string } {
+  const rawStatus = memberData?.status;
+  if (rawStatus === undefined || rawStatus === null) {
+    return { valid: true };
+  }
+  if (typeof rawStatus === 'string') {
+    const normalized = rawStatus.trim().toLowerCase();
+    if (normalized === '' || normalized === 'active') {
+      return { valid: true };
+    }
+  }
+  return {
+    valid: false,
+    reason: `Project member status '${String(rawStatus)}' is not active`
+  };
+}
+
+export interface RevalidateProjectAccessTxnParams {
+  user: any;
+  targetProjectId: string;
+  projectDocSnap: admin.firestore.DocumentSnapshot;
+  userDocSnap?: admin.firestore.DocumentSnapshot | null;
+  orgDocSnap?: admin.firestore.DocumentSnapshot | null;
+  orgMemberDocSnap?: admin.firestore.DocumentSnapshot | null;
+  projectMemberDocSnap?: admin.firestore.DocumentSnapshot | null;
+  callerEmail?: string;
+}
+
+/**
+ * Revalidates project access authoritatively within a Firestore transaction (S2.1.4).
+ *
+ * Revalidates:
+ * 1. Platform administrator operational override against current users/{callerUid} snapshot.
+ * 2. Organization tenant boundary, active org membership, org supervisor role, and org MFA policy
+ *    against current organizations/{orgId} and orgMembers/{orgMemberDocId} snapshots.
+ * 3. Direct creator ownership and explicit project membership against current project and
+ *    projectMembers/{pmDocId} snapshots.
+ */
+export function revalidateProjectAccessTxn(
+  params: RevalidateProjectAccessTxnParams
+): ProjectAccessResolution {
+  const {
+    user,
+    targetProjectId,
+    projectDocSnap,
+    userDocSnap,
+    orgDocSnap,
+    orgMemberDocSnap,
+    projectMemberDocSnap,
+    callerEmail
+  } = params;
+
+  const callerUid = typeof user === 'string' ? user : user?.uid;
+  const effectiveEmail = normalizeEmail(callerEmail || (typeof user === 'object' ? user?.email : undefined));
+
+  const emptyResolution = (reason: string, notFound = false): ProjectAccessResolution => ({
+    hasAccess: false,
+    role: null,
+    isOwner: false,
+    isDirectCreator: false,
+    isOrgAdmin: false,
+    isPlatformAdmin: false,
+    permissions: getProjectRolePermissions(null),
+    reason,
+    notFound
+  });
+
+  if (!callerUid || !targetProjectId) {
+    return emptyResolution("Missing callerUid or targetProjectId");
+  }
+
+  // 1. Project document existence
+  if (!projectDocSnap || !projectDocSnap.exists) {
+    return emptyResolution("Target project not found", true);
+  }
+
+  const projectData = projectDocSnap.data() || {};
+  const projectOrgId = projectData.organizationId || projectData.orgId || null;
+  const isDirectCreator = projectData.userId === callerUid;
+
+  // 2. Platform Administrator Operational Override
+  // Two-part check: authenticated session claim AND fresh users/{callerUid} doc check
+  const hasPlatformClaim = Boolean(
+    typeof user === 'object' && user !== null && (
+      user.platform_admin === true ||
+      user.role === 'admin' ||
+      user.claims?.platform_admin === true ||
+      user.claims?.role === 'admin'
+    )
+  );
+
+  let isPlatformAdmin = false;
+  if (hasPlatformClaim && userDocSnap && userDocSnap.exists) {
+    const uData = userDocSnap.data() || {};
+    const isDocAdmin = (uData.role === 'admin' || uData.platform_admin === true) &&
+      uData.accountStatus !== 'closed' &&
+      uData.disabled !== true;
+    if (isDocAdmin) {
+      isPlatformAdmin = true;
+    }
+  }
+
+  if (isPlatformAdmin) {
+    return {
+      hasAccess: true,
+      role: 'owner',
+      isOwner: true,
+      isDirectCreator,
+      isOrgAdmin: true,
+      isPlatformAdmin: true,
+      organizationId: projectOrgId,
+      project: projectData,
+      permissions: getProjectRolePermissions('owner'),
+      reason: "Authorized as platform administrator"
+    };
+  }
+
+  // 3. Organization Scoping & Supervisory Access Check (for organization-owned projects)
+  let isOrgSupervisor = false;
+  let isOrgOwner = false;
+  let hasActiveOrgMembership = false;
+  let effectiveOrgRole: AuthoritativeOrgRole | null = null;
+
+  if (projectOrgId) {
+    if (!orgDocSnap || !orgDocSnap.exists) {
+      return emptyResolution("Tenant isolation: Target organization not found");
+    }
+
+    // S2.1.4.1 (Issue 1): Ensure organization snapshot belongs to the exact fresh project organization ID
+    if (orgDocSnap.id !== projectOrgId) {
+      return emptyResolution("Tenant isolation: Organization snapshot does not match project organization");
+    }
+
+    const orgData = orgDocSnap.data() || {};
+
+    // Recompute current organization ownership from snapshot
+    isOrgOwner = isVerifiedOrgOwner(orgData, user, effectiveEmail);
+
+    // Recompute active organization membership from snapshot
+    if (orgMemberDocSnap && orgMemberDocSnap.exists) {
+      const omData = orgMemberDocSnap.data() || {};
+      const idCheck = validateMembershipIdentity(omData, callerUid, user, effectiveEmail);
+      const statusCheck = validateOrgMemberStatus(omData);
+      const orgMatch = omData.orgId === projectOrgId;
+
+      if (idCheck.valid && statusCheck.valid && orgMatch) {
+        hasActiveOrgMembership = true;
+        effectiveOrgRole = normalizeOrgRole(omData.role);
+      }
+    }
+
+    // Critical tenant-boundary rule:
+    // A caller who is not the current org owner and has no active org membership
+    // must be denied access to an organization-owned project, even if they are the
+    // direct project creator or retain a project-member document.
+    if (!isOrgOwner && !hasActiveOrgMembership) {
+      return emptyResolution("Tenant isolation: User does not belong to the organization owning this project");
+    }
+
+    // S2.1.4.1 & S2.1.4.2: Determine supervisor status and effective MFA role authoritatively
+    // - Current verified organization owner: supervisor, role 'owner'
+    // - Active org-member role normalizing to org_admin: supervisor, role 'org_admin'
+    // - Active org-member role normalizing to owner, without authoritative org ownership: NOT supervisor, role 'member' for MFA
+    // - Other active membership roles: preserve normalized role, NOT supervisor
+    if (isOrgOwner) {
+      effectiveOrgRole = 'owner';
+      isOrgSupervisor = true;
+    } else if (effectiveOrgRole === 'org_admin') {
+      isOrgSupervisor = true;
+    } else {
+      isOrgSupervisor = false;
+      if (effectiveOrgRole === 'owner') {
+        effectiveOrgRole = 'member';
+      }
+    }
+
+    // Evaluate current organization MFA policy
+    const sessionMfaActive = isSessionMfaVerified(user);
+    const mfaEval = evaluateOrgMfaPolicy(
+      orgData.securitySettings,
+      effectiveOrgRole || 'member',
+      sessionMfaActive
+    );
+
+    if (!mfaEval.allowed) {
+      const isEnrolled = Boolean(
+        typeof user === 'object' && user !== null && (
+          user.mfaEnrolled === true ||
+          (user.multiFactor?.enrolledFactors?.length || 0) > 0 ||
+          user.mfaEnabled === true
+        )
+      );
+      return {
+        hasAccess: false,
+        role: null,
+        isOwner: isOrgOwner,
+        isDirectCreator: false,
+        isOrgAdmin: isOrgSupervisor,
+        isPlatformAdmin: false,
+        organizationId: projectOrgId,
+        project: projectData,
+        permissions: getProjectRolePermissions(null),
+        reason: mfaEval.violationReason || "MFA required by organization security policy",
+        mfaRequired: true,
+        mfaRequirement: mfaEval.requirement,
+        mfaEnrolled: isEnrolled
+      };
+    }
+
+    // If org owner / supervisor, grant supervisory project permissions
+    if (isOrgSupervisor) {
+      const supervisoryRole: TargetProjectRole = isDirectCreator ? 'owner' : 'admin';
+      const supervisoryPermissions: ProjectPermissions = {
+        canView: true,
+        canComment: true,
+        canEditContent: true,
+        canManageProject: true,
+        canManageMembers: true,
+        canDeleteProject: true
+      };
+
+      return {
+        hasAccess: true,
+        role: supervisoryRole,
+        isOwner: isDirectCreator,
+        isDirectCreator,
+        isOrgAdmin: true,
+        isPlatformAdmin: false,
+        organizationId: projectOrgId,
+        project: projectData,
+        permissions: supervisoryPermissions,
+        reason: isOrgOwner
+          ? "Authorized as organization owner"
+          : "Authorized as organization administrator"
+      };
+    }
+  }
+
+  // 4. Direct Creator Ownership (within tenant boundary)
+  if (isDirectCreator) {
+    const creatorPermissions = getProjectRolePermissions('owner');
+    return {
+      hasAccess: true,
+      role: 'owner',
+      isOwner: true,
+      isDirectCreator: true,
+      isOrgAdmin: false,
+      isPlatformAdmin: false,
+      organizationId: projectOrgId,
+      project: projectData,
+      permissions: creatorPermissions,
+      reason: "Authorized as project creator"
+    };
+  }
+
+  // 5. Explicit Project Membership via projectMemberDocSnap
+  if (projectMemberDocSnap && projectMemberDocSnap.exists) {
+    const pmData = projectMemberDocSnap.data() || {};
+    const idCheck = validateMembershipIdentity(pmData, callerUid, user, effectiveEmail);
+    const statusCheck = validateProjectMemberStatus(pmData);
+    const projMatch = pmData.projectId === targetProjectId;
+
+    if (idCheck.valid && statusCheck.valid && projMatch) {
+      const rawRole = pmData.role;
+      const normalizedRole = normalizeProjectRole(rawRole);
+      const permissions = getProjectRolePermissions(normalizedRole);
+
+      return {
+        hasAccess: true,
+        role: normalizedRole,
+        rawRole,
+        isOwner: normalizedRole === 'owner',
+        isDirectCreator: false,
+        isOrgAdmin: false,
+        isPlatformAdmin: false,
+        organizationId: projectOrgId,
+        project: projectData,
+        permissions,
+        reason: "Authorized via project membership"
+      };
+    }
+  }
+
+  // 6. User has neither supervisory access, nor direct creation, nor valid explicit project membership
+  return emptyResolution("User is not a member of this project");
 }
 
 /**
@@ -359,16 +1351,205 @@ export async function syncUserCustomClaims(
   }
 }
 
+let apiKeyAuthDbOverride: admin.firestore.Firestore | null = null;
+
+export function setApiKeyAuthDb(db: admin.firestore.Firestore | null): void {
+  apiKeyAuthDbOverride = db;
+}
+
+function mapApiKeyRoleToOrgRole(role: unknown): AuthoritativeOrgRole {
+  const normalized = String(role || "").trim().toLowerCase();
+  if (normalized === "admin" || normalized === "org_admin") return "org_admin";
+  if (normalized === "contributor" || normalized === "member") return "member";
+  return "viewer";
+}
+
+function timingSafeKeyEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export async function authenticateOrganizationApiKey(
+  rawKey: string,
+  dbOverride?: admin.firestore.Firestore | null
+): Promise<Record<string, any> | null> {
+  if (!rawKey || !rawKey.startsWith("en_live_")) return null;
+  const db = dbOverride ?? apiKeyAuthDbOverride ?? getAdminFirestore();
+  const keyHash = crypto.createHash("sha256").update(rawKey).digest("hex");
+
+  // 1. Authoritative server-side keyHash lookup in organizations/{orgId}/apiKeys
+  if (typeof (db as any).collectionGroup === "function") {
+    const snap = await (db as any)
+      .collectionGroup("apiKeys")
+      .where("keyHash", "==", keyHash)
+      .limit(1)
+      .get();
+
+    if (!snap.empty) {
+      const docSnap = snap.docs[0];
+      const data = docSnap.data() || {};
+      if (data.status !== "active") {
+        return null;
+      }
+      const orgId = docSnap.ref?.parent?.parent?.id || data.organizationId;
+      if (!orgId) return null;
+      const orgRole = mapApiKeyRoleToOrgRole(data.role);
+      return {
+        uid: `api_key:${docSnap.id}`,
+        email: `api-key@${orgId}`,
+        email_verified: true,
+        orgId,
+        orgRole,
+        isApiKey: true,
+        apiKeyId: docSnap.id,
+        apiKeyRole: data.role
+      };
+    }
+  }
+
+  // 2. Legacy compatibility: check existing securitySettings.apiKeys without mutating/logging
+  const orgsSnap = await db.collection("organizations").get();
+  for (const orgDoc of orgsSnap.docs) {
+    const legacyKeys: any[] = Array.isArray(orgDoc.data()?.securitySettings?.apiKeys)
+      ? orgDoc.data()!.securitySettings.apiKeys
+      : [];
+    for (const k of legacyKeys) {
+      if (!k || typeof k.key !== "string") continue;
+      if (timingSafeKeyEqual(k.key, rawKey)) {
+        if (k.status !== "active") return null;
+        const orgRole = mapApiKeyRoleToOrgRole(k.role);
+        return {
+          uid: `api_key_legacy:${k.id || "unknown"}`,
+          email: `api-key@${orgDoc.id}`,
+          email_verified: true,
+          orgId: orgDoc.id,
+          orgRole,
+          isApiKey: true,
+          apiKeyId: k.id,
+          apiKeyRole: k.role
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+export interface ApiKeyRoutePolicy {
+  method: string;
+  pattern: RegExp;
+  minRole: AuthoritativeOrgRole;
+}
+
+export const API_KEY_ALLOWED_ROUTE_POLICIES: readonly ApiKeyRoutePolicy[] = [
+  { method: "GET", pattern: /^\/api\/organizations\/([^/]+)\/api-keys$/, minRole: "org_admin" },
+  { method: "POST", pattern: /^\/api\/organizations\/([^/]+)\/api-keys$/, minRole: "org_admin" },
+  { method: "POST", pattern: /^\/api\/organizations\/([^/]+)\/api-keys\/[^/]+\/revoke$/, minRole: "org_admin" },
+  { method: "POST", pattern: /^\/api\/organizations\/([^/]+)\/audit-logs$/, minRole: "member" },
+  { method: "GET", pattern: /^\/api\/organizations\/([^/]+)\/integrations$/, minRole: "member" },
+  { method: "GET", pattern: /^\/api\/organizations\/([^/]+)\/integrations\/[^/]+$/, minRole: "member" },
+  { method: "GET", pattern: /^\/api\/organizations\/([^/]+)\/security-health$/, minRole: "org_admin" },
+  { method: "GET", pattern: /^\/api\/organizations\/([^/]+)\/security-policy$/, minRole: "org_admin" },
+  { method: "PUT", pattern: /^\/api\/organizations\/([^/]+)\/security-settings$/, minRole: "org_admin" },
+  { method: "POST", pattern: /^\/api\/organizations\/([^/]+)\/security-events\/[^/]+\/resolve$/, minRole: "org_admin" },
+  { method: "POST", pattern: /^\/api\/organizations\/([^/]+)\/projects\/link$/, minRole: "org_admin" },
+  { method: "GET", pattern: /^\/api\/organizations\/([^/]+)\/identity-mappings$/, minRole: "org_admin" },
+  { method: "GET", pattern: /^\/api\/organizations\/([^/]+)\/sso$/, minRole: "org_admin" }
+];
+
+export function evaluateApiKeyRouteScope(
+  method: string,
+  rawPath: string,
+  apiKeyUser: { orgId?: string; orgRole?: AuthoritativeOrgRole }
+): { allowed: boolean; status: 200 | 403; message?: string } {
+  const cleanMethod = String(method || "").toUpperCase();
+  const cleanPath = String(rawPath || "").split("?")[0].replace(/\/+$/, "") || "/";
+
+  for (const policy of API_KEY_ALLOWED_ROUTE_POLICIES) {
+    if (policy.method !== cleanMethod) continue;
+    const match = policy.pattern.exec(cleanPath);
+    if (!match) continue;
+
+    const targetOrgId = decodeURIComponent(match[1] || "");
+    if (!apiKeyUser.orgId || targetOrgId !== apiKeyUser.orgId) {
+      return {
+        allowed: false,
+        status: 403,
+        message: "API key is not authorized for this organization."
+      };
+    }
+
+    const callerRank = ROLE_HIERARCHY[normalizeOrgRole(apiKeyUser.orgRole)] || 0;
+    const requiredRank = ROLE_HIERARCHY[policy.minRole] || 0;
+    if (callerRank < requiredRank) {
+      return {
+        allowed: false,
+        status: 403,
+        message: `Insufficient API key role. Requires '${policy.minRole}', caller has '${normalizeOrgRole(apiKeyUser.orgRole)}'.`
+      };
+    }
+
+    return { allowed: true, status: 200 };
+  }
+
+  return {
+    allowed: false,
+    status: 403,
+    message: "API key authentication is not permitted for this endpoint."
+  };
+}
+
 /**
- * Require valid Firebase ID Token in Authorization header.
- * Rejects with 401 if missing, invalid, or expired.
+ * Require valid Firebase ID Token or Organization API Key in Authorization / x-api-key header.
+ * Rejects with 401 if missing, invalid, or expired; enforces explicit API-key endpoint allowlist (403).
  */
 export async function requireAuth(
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> {
+  const xApiKeyHeader = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"].trim() : "";
   const authHeader = req.headers.authorization;
+  const bearerToken = authHeader && authHeader.startsWith("Bearer ") ? authHeader.split("Bearer ")[1]?.trim() || "" : "";
+
+  const apiKeyCandidate = xApiKeyHeader || (bearerToken.startsWith("en_live_") ? bearerToken : "");
+  if (apiKeyCandidate) {
+    try {
+      const apiKeyUser = await authenticateOrganizationApiKey(apiKeyCandidate);
+      if (!apiKeyUser) {
+        res.status(401).json({
+          error: "Unauthorized",
+          message: "Invalid or revoked API key.",
+          code: "auth/invalid-api-key"
+        });
+        return;
+      }
+
+      const reqPath = (req.originalUrl || req.url || req.path || "/").split("?")[0];
+      const scopeCheck = evaluateApiKeyRouteScope(req.method, reqPath, apiKeyUser as any);
+      if (!scopeCheck.allowed) {
+        res.status(403).json({
+          error: "Forbidden",
+          message: scopeCheck.message || "API key is not permitted for this endpoint.",
+          code: "auth/api-key-scope-denied"
+        });
+        return;
+      }
+
+      req.user = apiKeyUser as any;
+      next();
+      return;
+    } catch {
+      res.status(401).json({
+        error: "Unauthorized",
+        message: "API key authentication failed.",
+        code: "auth/api-key-error"
+      });
+      return;
+    }
+  }
 
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
     res.status(401).json({
@@ -378,7 +1559,7 @@ export async function requireAuth(
     return;
   }
 
-  const token = authHeader.split("Bearer ")[1]?.trim();
+  const token = bearerToken;
 
   if (!token) {
     res.status(401).json({
@@ -533,8 +1714,11 @@ export async function resolveProjectAccess(
     requiredPermission?: ProjectPermission;
     requiredRoles?: string[];
     callerClaimedOwnerId?: string;
+    transaction?: admin.firestore.Transaction;
   }
 ): Promise<ProjectAccessResolution> {
+  const tx = options?.transaction;
+  const runGet = (refOrQuery: any) => (tx ? tx.get(refOrQuery) : refOrQuery.get());
   const userId = typeof user === 'string' ? user : user?.uid;
   let userEmail = typeof user === 'object' && user?.email ? user.email.toLowerCase().trim() : '';
   const isPlatformAdmin = typeof user === 'object' && Boolean(
@@ -564,30 +1748,36 @@ export async function resolveProjectAccess(
     let projectData: any = null;
 
     try {
-      const projectDoc = await db.collection("projects").doc(projectId).get();
+      const projectDoc = await runGet(db.collection("projects").doc(projectId));
       if (!projectDoc.exists) {
         return emptyResolution("Project not found", true);
       }
       projectData = projectDoc.data() || {};
       projectData.id = projectDoc.id;
     } catch (docErr: any) {
+      if (tx) {
+        throw docErr;
+      }
       const isPermissionDenied = docErr?.code === 7 || (docErr?.message && docErr.message.includes("PERMISSION_DENIED"));
       if (isPermissionDenied) {
         // Attempt REST API fetch using caller's verified ID token if available
         const idToken = typeof user === 'object' ? user?.idToken : undefined;
         if (idToken) {
           try {
-            const config = getFirebaseConfig();
-            const restUrl = `https://firestore.googleapis.com/v1/projects/${config.projectId}/databases/${config.firestoreDatabaseId}/documents/projects/${projectId}`;
-            const restResp = await fetch(restUrl, {
-              headers: { Authorization: `Bearer ${idToken}` }
-            });
-            if (restResp.ok) {
-              const restJson: any = await restResp.json();
-              projectData = parseFirestoreRestFields(restJson.fields || {});
-              projectData.id = projectId;
-            } else if (restResp.status === 404) {
-              return emptyResolution("Project not found", true);
+            const restBase = getFirestoreRestBaseUrl();
+            if (restBase) {
+              const config = getFirebaseConfig();
+              const restUrl = `${restBase}/projects/${config.projectId}/databases/${config.firestoreDatabaseId}/documents/projects/${projectId}`;
+              const restResp = await fetch(restUrl, {
+                headers: { Authorization: `Bearer ${idToken}` }
+              });
+              if (restResp.ok) {
+                const restJson: any = await restResp.json();
+                projectData = parseFirestoreRestFields(restJson.fields || {});
+                projectData.id = projectId;
+              } else if (restResp.status === 404) {
+                return emptyResolution("Project not found", true);
+              }
             }
           } catch (restErr) {
             console.warn("⚠️ REST fallback query failed:", restErr);
@@ -613,7 +1803,7 @@ export async function resolveProjectAccess(
     // 2. Platform Administrator Operational Override
     if (isPlatformAdmin) {
       try {
-        const uDoc = await db.collection("users").doc(userId).get();
+        const uDoc = await runGet(db.collection("users").doc(userId));
         if (uDoc.exists) {
           const uData = uDoc.data() || {};
           const isDocAdmin = (uData.role === 'admin' || uData.platform_admin === true) &&
@@ -642,7 +1832,7 @@ export async function resolveProjectAccess(
     // Attempt to load userEmail if not provided in user object
     if (!userEmail) {
       try {
-        const uDoc = await db.collection("users").doc(userId).get();
+        const uDoc = await runGet(db.collection("users").doc(userId));
         if (uDoc.exists) {
           userEmail = (uDoc.data()?.email || "").toLowerCase().trim();
         }
@@ -662,15 +1852,16 @@ export async function resolveProjectAccess(
       if (userEmail) {
         // Check organization owner in Firestore
         try {
-          const orgDoc = await db.collection("organizations").doc(projectOrgId).get();
+          const orgDoc = await runGet(db.collection("organizations").doc(projectOrgId));
           if (orgDoc.exists) {
             oData = orgDoc.data() || {};
-            if (oData.ownerId === userId || (oData.ownerEmail && oData.ownerEmail.toLowerCase() === userEmail)) {
+            if (isVerifiedOrgOwner(oData, user, userEmail)) {
               isOrgSupervisor = true;
               isOrgMember = true;
             }
           }
         } catch (e) {
+          if (tx) throw e;
           console.warn("⚠️ Could not fetch organization doc:", e);
         }
 
@@ -682,7 +1873,8 @@ export async function resolveProjectAccess(
             userEmail,
             projectOrgId,
             ["owner", "org_admin", "team_manager", "member", "viewer"],
-            user
+            user,
+            tx
           );
 
           // Preserve explicit MFA denials from the authoritative org check.
@@ -727,7 +1919,7 @@ export async function resolveProjectAccess(
 
       // MFA Policy Enforcement for Organization Workspace Access
       const effectiveOrgRole: AuthoritativeOrgRole = isOrgSupervisor
-        ? (oData.ownerId === userId || (oData.ownerEmail && oData.ownerEmail.toLowerCase() === userEmail) ? 'owner' : 'org_admin')
+        ? (isVerifiedOrgOwner(oData, user, userEmail) ? 'owner' : 'org_admin')
         : (orgAccessRole || 'member');
       const sessionMfaActive = isSessionMfaVerified(user);
       const mfaEval = evaluateOrgMfaPolicy(oData.securitySettings, effectiveOrgRole, sessionMfaActive);
@@ -819,34 +2011,41 @@ export async function resolveProjectAccess(
     // 5. Explicit Project Membership via projectMembers
     let memberDoc: any = null;
     try {
-      memberDoc = await db.collection("projectMembers").doc(`${userId}_${projectId}`).get();
+      memberDoc = await runGet(db.collection("projectMembers").doc(`${userId}_${projectId}`));
       if (!memberDoc.exists) {
         // Fallback query by userId and projectId
-        const qSnap = await db.collection("projectMembers")
-          .where("projectId", "==", projectId)
-          .where("userId", "==", userId)
-          .limit(1)
-          .get();
+        const qSnap = await runGet(
+          db.collection("projectMembers")
+            .where("projectId", "==", projectId)
+            .where("userId", "==", userId)
+            .limit(1)
+        );
         if (!qSnap.empty) {
           memberDoc = qSnap.docs[0];
         } else if (userEmail) {
           // Fallback query by email and projectId
-          const eSnap = await db.collection("projectMembers")
-            .where("projectId", "==", projectId)
-            .where("email", "==", userEmail)
-            .limit(1)
-            .get();
+          const eSnap = await runGet(
+            db.collection("projectMembers")
+              .where("projectId", "==", projectId)
+              .where("email", "==", userEmail)
+              .limit(1)
+          );
           if (!eSnap.empty) {
             memberDoc = eSnap.docs[0];
           }
         }
       }
     } catch (pmErr: any) {
+      if (tx) throw pmErr;
       console.warn("⚠️ projectMembers Firestore query failed:", pmErr?.message || pmErr);
     }
 
     if (memberDoc && memberDoc.exists) {
       const memberData = memberDoc.data() || {};
+      const statusCheck = validateProjectMemberStatus(memberData);
+      if (!statusCheck.valid) {
+        return emptyResolution(statusCheck.reason || "Project membership is not active");
+      }
       const rawRole = memberData.role;
       // Canonical normalization (e.g. editor -> admin, unknown -> viewer)
       const normalizedRole = normalizeProjectRole(rawRole);
@@ -967,21 +2166,23 @@ export async function checkOrgAccess(
   userEmail: string,
   orgId: string,
   requiredRoles: string[] = ["owner", "org_admin", "team_manager", "member"],
-  sessionUser?: any
+  sessionUser?: any,
+  transaction?: any
 ): Promise<{ hasAccess: boolean; isOwner: boolean; role?: AuthoritativeOrgRole; mfaRequired?: boolean; mfaViolationReason?: string; mfaRequirement?: string; mfaEnrolled?: boolean }> {
   if (!userEmail || !orgId) {
     return { hasAccess: false, isOwner: false };
   }
 
+  const runGet = (refOrQuery: any) => (transaction ? transaction.get(refOrQuery) : refOrQuery.get());
+
   try {
     let orgData: any = {};
     // 1. Check if user is Organization Owner in Firestore
-    const orgDoc = await db.collection("organizations").doc(orgId).get();
+    const orgDoc = await runGet(db.collection("organizations").doc(orgId));
     if (orgDoc.exists) {
       orgData = orgDoc.data() || {};
-      const isOwnerByEmail = orgData.ownerEmail?.toLowerCase() === userEmail.toLowerCase();
-      const isOwnerByUid = Boolean(sessionUser?.uid && orgData.ownerId === sessionUser.uid);
-      if (isOwnerByEmail || isOwnerByUid) {
+      const isOwner = isVerifiedOrgOwner(orgData, sessionUser, userEmail);
+      if (isOwner) {
         if (sessionUser !== undefined) {
           const mfaEval = evaluateOrgMfaPolicy(orgData.securitySettings, "owner", isSessionMfaVerified(sessionUser));
           if (!mfaEval.allowed) {
@@ -1006,23 +2207,25 @@ export async function checkOrgAccess(
     }
 
     // 2. Query orgMembers by email & orgId for active status
-    let membersSnapshot = await db
-      .collection("orgMembers")
-      .where("orgId", "==", orgId)
-      .where("email", "==", userEmail.toLowerCase())
-      .where("status", "==", "active")
-      .limit(1)
-      .get();
+    let membersSnapshot = await runGet(
+      db
+        .collection("orgMembers")
+        .where("orgId", "==", orgId)
+        .where("email", "==", userEmail.toLowerCase())
+        .where("status", "==", "active")
+        .limit(1)
+    );
 
     // Authoritative fallback check by userId if email lookup yielded no active member
     if (membersSnapshot.empty && sessionUser?.uid) {
-      membersSnapshot = await db
-        .collection("orgMembers")
-        .where("orgId", "==", orgId)
-        .where("userId", "==", sessionUser.uid)
-        .where("status", "==", "active")
-        .limit(1)
-        .get();
+      membersSnapshot = await runGet(
+        db
+          .collection("orgMembers")
+          .where("orgId", "==", orgId)
+          .where("userId", "==", sessionUser.uid)
+          .where("status", "==", "active")
+          .limit(1)
+      );
     }
 
     if (!membersSnapshot.empty) {
@@ -1104,10 +2307,19 @@ export function requireOrgRole(
         (req.user as any)?.claims?.platform_admin === true
       );
 
-      // 1. Authoritative check for Platform Admin or Organization Owner in Firestore
-      if (isPlatformAdmin) {
+      // 0. Authoritative API Key isolation & role enforcement
+      if ((req.user as any)?.isApiKey) {
+        if (tokenOrgId !== orgId) {
+          res.status(403).json({
+            error: "Forbidden",
+            message: "API key is not authorized for this organization."
+          });
+          return;
+        }
+        userRole = normalizeOrgRole(tokenOrgRole);
+      } else if (isPlatformAdmin) {
         userRole = 'owner';
-      } else if (orgData.ownerId === userUid || (orgData.ownerEmail && orgData.ownerEmail.toLowerCase() === userEmail)) {
+      } else if (isVerifiedOrgOwner(orgData, req.user, userEmail)) {
         userRole = 'owner';
       } else {
         // 2. Authoritative check for active membership in Firestore orgMembers.
@@ -1426,27 +2638,23 @@ export async function authorizeRecordingAccess(
   // 2. Organization Scoping & Tenant Boundary Check
   if (recordOrgId) {
     if (userEmail) {
-      try {
-        const orgDoc = await db.collection("organizations").doc(recordOrgId).get();
-        if (orgDoc.exists) {
-          const orgData = orgDoc.data() || {};
-          if (orgData.ownerId === user.uid || (orgData.ownerEmail && orgData.ownerEmail.toLowerCase() === userEmail)) {
-            isOrgSupervisor = true;
-          }
-        }
-      } catch (e) {
-        // ignore
+      const orgAccess = await checkOrgAccess(
+        db,
+        userEmail,
+        recordOrgId,
+        ["owner", "org_admin", "team_manager", "member", "viewer"],
+        user
+      );
+      if (!orgAccess.hasAccess) {
+        // Tenant isolation or MFA evaluation failure: caller does not have permitted access to organization recording!
+        return {
+          authorized: false,
+          status: 403,
+          message: orgAccess.mfaViolationReason || "Tenant isolation: Access denied to organization recording."
+        };
       }
-
-      if (!isOrgSupervisor) {
-        const orgAccess = await checkOrgAccess(db, userEmail, recordOrgId, ["owner", "org_admin", "team_manager", "member", "viewer"], user);
-        if (!orgAccess.hasAccess) {
-          // Tenant isolation: caller does not belong to the organization owning this recording!
-          return { authorized: false, status: 403, message: "Tenant isolation: Access denied to organization recording." };
-        }
-        if (orgAccess.role === 'owner' || orgAccess.role === 'org_admin') {
-          isOrgSupervisor = true;
-        }
+      if (orgAccess.role === 'owner' || orgAccess.role === 'org_admin') {
+        isOrgSupervisor = true;
       }
     } else {
       return { authorized: false, status: 403, message: "Tenant isolation: Missing verified email for organization verification." };

@@ -218,6 +218,113 @@ class Sec09FirestoreRuleEvaluator {
 
     return { allowed: false, reason: "Permission Denied: Caller lacks member-management or self-removal authority." };
   }
+
+  /**
+   * Evaluates the SEC-07 updated update rule on /projectMembers/{memberId}:
+   *
+   * allow update: if isAuthenticated() &&
+   *   isValidId(memberId) &&
+   *   isValidProjectMember(request.resource.data) &&
+   *   request.resource.data.userId == resource.data.userId &&
+   *   request.resource.data.projectId == resource.data.projectId &&
+   *   !request.resource.data.diff(resource.data).affectedKeys().hasAny(['userId', 'projectId', 'id', 'organizationId']) &&
+   *   (
+   *     // Case 1: Role/metadata updates by project authority (owner/admin/orgSupervisor/platformAdmin)
+   *     (
+   *       canManageProjectMembers(resource.data.projectId) &&
+   *       (resource.data.userId != request.auth.uid || isAdmin()) &&
+   *       (isAdmin() || resource.data.role != 'owner') &&
+   *       request.resource.data.role != 'owner' &&
+   *       request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'displayName', 'email', 'lastActive', 'joinedAt'])
+   *     ) ||
+   *     // Case 2: Self-update of non-role fields only (displayName, email, lastActive)
+   *     (
+   *       resource.data.userId == request.auth.uid &&
+   *       request.resource.data.role == resource.data.role &&
+   *       request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'email', 'lastActive'])
+   *     )
+   *   );
+   */
+  public evaluateUpdateProjectMember(
+    ctx: RuleContext,
+    targetMemberDoc: ProjectMemberDoc,
+    incomingData: Partial<ProjectMemberDoc> & { [key: string]: any }
+  ): { allowed: boolean; reason: string } {
+    if (!this.isAuthenticated(ctx)) {
+      return { allowed: false, reason: "Unauthenticated callers are strictly denied." };
+    }
+
+    const callerUid = ctx.auth!.uid;
+    const isPlatformAdmin = this.isAdmin(ctx);
+
+    // Validate immutable identifiers (userId, projectId, id, organizationId)
+    if (incomingData.userId && incomingData.userId !== targetMemberDoc.userId) {
+      return { allowed: false, reason: "Immutability violation: userId cannot be changed." };
+    }
+    if (incomingData.projectId && incomingData.projectId !== targetMemberDoc.projectId) {
+      return { allowed: false, reason: "Immutability violation: projectId cannot be changed." };
+    }
+    if (incomingData.organizationId !== undefined) {
+      return { allowed: false, reason: "Immutability violation: organizationId cannot be changed." };
+    }
+
+    // Determine affected keys
+    const diffKeys: string[] = [];
+    for (const key of Object.keys(incomingData)) {
+      if (incomingData[key] !== (targetMemberDoc as any)[key]) {
+        diffKeys.push(key);
+      }
+    }
+
+    const isTargetOwner = targetMemberDoc.role === 'owner';
+    const isSelf = targetMemberDoc.userId === callerUid;
+    const isManager = this.canManageProjectMembers(ctx, targetMemberDoc.projectId);
+
+    // Case 1: Privileged update branch (owner, admin, legacy editor, supervisory admin, platform admin)
+    const canRunCase1 = isManager && (isSelf === false || isPlatformAdmin);
+    if (canRunCase1) {
+      // SEC-07: Project admins/editors cannot demote or modify an existing owner
+      if (isTargetOwner && !isPlatformAdmin) {
+        return { allowed: false, reason: "Permission Denied: Existing project owner cannot be demoted or modified through privileged branch." };
+      }
+
+      // Narrowed owner-promotion restriction (SEC-07 Step 1.3.1 / 1.3.2):
+      // ((isAdmin() && request.resource.data.role == resource.data.role) || request.resource.data.role != 'owner')
+      const targetRole = incomingData.role ?? targetMemberDoc.role;
+      const allowsOwnerRole = (isPlatformAdmin && targetRole === targetMemberDoc.role) || targetRole !== 'owner';
+      if (!allowsOwnerRole) {
+        return { allowed: false, reason: "Permission Denied: Cannot grant 'owner' status via client update." };
+      }
+
+      // Check allowed fields: role, displayName, email, lastActive, joinedAt
+      const allowedCase1Keys = ['role', 'displayName', 'email', 'lastActive', 'joinedAt'];
+      const invalidCase1Keys = diffKeys.filter(k => !allowedCase1Keys.includes(k));
+      if (invalidCase1Keys.length > 0) {
+        return { allowed: false, reason: `Invalid fields in privileged update: ${invalidCase1Keys.join(', ')}` };
+      }
+
+      return { allowed: true, reason: "Authorized privileged member update." };
+    }
+
+    // Case 2: Self-update branch
+    if (isSelf) {
+      // Role must remain strictly unchanged
+      if (incomingData.role && incomingData.role !== targetMemberDoc.role) {
+        return { allowed: false, reason: "Permission Denied: Cannot self-modify role via self-update branch." };
+      }
+
+      // Check allowed fields: displayName, email, lastActive
+      const allowedCase2Keys = ['displayName', 'email', 'lastActive'];
+      const invalidCase2Keys = diffKeys.filter(k => !allowedCase2Keys.includes(k));
+      if (invalidCase2Keys.length > 0) {
+        return { allowed: false, reason: `Invalid fields in self-update: ${invalidCase2Keys.join(', ')}` };
+      }
+
+      return { allowed: true, reason: "Authorized self-update of profile metadata." };
+    }
+
+    return { allowed: false, reason: "Permission Denied: Caller lacks authority to update member." };
+  }
 }
 
 // ============================================================================
@@ -417,6 +524,121 @@ async function runSec09Tests() {
     assert(rAnon.allowed === false, 'Unauthenticated caller CANNOT delete member');
   }
 
+  console.log('\n--- GROUP 1B: PROJECT OWNER DEMOTION & UPDATE PREVENTION (SEC-07) ---');
+
+  // Scenario 1: A project admin cannot demote an existing owner to admin
+  {
+    const rAdminDemoteOwnerToAdmin = evaluator.evaluateUpdateProjectMember(ctxAdmin, targetOwner, { role: 'admin' });
+    assert(rAdminDemoteOwnerToAdmin.allowed === false, 'Project Admin CANNOT demote existing owner to admin');
+  }
+
+  // Scenario 2: A project admin cannot demote an existing owner to viewer or commenter
+  {
+    const rAdminDemoteOwnerToViewer = evaluator.evaluateUpdateProjectMember(ctxAdmin, targetOwner, { role: 'viewer' });
+    assert(rAdminDemoteOwnerToViewer.allowed === false, 'Project Admin CANNOT demote existing owner to viewer');
+
+    const rAdminDemoteOwnerToCommenter = evaluator.evaluateUpdateProjectMember(ctxAdmin, targetOwner, { role: 'commenter' });
+    assert(rAdminDemoteOwnerToCommenter.allowed === false, 'Project Admin CANNOT demote existing owner to commenter');
+  }
+
+  // Scenario 3: A legacy editor cannot demote an existing owner
+  {
+    const rEditorDemoteOwnerToAdmin = evaluator.evaluateUpdateProjectMember(ctxEditor, targetOwner, { role: 'admin' });
+    assert(rEditorDemoteOwnerToAdmin.allowed === false, 'Legacy Editor CANNOT demote existing owner to admin');
+
+    const rEditorDemoteOwnerToViewer = evaluator.evaluateUpdateProjectMember(ctxEditor, targetOwner, { role: 'viewer' });
+    assert(rEditorDemoteOwnerToViewer.allowed === false, 'Legacy Editor CANNOT demote existing owner to viewer');
+  }
+
+  // Scenario 4: A project admin cannot modify an existing owner's metadata through privileged branch
+  {
+    const rAdminModifyOwnerMeta = evaluator.evaluateUpdateProjectMember(ctxAdmin, targetOwner, { displayName: 'Tampered Owner Name' });
+    assert(rAdminModifyOwnerMeta.allowed === false, 'Project Admin CANNOT modify owner metadata through privileged branch');
+  }
+
+  // Scenario 5: The existing owner can still update permitted self-service metadata without changing role
+  {
+    const rOwnerSelfUpdateMeta = evaluator.evaluateUpdateProjectMember(ctxOwner, targetOwner, {
+      displayName: 'Legitimate Owner Updated Name',
+      lastActive: '2026-11-19T16:00:00Z'
+    });
+    assert(rOwnerSelfUpdateMeta.allowed === true, 'Existing Owner CAN update self-service metadata (displayName, lastActive)');
+  }
+
+  // Scenario 6: The owner cannot self-promote or self-demote through the self-update branch
+  {
+    const rOwnerSelfDemote = evaluator.evaluateUpdateProjectMember(ctxOwner, targetOwner, { role: 'viewer' });
+    assert(rOwnerSelfDemote.allowed === false, 'Owner CANNOT self-demote role through self-update branch');
+
+    const rOwnerSelfChangeRole = evaluator.evaluateUpdateProjectMember(ctxOwner, targetOwner, { role: 'admin' });
+    assert(rOwnerSelfChangeRole.allowed === false, 'Owner CANNOT self-modify role to admin');
+  }
+
+  // Scenario 7: A platform admin retains the explicit override to demote or retain owner metadata, but cannot promote non-owner to owner
+  {
+    // 7.1 Platform admin can demote an existing owner to admin
+    const rPlatformAdminDemote = evaluator.evaluateUpdateProjectMember(ctxPlatformAdmin, targetOwner, {
+      role: 'admin',
+      displayName: 'Platform Admin Demoted Owner'
+    });
+    assert(rPlatformAdminDemote.allowed === true, 'Platform Admin retains explicit override to demote owner');
+
+    // 7.2 Platform admin can update permitted metadata on existing owner while retaining role owner
+    const rPlatformAdminRetainOwner = evaluator.evaluateUpdateProjectMember(ctxPlatformAdmin, targetOwner, {
+      role: 'owner',
+      displayName: 'Platform Admin Managed Owner'
+    });
+    assert(rPlatformAdminRetainOwner.allowed === true, 'Platform Admin CAN update owner metadata while retaining owner role');
+
+    // 7.3 Platform admin CANNOT promote a non-owner member to owner
+    const rPlatformAdminPromoteNonOwner = evaluator.evaluateUpdateProjectMember(ctxPlatformAdmin, targetViewer, {
+      role: 'owner'
+    });
+    assert(rPlatformAdminPromoteNonOwner.allowed === false, 'Platform Admin CANNOT promote non-owner member to owner');
+  }
+
+  // Scenario 8: Existing non-owner member role updates continue to work for authorized project administrators
+  {
+    const rAdminUpdateViewerToAdmin = evaluator.evaluateUpdateProjectMember(ctxAdmin, targetViewer, { role: 'admin' });
+    assert(rAdminUpdateViewerToAdmin.allowed === true, 'Project Admin CAN promote Viewer to Admin');
+
+    const rAdminUpdateViewerToCommenter = evaluator.evaluateUpdateProjectMember(ctxAdmin, targetViewer, { role: 'commenter' });
+    assert(rAdminUpdateViewerToCommenter.allowed === true, 'Project Admin CAN update Viewer to Commenter');
+
+    const rEditorUpdateViewerToCommenter = evaluator.evaluateUpdateProjectMember(ctxEditor, targetViewer, { role: 'commenter' });
+    assert(rEditorUpdateViewerToCommenter.allowed === true, 'Legacy Editor CAN update Viewer to Commenter');
+  }
+
+  // Scenario 9: Unauthorized users remain denied
+  {
+    const rViewerUpdateAdmin = evaluator.evaluateUpdateProjectMember(ctxViewer, targetAdmin, { role: 'viewer' });
+    assert(rViewerUpdateAdmin.allowed === false, 'Viewer CANNOT update Admin role');
+
+    const rCommenterUpdateViewer = evaluator.evaluateUpdateProjectMember(ctxCommenter, targetViewer, { role: 'admin' });
+    assert(rCommenterUpdateViewer.allowed === false, 'Commenter CANNOT update Viewer role');
+
+    const rCrossTenantUpdate = evaluator.evaluateUpdateProjectMember(ctxCrossTenant, targetViewer, { role: 'admin' });
+    assert(rCrossTenantUpdate.allowed === false, 'Cross-tenant caller CANNOT update member');
+
+    const rAnonUpdate = evaluator.evaluateUpdateProjectMember(ctxAnon, targetViewer, { role: 'admin' });
+    assert(rAnonUpdate.allowed === false, 'Unauthenticated caller CANNOT update member');
+  }
+
+  // Scenario 10: Existing project-member creation, update, and deletion protections continue to pass
+  {
+    // Admin cannot assign new role 'owner'
+    const rAdminGrantOwner = evaluator.evaluateUpdateProjectMember(ctxAdmin, targetViewer, { role: 'owner' });
+    assert(rAdminGrantOwner.allowed === false, 'Project Admin CANNOT grant new role "owner"');
+
+    // Admin cannot delete owner member
+    const rAdminDeleteOwner = evaluator.evaluateDeleteProjectMember(ctxAdmin, targetOwner);
+    assert(rAdminDeleteOwner.allowed === false, 'Project Admin CANNOT delete owner member');
+
+    // Admin CAN delete viewer member
+    const rAdminDeleteViewer = evaluator.evaluateDeleteProjectMember(ctxAdmin, targetViewer);
+    assert(rAdminDeleteViewer.allowed === true, 'Project Admin CAN delete viewer member');
+  }
+
   console.log('\n--- GROUP 2: FIRESTORE RULES STATIC SOURCE ASSERTIONS ---');
 
   const rulesContent = fs.readFileSync(path.resolve('firestore.rules'), 'utf8');
@@ -437,6 +659,16 @@ async function runSec09Tests() {
   assert(
     rulesContent.includes("(resource.data.userId == request.auth.uid && resource.data.role != 'owner')"),
     "firestore.rules preserves non-owner self-removal guard"
+  );
+
+  // SEC-07: Verify projectMembers update rule contains owner protection guard against demotion
+  assert(
+    rulesContent.includes("(isAdmin() || resource.data.role != 'owner')"),
+    "firestore.rules contains '(isAdmin() || resource.data.role != \\'owner\\')' guard on member update (SEC-07)"
+  );
+  assert(
+    rulesContent.includes("request.resource.data.role != 'owner'"),
+    "firestore.rules contains 'request.resource.data.role != \\'owner\\'' guard preventing promotion to owner"
   );
 
   console.log('\n--- GROUP 3: FRONTEND COLLABORATION DASHBOARD LOGIC INVARIANTS ---');

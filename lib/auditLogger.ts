@@ -34,7 +34,8 @@ export interface AuthAuditLogEvent {
     | 'REPORT_DELIVERY_SENT'
     | 'REPORT_DELIVERY_FAILED'
     | 'REPORT_ARTIFACT_DOWNLOADED'
-    | 'REPORT_DOWNLOAD_ACCESS_DENIED';
+    | 'REPORT_DOWNLOAD_ACCESS_DENIED'
+    | 'SPEAKER_IDENTITY_UPDATED';
   action: string;
   status: 'denied' | 'allowed' | 'warning';
   severity: 'low' | 'medium' | 'high' | 'critical';

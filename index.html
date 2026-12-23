@@ -1,18 +1,23 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>EchoNote | Decision & Execution Memory for Coordination-Heavy Teams</title>
-  <meta name="description" content="EchoNote is a decision and execution memory layer for coordination-heavy teams. It turns conversations into structured decisions, clear ownership, actionable tasks, and traceable organizational memory.">
-  <meta name="keywords" content="organizational memory, decision intelligence, decision tracking, execution tracking, meeting decisions, action item ownership, coordination-heavy teams">
+  <meta name="description"
+    content="EchoNote is a decision and execution memory layer for coordination-heavy teams. It turns conversations into structured decisions, clear ownership, actionable tasks, and traceable organizational memory.">
+  <meta name="keywords"
+    content="organizational memory, decision intelligence, decision tracking, execution tracking, meeting decisions, action item ownership, coordination-heavy teams">
+  <meta name="google-site-verification" content="Q6KPxQzdJauTLr9QRJnwukpq0Pu2Go7PBeVrbVp3i4g" />
   <link rel="canonical" href="https://echonote-25.vercel.app/">
 
   <!-- Open Graph / Facebook -->
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://echonote-25.vercel.app/">
   <meta property="og:title" content="EchoNote | Decision & Execution Memory for Coordination-Heavy Teams">
-  <meta property="og:description" content="Turn conversations into structured decisions, clear ownership, actionable tasks, and traceable organizational memory.">
+  <meta property="og:description"
+    content="Turn conversations into structured decisions, clear ownership, actionable tasks, and traceable organizational memory.">
   <meta property="og:site_name" content="EchoNote">
   <meta property="og:image" content="https://echonote-25.vercel.app/og-preview.png">
   <meta property="og:image:width" content="1200">
@@ -23,7 +28,8 @@
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:url" content="https://echonote-25.vercel.app/">
   <meta name="twitter:title" content="EchoNote | Decision & Execution Memory for Coordination-Heavy Teams">
-  <meta name="twitter:description" content="Turn conversations into structured decisions, clear ownership, actionable tasks, and traceable organizational memory.">
+  <meta name="twitter:description"
+    content="Turn conversations into structured decisions, clear ownership, actionable tasks, and traceable organizational memory.">
   <meta name="twitter:image" content="https://echonote-25.vercel.app/og-preview.png">
 
   <!-- Browser Favicon & Icons -->
@@ -42,12 +48,18 @@
         extend: {
           colors: {
             brand: {
-              primary: '#5DA9FF',     // Azure Blue (Primary Action)
-              secondary: '#D8F2FF',   // Ice Blue (Secondary Surface)
-              accent: '#D7B6FF',      // Lavender (AI Intelligence Accent)
-              success: '#68E3B7',     // Mint Green (Success)
-              background: '#F4F5F7',  // Cloud Gray (Primary Neutral)
-              divider: '#E2E8F0',     // Premium Light Gray Divider
+              // Restored Canonical Pre-B.7 Brand Identity System
+              primary: '#5DA9FF',     // Azure Blue (Primary Action / Brand Primary)
+              secondary: '#D8F2FF',   // Ice Blue (Secondary Surface / Selected / Subtle Elevation)
+              accent: '#D7B6FF',      // Lavender (AI Intelligence Accent & Highlights)
+              background: '#F4F5F7',  // Cloud Gray Neutral Background
+              divider: '#E2E8F0',     // Light Gray Divider
+              surface: '#FFFFFF',     // Clean Elevated Surface
+              // Semantic Status Tokens
+              success: '#68E3B7',     // Mint Green (Clean Readable Success)
+              warning: '#F59E0B',     // Amber 500 (Accessible Warning)
+              danger: '#EF4444',      // Red 500 (Destructive / Error)
+              info: '#3B82F6',        // Blue 500 (Informational / System State)
             },
             echo: {
               brand: '#5DA9FF',       // Azure Blue
@@ -77,264 +89,127 @@
       }
     }
   </script>
-<style>
-  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
 
-  :root {
-    --primary: #5DA9FF;       /* Azure Blue */
-    --secondary: #D8F2FF;     /* Ice Blue */
-    --accent: #D7B6FF;        /* Lavender */
-    --success: #68E3B7;       /* Mint Green */
-    --background: #F4F5F7;    /* Cloud Gray */
-    --text-primary: #0f172a;  /* Dark Charcoal for accessible text */
-    --text-secondary: #475569;/* Slate Gray */
-    --divider: #E2E8F0;
-  }
+    :root {
+      /* Restored Canonical Design Tokens */
+      --brand-primary: #5DA9FF;
+      --brand-secondary: #D8F2FF;
+      --brand-accent: #D7B6FF;
+      --brand-background: #F4F5F7;
+      --brand-divider: #E2E8F0;
+      --brand-surface: #FFFFFF;
 
-  /* Enforce accessible dark text for primary/secondary text classes */
-  .text-brand-primary, .text-echo-brand, [class*="text-brand-primary"], [class*="text-echo-brand"] {
-    color: #0F172A !important;
-  }
-  .text-brand-secondary, .text-echo-muted, [class*="text-brand-secondary"], [class*="text-echo-muted"] {
-    color: #475569 !important;
-  }
-  .text-brand-accent, .text-echo-accent {
-    color: #5DA9FF !important; /* Azure Blue for active elements/links */
-  }
+      /* Semantic Typography & States */
+      --text-primary: #0F172A;
+      --text-secondary: #475569;
+      --text-muted: #64748B;
+      --text-inverse: #FFFFFF;
 
-  /* Accent highlights */
-  .text-yellow-500, .text-yellow-600, .text-yellow-400 {
-    color: #5DA9FF !important; /* Interactive Azure Blue */
-  }
+      /* State Accents */
+      --state-success: #68E3B7;
+      --state-warning: #F59E0B;
+      --state-danger: #EF4444;
+      --state-info: #3B82F6;
+    }
 
-  /* Premium Buttons */
-  .bg-brand-primary, .bg-echo-brand {
-    background-color: #5DA9FF !important; /* Azure Blue */
-  }
-  .bg-brand-primary.text-white, .bg-echo-brand.text-white {
-    color: #0F172A !important; /* Premium dark text on azure button */
-    font-weight: 600 !important;
-  }
-  .bg-brand-primary .text-white, .bg-echo-brand .text-white {
-    color: #0F172A !important;
-  }
-  .hover\:bg-brand-primary:hover, .hover\:bg-echo-brand:hover {
-    background-color: #4396F5 !important; /* Darker Azure Blue for hover */
-  }
+    /* Standardized Custom Scrollbar Utility */
+    .custom-scrollbar {
+      overflow-y: auto;
+      scrollbar-width: thin !important;
+      scrollbar-color: var(--divider, #CBD5E1) transparent !important;
+      -webkit-overflow-scrolling: touch;
+    }
 
-  /* Fix all camouflaged text & icons on primary/secondary buttons */
-  .bg-brand-primary.text-brand-accent,
-  .bg-brand-primary .text-brand-accent,
-  .hover\:bg-brand-primary:hover .hover\:text-brand-accent,
-  .hover\:bg-brand-primary:hover .text-brand-accent,
-  .bg-brand-primary .hover\:text-brand-accent:hover,
-  .bg-brand-primary i,
-  .bg-brand-primary span {
-    color: #0F172A !important;
-  }
-  .bg-brand-secondary.text-white,
-  .bg-brand-secondary .text-white,
-  .bg-brand-secondary i,
-  .bg-brand-secondary span {
-    color: #0F172A !important;
-  }
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 6px !important;
+      height: 6px !important;
+    }
 
-  /* Ice Blue Hover & Selected States */
-  .bg-brand-secondary, .bg-echo-muted {
-    background-color: #D8F2FF !important; /* Ice Blue */
-  }
-  .hover\:bg-brand-secondary:hover {
-    background-color: #C0E9FF !important; /* Slightly darker Ice Blue for hover */
-  }
+    .custom-scrollbar::-webkit-scrollbar-track {
+      background: transparent !important;
+    }
 
-  /* Mint Green Success Alerts / Completed States */
-  .bg-emerald-500, .bg-emerald-600, .bg-green-500, .bg-green-600 {
-    background-color: #68E3B7 !important; /* Mint Green */
-  }
-  .text-emerald-500, .text-emerald-600, .text-green-500, .text-green-600 {
-    color: #107C57 !important; /* Readable forest mint green */
-  }
-  .bg-emerald-50, .bg-emerald-100\/10, .bg-green-50 {
-    background-color: rgba(104, 227, 183, 0.12) !important; /* Soft Mint green */
-  }
-  .border-emerald-100, .border-green-100 {
-    border-color: rgba(104, 227, 183, 0.25) !important;
-  }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+      background-color: var(--divider, #CBD5E1) !important;
+      border-radius: 8px !important;
+    }
 
-  /* Lavender AI / Strategic Indicators */
-  .bg-purple-500, .bg-purple-600, .bg-indigo-500, .bg-indigo-600 {
-    background-color: #D7B6FF !important; /* Lavender */
-  }
-  .text-purple-500, .text-purple-600, .text-indigo-500, .text-indigo-600 {
-    color: #6B21A8 !important; /* Deep accessible purple */
-  }
-  .bg-purple-50, .bg-indigo-50, .bg-purple-50\/50 {
-    background-color: rgba(215, 182, 255, 0.15) !important; /* Soft lavender */
-  }
-  .border-purple-100, .border-indigo-100 {
-    border-color: rgba(215, 182, 255, 0.25) !important;
-  }
+    .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+      background-color: #94A3B8 !important;
+    }
 
-  /* Bookmarks (originally text-amber-400 or yellow) */
-  .text-amber-400, .text-yellow-400, .fa-bookmark {
-    color: #D7B6FF !important; /* Lavender for bookmarks as per palette! */
-  }
+    .custom-scrollbar::-webkit-scrollbar-thumb:active {
+      background-color: #64748B !important;
+    }
 
-  /* Navigation Sidebar Styles */
-  nav.bg-\[\#1B2A4E\] {
-    background-color: #F4F5F7 !important; /* Cloud Gray Panel */
-    border-right: 1px solid #E2E8F0 !important;
-    box-shadow: none !important;
-  }
-  nav.bg-\[\#1B2A4E\] * {
-    color: #0F172A !important; /* Default dark text */
-  }
-  nav.bg-\[\#1B2A4E\] .text-white\/30, nav.bg-\[\#1B2A4E\] .text-white\/40 {
-    color: #64748B !important; /* Medium slate text */
-  }
-  nav.bg-\[\#1B2A4E\] .text-white\/60, nav.bg-\[\#1B2A4E\] .text-white\/70 {
-    color: #334155 !important; /* Dark Slate text */
-  }
-  nav.bg-\[\#1B2A4E\] .bg-brand-secondary {
-    background-color: #5DA9FF !important; /* Azure Blue for active menu item */
-    color: #0F172A !important;
-  }
-  nav.bg-\[\#1B2A4E\] .bg-brand-secondary i {
-    color: #0F172A !important;
-  }
-  nav.bg-\[\#1B2A4E\] .hover\:bg-brand-secondary:hover {
-    background-color: #D8F2FF !important; /* Ice Blue for hover */
-    color: #0F172A !important;
-  }
-  nav.bg-\[\#1B2A4E\] .bg-white\/5 {
-    background-color: rgba(93, 169, 255, 0.08) !important; /* Soft Azure Hover */
-  }
-  nav.bg-\[\#1B2A4E\] .bg-white\/10 {
-    background-color: rgba(93, 169, 255, 0.15) !important;
-  }
-  nav.bg-\[\#1B2A4E\] .hover\:bg-white\/10:hover {
-    background-color: rgba(93, 169, 255, 0.12) !important;
-  }
-  nav.bg-\[\#1B2A4E\] .bg-white\/5.space-y-6 {
-    background-color: #FFFFFF !important; /* White panel in sidebar */
-    border: 1px solid #E2E8F0 !important;
-    box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.05) !important;
-  }
-  nav.bg-\[\#1B2A4E\] .bg-white\/5.rounded-full {
-    background-color: #E2E8F0 !important; /* Gray track for progress bars */
-  }
-  nav.bg-\[\#1B2A4E\] .bg-yellow-400 {
-    background-color: #5DA9FF !important; /* Transcription bar -> Azure Blue */
-  }
-  nav.bg-\[\#1B2A4E\] .bg-purple-500 {
-    background-color: #D7B6FF !important; /* Thinking Engine bar -> Lavender */
-  }
-  nav.bg-\[\#1B2A4E\] .text-yellow-400 {
-    color: #5DA9FF !important;
-  }
-  nav.bg-\[\#1B2A4E\] .text-purple-400 {
-    color: #9061F9 !important; /* Accessible Lavender text */
-  }
+    /* Ensure main content area and navigation sidebar adhere strictly to overflow-y: auto */
+    main.flex-1,
+    nav.custom-scrollbar,
+    nav .custom-scrollbar {
+      overflow-y: auto;
+    }
 
-  /* CollaborationDashboard and Topbar dark blue card overrides */
-  .bg-\[\#1B2A4E\]:not(nav) {
-    background-color: #D8F2FF !important; /* Ice Blue (Secondary Surface) for Info containers */
-    color: #0F172A !important;
-    border: 1px solid rgba(93, 169, 255, 0.2) !important;
-  }
-  .bg-\[\#1B2A4E\]:not(nav) * {
-    color: #0F172A !important;
-  }
+    /* Scrollbar Hide Utility (scrollbar-hide and scrollbar-none aliases) */
+    .scrollbar-hide,
+    .scrollbar-none {
+      -ms-overflow-style: none !important;
+      /* IE and Edge */
+      scrollbar-width: none !important;
+      /* Firefox */
+      -webkit-overflow-scrolling: touch;
+    }
 
-  /* JoinPage & Topbar button/avatar overrides */
-  .bg-\[\#1A234E\], .bg-\[\#1A234E\]:not(nav) {
-    background-color: #5DA9FF !important; /* Azure Blue */
-    color: #0F172A !important;
-  }
+    .scrollbar-hide::-webkit-scrollbar,
+    .scrollbar-none::-webkit-scrollbar {
+      display: none !important;
+      /* Chrome, Safari, Opera */
+      width: 0 !important;
+      height: 0 !important;
+    }
 
-  /* Standardized Custom Scrollbar Utility */
-  .custom-scrollbar {
-    overflow-y: auto;
-    scrollbar-width: thin !important;
-    scrollbar-color: var(--divider, #CBD5E1) transparent !important;
-    -webkit-overflow-scrolling: touch;
-  }
-  .custom-scrollbar::-webkit-scrollbar {
-    width: 6px !important;
-    height: 6px !important;
-  }
-  .custom-scrollbar::-webkit-scrollbar-track {
-    background: transparent !important;
-  }
-  .custom-scrollbar::-webkit-scrollbar-thumb {
-    background-color: var(--divider, #CBD5E1) !important;
-    border-radius: 8px !important;
-  }
-  .custom-scrollbar::-webkit-scrollbar-thumb:hover {
-    background-color: #94A3B8 !important;
-  }
-  .custom-scrollbar::-webkit-scrollbar-thumb:active {
-    background-color: #64748B !important;
-  }
+    body {
+      background-color: var(--brand-background, #F4F5F7);
+      color: var(--text-primary, #0F172A);
+      margin: 0;
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      line-height: 1.55;
+      font-size: 16px;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
 
-  /* Ensure main content area and navigation sidebar adhere strictly to overflow-y: auto */
-  main.flex-1,
-  nav.custom-scrollbar,
-  nav .custom-scrollbar {
-    overflow-y: auto;
-  }
+    .font-mono {
+      font-family: '"IBM Plex Mono"', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+    }
 
-  /* Scrollbar Hide Utility (scrollbar-hide and scrollbar-none aliases) */
-  .scrollbar-hide,
-  .scrollbar-none {
-    -ms-overflow-style: none !important; /* IE and Edge */
-    scrollbar-width: none !important;    /* Firefox */
-    -webkit-overflow-scrolling: touch;
-  }
-  .scrollbar-hide::-webkit-scrollbar,
-  .scrollbar-none::-webkit-scrollbar {
-    display: none !important;            /* Chrome, Safari, Opera */
-    width: 0 !important;
-    height: 0 !important;
-  }
-  body {
-    background-color: var(--background);
-    color: var(--text-primary);
-    margin: 0;
-    font-family: 'Inter', system-ui, -apple-system, sans-serif;
-    line-height: 1.55;
-    font-size: 16px;
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-  }
+    h1 {
+      font-size: 38px;
+      font-weight: 600;
+      line-height: 1.2;
+      letter-spacing: -0.015em;
+    }
 
-  .font-mono {
-    font-family: '"IBM Plex Mono"', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
-  }
+    h2 {
+      font-size: 26px;
+      font-weight: 500;
+      line-height: 1.3;
+      letter-spacing: -0.01em;
+    }
 
-  h1 { 
-    font-size: 38px; 
-    font-weight: 600; 
-    line-height: 1.2; 
-    letter-spacing: -0.015em; 
-  }
-  h2 { 
-    font-size: 26px; 
-    font-weight: 500; 
-    line-height: 1.3; 
-    letter-spacing: -0.01em;
-  }
-  p { 
-    font-size: 16px; 
-    font-weight: 400; 
-    line-height: 1.55; 
-  }
-  .label-small { 
-    font-size: 13px; 
-    font-weight: 500; 
-  }
-</style>
-<script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+    p {
+      font-size: 16px;
+      font-weight: 400;
+      line-height: 1.55;
+    }
+
+    .label-small {
+      font-size: 13px;
+      font-weight: 500;
+    }
+  </style>
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
   <!-- Structured Data / JSON-LD for Search Engines and AI Answer Engines (GEO) -->
   <script type="application/ld+json">
   {
@@ -388,8 +263,10 @@
   }
   </script>
 </head>
+
 <body class="min-h-screen">
   <div id="root"></div>
-<script type="module" src="/index.tsx"></script>
+  <script type="module" src="/index.tsx"></script>
 </body>
+
 </html>

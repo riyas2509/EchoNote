@@ -42,6 +42,22 @@ assert(dockerfileContent.includes('CMD ["node", "dist/server.cjs"]'), 'Must exec
 assert(dockerfileContent.includes('/api/health'), 'Must configure healthcheck against /api/health');
 assert(!dockerfileContent.includes('INTEGRATION_ENCRYPTION_KEY'), 'Must not bake encryption keys into image');
 assert(!dockerfileContent.includes('SECRET'), 'Must not bake secret strings into image');
+
+// Verify Runner FFmpeg remediation & Builder isolation
+const stages = dockerfileContent.split('FROM node:22-bookworm-slim AS runner');
+assert(stages.length === 2, 'Must have exactly builder and runner stages');
+const [builderStage, runnerStage] = stages;
+
+assert(!builderStage.toLowerCase().includes('ffmpeg'), 'Builder stage must not have unnecessary FFmpeg installation');
+assert(runnerStage.includes('ffmpeg'), 'Runner stage must install Debian ffmpeg');
+assert(runnerStage.includes('ENV FFMPEG_PATH=/usr/bin/ffmpeg'), 'Runner stage must export FFMPEG_PATH=/usr/bin/ffmpeg');
+assert(runnerStage.includes('ENV FFPROBE_PATH=/usr/bin/ffprobe'), 'Runner stage must export FFPROBE_PATH=/usr/bin/ffprobe');
+assert(runnerStage.includes('ENV FFMPEG_BIN=/usr/bin/ffmpeg'), 'Runner stage must export FFMPEG_BIN=/usr/bin/ffmpeg');
+
+const ffmpegBinIdx = runnerStage.indexOf('ENV FFMPEG_BIN=/usr/bin/ffmpeg');
+const npmCiIdx = runnerStage.indexOf('RUN npm ci --omit=dev');
+assert(ffmpegBinIdx !== -1 && npmCiIdx !== -1 && ffmpegBinIdx < npmCiIdx, 'FFMPEG_BIN must be set before npm ci --omit=dev to bypass GitHub binary download');
+console.log('  ✅ Runner FFmpeg/FFprobe system configuration and download bypass verified.');
 console.log('  ✅ Dockerfile multi-stage build design verified.\n');
 
 // 2. .dockerignore Exclusions

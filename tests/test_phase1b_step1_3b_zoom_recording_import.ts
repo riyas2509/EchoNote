@@ -130,6 +130,19 @@ class MockStorageBucket {
       },
       exists: async (): Promise<[boolean]> => {
         return [this.storedFiles.has(path)];
+      },
+      getMetadata: async (): Promise<[any]> => {
+        const entry = this.storedFiles.get(path);
+        if (!entry) {
+          throw new Error(`Object not found: ${path}`);
+        }
+        return [{
+          name: path,
+          size: entry.buffer.length,
+          generation: '1',
+          contentType: entry.metadata?.contentType ?? 'audio/mp4',
+          metadata: entry.metadata?.metadata ?? {},
+        }];
       }
     };
   }
@@ -527,6 +540,9 @@ async function runTests() {
       externalMeetingId: "999888777",
       meetingInstanceUuid: "uuid_concurrent_01",
       recordingFiles: [{ id: "file_01", downloadUrl: "https://zoom.us/rec/download/1", fileType: "M4A" }]
+    }, {
+      customStorageBucket: mockStorage,
+      skipAiTranscription: true
     });
 
     check("9.1", "Concurrent import returns status 'downloading'", concurrentResult.status === "downloading");

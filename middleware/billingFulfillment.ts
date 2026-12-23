@@ -40,12 +40,55 @@ export const AI_REQUEST_TOPUP_PACKAGES = {
   },
 } as const;
 
+export interface WebhookClaimFence {
+  eventId: string;
+  claimGeneration: number;
+  nowProvider?: () => number;
+}
+
+/**
+ * Atomically verifies inside a Firestore transaction that the worker still owns
+ * an active, unexpired webhook event claim.
+ */
+async function assertWebhookClaimInTransaction(
+  tx: any,
+  db: Firestore,
+  fence?: WebhookClaimFence
+): Promise<{ ok: boolean; errorCode?: string; message?: string }> {
+  if (!fence) return { ok: true };
+  const eventRef = db.collection("webhook_events").doc(fence.eventId);
+  const eventSnap = await tx.get(eventRef);
+  if (!eventSnap.exists) {
+    return {
+      ok: false,
+      errorCode: "STALE_WEBHOOK_CLAIM",
+      message: `Webhook event claim ${fence.eventId} does not exist.`
+    };
+  }
+  const eventData = eventSnap.data() || {};
+  const nowMs = fence.nowProvider ? fence.nowProvider() : Date.now();
+  const leaseExpiresAtMs = typeof eventData.leaseExpiresAtMs === "number" ? eventData.leaseExpiresAtMs : 0;
+  if (
+    eventData.status !== "processing" ||
+    eventData.claimGeneration !== fence.claimGeneration ||
+    leaseExpiresAtMs <= nowMs
+  ) {
+    return {
+      ok: false,
+      errorCode: "STALE_WEBHOOK_CLAIM",
+      message: `Webhook worker claim lost or expired for event ${fence.eventId}.`
+    };
+  }
+  return { ok: true };
+}
+
 export interface FulfillTopupParams {
   orderId: string;
   paymentId: string;
   callerUserId?: string;
   source: "verify-payment" | "webhook";
   expectedAmount?: number;
+  webhookClaim?: WebhookClaimFence;
 }
 
 export interface PendingSubscriptionRecord {
@@ -155,7 +198,7 @@ export async function fulfillTopupOrder(
   db: Firestore,
   params: FulfillTopupParams
 ): Promise<FulfillTopupResult> {
-  const { orderId, paymentId, callerUserId, source, expectedAmount } = params;
+  const { orderId, paymentId, callerUserId, source, expectedAmount, webhookClaim } = params;
 
   if (!orderId || !paymentId) {
     return {
@@ -196,6 +239,19 @@ export async function fulfillTopupOrder(
       transaction.get(txnRef),
       transaction.get(orderRef)
     ]);
+
+    const fenceCheck = await assertWebhookClaimInTransaction(transaction, db, webhookClaim);
+    if (!fenceCheck.ok) {
+      return {
+        success: false,
+        alreadyProcessed: false,
+        orderId,
+        paymentId,
+        error: fenceCheck.message || "Stale webhook claim.",
+        errorCode: fenceCheck.errorCode || "STALE_WEBHOOK_CLAIM",
+        statusCode: 409
+      };
+    }
 
     // Check 1: Idempotency via transaction ledger
     if (txnDoc.exists && txnDoc.data()?.status === "success") {
@@ -485,6 +541,8 @@ export interface FulfillSubscriptionParams {
   billingCycleHint?: string;
   currentEndTimestamp?: number;
   paymentAmount?: number;
+  eventTimestampSec?: number;
+  webhookClaim?: WebhookClaimFence;
 }
 
 export interface FulfillSubscriptionResult {
@@ -509,7 +567,7 @@ export async function fulfillSubscriptionPayment(
   db: Firestore,
   params: FulfillSubscriptionParams
 ): Promise<FulfillSubscriptionResult> {
-  const { subscriptionId, paymentId, callerUserId, source, planIdHint, billingCycleHint, currentEndTimestamp, paymentAmount } = params;
+  const { subscriptionId, paymentId, callerUserId, source, planIdHint, billingCycleHint, currentEndTimestamp, paymentAmount, eventTimestampSec, webhookClaim } = params;
 
   if (!subscriptionId || !paymentId) {
     return {
@@ -548,6 +606,19 @@ export async function fulfillSubscriptionPayment(
       transaction.get(txnRef),
       transaction.get(subRef)
     ]);
+
+    const fenceCheck = await assertWebhookClaimInTransaction(transaction, db, webhookClaim);
+    if (!fenceCheck.ok) {
+      return {
+        success: false,
+        alreadyProcessed: false,
+        subscriptionId,
+        paymentId,
+        error: fenceCheck.message || "Stale webhook claim.",
+        errorCode: fenceCheck.errorCode || "STALE_WEBHOOK_CLAIM",
+        statusCode: 409
+      };
+    }
 
     // Check 1: Idempotency via transaction ledger
     if (txnDoc.exists && txnDoc.data()?.status === "success") {
@@ -614,6 +685,81 @@ export async function fulfillSubscriptionPayment(
     const planId = (subData.planId || planIdHint || "pro").toLowerCase();
     const billingCycle = (subData.billingCycle || billingCycleHint || "monthly").toLowerCase();
 
+    // Monotonic event ordering: compare incoming payment timestamp against every prior
+    // payment and lifecycle marker (lastPaymentEventTimestampMs, paidThroughCancellationEventTimestampMs,
+    // terminalEventTimestampMs). Runs AFTER Check 1 (payment-ledger idempotency) so legitimate
+    // duplicate deliveries of an already-processed paymentId still return idempotent success.
+    // Equal-timestamp policy: fail-closed (eventTsMs <= latestPriorMarkerMs is rejected).
+    const currentSubStatus = String(subData.status || "").toLowerCase();
+    const isTerminalSub = ["cancelled", "completed", "expired", "halted"].includes(currentSubStatus);
+    const eventTsMs =
+      typeof eventTimestampSec === "number" && Number.isFinite(eventTimestampSec) && eventTimestampSec > 0
+        ? eventTimestampSec * 1000
+        : undefined;
+
+    if (eventTimestampSec !== undefined && eventTsMs === undefined) {
+      return {
+        success: false,
+        alreadyProcessed: false,
+        subscriptionId,
+        paymentId,
+        error: "Invalid payment event timestamp.",
+        errorCode: "INVALID_EVENT_TIMESTAMP",
+        statusCode: 400
+      };
+    }
+
+    const lastPayTsMs =
+      typeof subData.lastPaymentEventTimestampMs === "number" ? subData.lastPaymentEventTimestampMs : undefined;
+    const terminalTsMs =
+      typeof subData.terminalEventTimestampMs === "number" ? subData.terminalEventTimestampMs : undefined;
+    const paidThroughCancelTsMs =
+      typeof subData.paidThroughCancellationEventTimestampMs === "number"
+        ? subData.paidThroughCancellationEventTimestampMs
+        : undefined;
+
+    const priorMarkers = [lastPayTsMs, terminalTsMs, paidThroughCancelTsMs].filter(
+      (v): v is number => typeof v === "number" && Number.isFinite(v)
+    );
+    const latestPriorMarkerMs = priorMarkers.length > 0 ? Math.max(...priorMarkers) : undefined;
+
+    if (source === "webhook" && eventTsMs === undefined) {
+      return {
+        success: false,
+        alreadyProcessed: false,
+        subscriptionId,
+        paymentId,
+        error: "Webhook subscription payment requires a valid event timestamp.",
+        errorCode: "MISSING_EVENT_TIMESTAMP",
+        statusCode: 400
+      };
+    }
+
+    if (isTerminalSub || latestPriorMarkerMs !== undefined) {
+      if (
+        eventTsMs === undefined ||
+        latestPriorMarkerMs === undefined ||
+        eventTsMs <= latestPriorMarkerMs
+      ) {
+        const errorCode = isTerminalSub
+          ? "STALE_PAYMENT_AFTER_TERMINAL"
+          : paidThroughCancelTsMs !== undefined && latestPriorMarkerMs === paidThroughCancelTsMs
+            ? "STALE_PAYMENT_AFTER_CANCELLATION"
+            : "STALE_PAYMENT_ORDERING";
+        return {
+          success: false,
+          alreadyProcessed: false,
+          subscriptionId,
+          paymentId,
+          error: isTerminalSub
+            ? `Delayed payment event cannot reactivate terminal subscription (${currentSubStatus}).`
+            : "Older or equal-timestamp payment event cannot overwrite newer subscription state.",
+          errorCode,
+          statusCode: 409
+        };
+      }
+    }
+
     const now = new Date();
     const subscriptionStartDate = now.toISOString();
     let expiryIso: string;
@@ -655,6 +801,8 @@ export async function fulfillSubscriptionPayment(
       activePaymentId: paymentId,
       currentPeriodStart: subscriptionStartDate,
       currentPeriodEnd: expiryIso,
+      lastPaymentSucceededAtMs: now.getTime(),
+      ...(eventTsMs !== undefined ? { lastPaymentEventTimestampMs: eventTsMs } : {}),
       updatedAt: FieldValue.serverTimestamp()
     }, { merge: true });
 
@@ -744,4 +892,651 @@ export async function fulfillSubscriptionPayment(
     }
     throw err;
   }
+}
+
+// =============================================================================
+// BATCH 4B: WEBHOOK IDEMPOTENCY, TERMINAL EVENTS, FAILED PAYMENTS & CANCEL
+// =============================================================================
+
+export const MAX_WEBHOOK_EVENT_ID_LENGTH = 128;
+export const DEFAULT_WEBHOOK_CLAIM_LEASE_MS = 60_000;
+
+export type WebhookEventIdResult =
+  | { valid: true; eventId: string; source: "header" | "payload" }
+  | { valid: false; statusCode: number; errorCode: string; message: string };
+
+/**
+ * Extracts and validates the Razorpay webhook event identifier.
+ * Prefers `x-razorpay-event-id` header, falling back to `body.event_id` or `body.id`.
+ * Never generates a random fallback ID.
+ */
+export function extractAndValidateRazorpayEventId(
+  headers: Record<string, any> | undefined,
+  body: Record<string, any> | undefined
+): WebhookEventIdResult {
+  const headerVal = headers?.["x-razorpay-event-id"] ?? headers?.["X-Razorpay-Event-Id"];
+  const rawHeader = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+
+  let rawId: unknown = undefined;
+  let source: "header" | "payload" = "header";
+
+  if (rawHeader !== undefined) {
+    rawId = rawHeader;
+    source = "header";
+  } else if (body && body.event_id !== undefined) {
+    rawId = body.event_id;
+    source = "payload";
+  } else if (body && body.id !== undefined) {
+    rawId = body.id;
+    source = "payload";
+  } else {
+    return {
+      valid: false,
+      statusCode: 400,
+      errorCode: "MISSING_WEBHOOK_EVENT_ID",
+      message: "Missing required Razorpay webhook event identifier (x-razorpay-event-id)."
+    };
+  }
+
+  if (typeof rawId !== "string") {
+    return {
+      valid: false,
+      statusCode: 400,
+      errorCode: "INVALID_WEBHOOK_EVENT_ID",
+      message: "Webhook event identifier must be a non-empty string."
+    };
+  }
+
+  const trimmed = rawId.trim();
+  if (!trimmed || trimmed.length > MAX_WEBHOOK_EVENT_ID_LENGTH) {
+    return {
+      valid: false,
+      statusCode: 400,
+      errorCode: "INVALID_WEBHOOK_EVENT_ID",
+      message: `Webhook event identifier must be 1-${MAX_WEBHOOK_EVENT_ID_LENGTH} characters.`
+    };
+  }
+
+  if (!/^[A-Za-z0-9_.-]+$/.test(trimmed)) {
+    return {
+      valid: false,
+      statusCode: 400,
+      errorCode: "INVALID_WEBHOOK_EVENT_ID",
+      message: "Webhook event identifier contains invalid characters."
+    };
+  }
+
+  return { valid: true, eventId: trimmed, source };
+}
+
+export type ClaimWebhookEventResult =
+  | { outcome: "claimed"; claimGeneration: number; recovered: boolean }
+  | { outcome: "already_processed" }
+  | { outcome: "in_progress" };
+
+export async function claimWebhookEvent(
+  db: Firestore,
+  params: {
+    eventId: string;
+    event: string;
+    leaseDurationMs?: number;
+    nowMs?: number;
+  }
+): Promise<ClaimWebhookEventResult> {
+  const { eventId, event, leaseDurationMs = DEFAULT_WEBHOOK_CLAIM_LEASE_MS, nowMs = Date.now() } = params;
+  const eventRef = db.collection("webhook_events").doc(eventId);
+
+  return await db.runTransaction(async (tx) => {
+    const snap = await tx.get(eventRef);
+    if (!snap.exists) {
+      const claimGeneration = 1;
+      tx.set(eventRef, {
+        eventId,
+        event,
+        status: "processing",
+        processed: false,
+        claimGeneration,
+        attemptCount: 1,
+        claimedAtMs: nowMs,
+        leaseExpiresAtMs: nowMs + leaseDurationMs,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp()
+      });
+      return { outcome: "claimed", claimGeneration, recovered: false };
+    }
+
+    const data = snap.data() || {};
+    if (data.status === "processed" || data.processed === true) {
+      return { outcome: "already_processed" };
+    }
+
+    const leaseExpiresAtMs = typeof data.leaseExpiresAtMs === "number" ? data.leaseExpiresAtMs : 0;
+    if (data.status === "processing" && leaseExpiresAtMs > nowMs) {
+      return { outcome: "in_progress" };
+    }
+
+    const nextGen = (typeof data.claimGeneration === "number" ? data.claimGeneration : 0) + 1;
+    const nextAttempt = (typeof data.attemptCount === "number" ? data.attemptCount : 0) + 1;
+    tx.set(eventRef, {
+      eventId,
+      event,
+      status: "processing",
+      processed: false,
+      claimGeneration: nextGen,
+      attemptCount: nextAttempt,
+      claimedAtMs: nowMs,
+      leaseExpiresAtMs: nowMs + leaseDurationMs,
+      updatedAt: FieldValue.serverTimestamp()
+    }, { merge: true });
+
+    return { outcome: "claimed", claimGeneration: nextGen, recovered: true };
+  });
+}
+
+export async function completeWebhookEvent(
+  db: Firestore,
+  params: { eventId: string; claimGeneration: number; resultStatus?: string; nowMs?: number }
+): Promise<boolean> {
+  const eventRef = db.collection("webhook_events").doc(params.eventId);
+  const nowMs = params.nowMs ?? Date.now();
+  return await db.runTransaction(async (tx) => {
+    const snap = await tx.get(eventRef);
+    if (!snap.exists) return false;
+    const data = snap.data() || {};
+    const leaseExpiresAtMs = typeof data.leaseExpiresAtMs === "number" ? data.leaseExpiresAtMs : 0;
+    if (
+      data.status !== "processing" ||
+      data.claimGeneration !== params.claimGeneration ||
+      leaseExpiresAtMs <= nowMs
+    ) {
+      return false;
+    }
+    tx.set(eventRef, {
+      status: "processed",
+      processed: true,
+      resultStatus: params.resultStatus || "ok",
+      completedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp()
+    }, { merge: true });
+    return true;
+  });
+}
+
+export async function failWebhookEvent(
+  db: Firestore,
+  params: { eventId: string; claimGeneration: number; errorMessage: string }
+): Promise<boolean> {
+  const eventRef = db.collection("webhook_events").doc(params.eventId);
+  const safeError = String(params.errorMessage || "Webhook processing failed").slice(0, 300);
+  return await db.runTransaction(async (tx) => {
+    const snap = await tx.get(eventRef);
+    if (!snap.exists) return false;
+    const data = snap.data() || {};
+    if (data.claimGeneration !== params.claimGeneration) return false;
+    if (data.status === "processed" || data.processed === true) return false;
+    tx.set(eventRef, {
+      status: "failed",
+      processed: false,
+      lastError: safeError,
+      failedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp()
+    }, { merge: true });
+    return true;
+  });
+}
+
+export type TerminalSubscriptionEventType =
+  | "subscription.cancelled"
+  | "subscription.completed"
+  | "subscription.expired"
+  | "subscription.halted";
+
+export interface HandleTerminalSubscriptionResult {
+  success: boolean;
+  quarantined?: boolean;
+  quarantineReason?: string;
+  subscriptionId: string;
+  userId?: string;
+  downgradedUser?: boolean;
+  preservedPaidThrough?: boolean;
+  skippedUserDowngradeReason?: string;
+  errorCode?: string;
+}
+
+export async function handleTerminalSubscriptionEvent(
+  db: Firestore,
+  params: {
+    subscriptionId: string;
+    event: TerminalSubscriptionEventType;
+    notesUserId?: string;
+    currentEndTimestamp?: number;
+    eventTimestampSec?: number;
+    nowMs?: number;
+    webhookClaim?: WebhookClaimFence;
+  }
+): Promise<HandleTerminalSubscriptionResult> {
+  const { subscriptionId, event, notesUserId, currentEndTimestamp, eventTimestampSec, nowMs = Date.now(), webhookClaim } = params;
+  if (!subscriptionId || typeof subscriptionId !== "string") {
+    return {
+      success: false,
+      quarantined: true,
+      quarantineReason: "Missing subscriptionId",
+      subscriptionId: String(subscriptionId || ""),
+      errorCode: "INVALID_SUBSCRIPTION_ID"
+    };
+  }
+
+  if (eventTimestampSec === undefined) {
+    return {
+      success: false,
+      quarantined: true,
+      quarantineReason: "Missing lifecycle event timestamp.",
+      subscriptionId,
+      errorCode: "MISSING_EVENT_TIMESTAMP"
+    };
+  }
+  if (typeof eventTimestampSec !== "number" || !Number.isFinite(eventTimestampSec) || eventTimestampSec <= 0) {
+    return {
+      success: false,
+      quarantined: true,
+      quarantineReason: "Invalid terminal event timestamp.",
+      subscriptionId,
+      errorCode: "INVALID_EVENT_TIMESTAMP"
+    };
+  }
+  const eventTsMs = eventTimestampSec * 1000;
+
+  const targetStatus = event.replace("subscription.", "");
+  const freeLimits = SERVER_PLAN_LIMITS.free;
+
+  return await db.runTransaction(async (tx) => {
+    const fenceCheck = await assertWebhookClaimInTransaction(tx, db, webhookClaim);
+    if (!fenceCheck.ok) {
+      return {
+        success: false,
+        subscriptionId,
+        errorCode: fenceCheck.errorCode
+      };
+    }
+
+    const subRef = db.collection("subscriptions").doc(subscriptionId);
+    const subSnap = await tx.get(subRef);
+
+    if (!subSnap.exists) {
+      return {
+        success: false,
+        quarantined: true,
+        quarantineReason: `Subscription ${subscriptionId} does not exist in Firestore.`,
+        subscriptionId,
+        errorCode: "SUBSCRIPTION_NOT_FOUND"
+      };
+    }
+
+    const subData = subSnap.data() || {};
+    const ownerUserId = typeof subData.userId === "string" ? subData.userId.trim() : "";
+
+    if (!ownerUserId) {
+      return {
+        success: false,
+        quarantined: true,
+        quarantineReason: `Subscription ${subscriptionId} is missing authoritative userId.`,
+        subscriptionId,
+        errorCode: "SUBSCRIPTION_OWNER_MISSING"
+      };
+    }
+
+    if (notesUserId && notesUserId.trim() && notesUserId.trim() !== ownerUserId) {
+      return {
+        success: false,
+        quarantined: true,
+        quarantineReason: `Webhook notes.userId mismatch for subscription ${subscriptionId}.`,
+        subscriptionId,
+        userId: ownerUserId,
+        errorCode: "OWNERSHIP_MISMATCH"
+      };
+    }
+
+    // Monotonic event ordering: compare incoming terminal/lifecycle event against EVERY prior
+    // payment and lifecycle marker (lastPaymentEventTimestampMs, paidThroughCancellationEventTimestampMs,
+    // terminalEventTimestampMs). Reject older or equal timestamps (<=) without mutating state.
+    const priorMarkers = [
+      subData.lastPaymentEventTimestampMs,
+      subData.paidThroughCancellationEventTimestampMs,
+      subData.terminalEventTimestampMs
+    ].filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+    const latestPriorMarkerMs = priorMarkers.length > 0 ? Math.max(...priorMarkers) : undefined;
+
+    if (latestPriorMarkerMs !== undefined && eventTsMs <= latestPriorMarkerMs) {
+      return {
+        success: true,
+        subscriptionId,
+        userId: ownerUserId,
+        downgradedUser: false,
+        skippedUserDowngradeReason: "STALE_TERMINAL_BEFORE_PAYMENT"
+      };
+    }
+
+    const userRef = db.collection("users").doc(ownerUserId);
+    const userSnap = await tx.get(userRef);
+    const userData = userSnap.exists ? (userSnap.data() || {}) : null;
+
+    let paidThroughMs = 0;
+    if (typeof currentEndTimestamp === "number" && Number.isFinite(currentEndTimestamp) && currentEndTimestamp > 0) {
+      paidThroughMs = currentEndTimestamp * 1000;
+    } else if (typeof subData.currentPeriodEnd === "string") {
+      const parsed = Date.parse(subData.currentPeriodEnd);
+      if (Number.isFinite(parsed)) paidThroughMs = parsed;
+    }
+
+    // Paid-through preservation: for end-of-cycle cancellation with verified future current_end,
+    // keep subscription status 'active' so resolveAuthoritativeUserEntitlement preserves paid access
+    // until paidThroughMs, then automatically resolves to 'free' after paidThroughMs.
+    const preservePaidThrough = targetStatus === "cancelled" && paidThroughMs > nowMs;
+
+    const subUpdate: Record<string, any> = {
+      status: preservePaidThrough ? "active" : targetStatus,
+      updatedAt: FieldValue.serverTimestamp(),
+      ...(preservePaidThrough
+        ? {
+            cancelAtCycleEndRequested: true,
+            cancelledWebhookReceivedAt: FieldValue.serverTimestamp(),
+            ...(eventTsMs !== undefined ? { paidThroughCancellationEventTimestampMs: eventTsMs } : {})
+          }
+        : {}),
+      ...(eventTsMs !== undefined && !preservePaidThrough ? { terminalEventTimestampMs: eventTsMs } : {})
+    };
+    if (paidThroughMs > 0) {
+      subUpdate.currentPeriodEnd = new Date(paidThroughMs).toISOString();
+    }
+    tx.set(subRef, subUpdate, { merge: true });
+
+    if (!userData) {
+      return {
+        success: true,
+        subscriptionId,
+        userId: ownerUserId,
+        downgradedUser: false,
+        skippedUserDowngradeReason: "USER_NOT_FOUND"
+      };
+    }
+
+    if (userData.subscriptionId !== subscriptionId) {
+      return {
+        success: true,
+        subscriptionId,
+        userId: ownerUserId,
+        downgradedUser: false,
+        skippedUserDowngradeReason: "SUBSCRIPTION_ID_MISMATCH"
+      };
+    }
+
+    if (preservePaidThrough) {
+      return {
+        success: true,
+        subscriptionId,
+        userId: ownerUserId,
+        downgradedUser: false,
+        preservedPaidThrough: true
+      };
+    }
+
+    tx.set(userRef, {
+      plan: "free",
+      subscriptionId: null,
+      monthlyMinuteLimit: freeLimits.minutes,
+      monthlyThinkingLimit: freeLimits.thinking,
+      downgradedAt: FieldValue.serverTimestamp()
+    }, { merge: true });
+
+    return {
+      success: true,
+      subscriptionId,
+      userId: ownerUserId,
+      downgradedUser: true
+    };
+  });
+}
+
+export interface RecordFailedPaymentResult {
+  success: boolean;
+  resolved: boolean;
+  subscriptionId?: string;
+  alreadyRecorded?: boolean;
+  skippedStaleFailure?: boolean;
+  errorCode?: string;
+  reason?: string;
+}
+
+export async function recordFailedSubscriptionPayment(
+  db: Firestore,
+  params: {
+    paymentId: string;
+    subscriptionIdHint?: string;
+    errorCode?: string;
+    errorDescription?: string;
+    errorReason?: string;
+    eventCreatedAtSec?: number;
+    nowMs?: number;
+    webhookClaim?: WebhookClaimFence;
+  }
+): Promise<RecordFailedPaymentResult> {
+  const {
+    paymentId,
+    subscriptionIdHint,
+    errorCode,
+    errorDescription,
+    errorReason,
+    eventCreatedAtSec,
+    nowMs = Date.now(),
+    webhookClaim
+  } = params;
+
+  if (!paymentId || typeof paymentId !== "string") {
+    return { success: false, resolved: false, reason: "MISSING_PAYMENT_ID" };
+  }
+
+  let candidateSubId = typeof subscriptionIdHint === "string" ? subscriptionIdHint.trim() : "";
+
+  if (!candidateSubId) {
+    const txnSnap = await db.collection("transactions").doc(paymentId).get();
+    if (txnSnap.exists) {
+      const txnData = txnSnap.data() || {};
+      if (typeof txnData.subscriptionId === "string" && txnData.subscriptionId.trim()) {
+        candidateSubId = txnData.subscriptionId.trim();
+      }
+    }
+  }
+
+  if (!candidateSubId) {
+    return { success: true, resolved: false, reason: "UNRESOLVED_SUBSCRIPTION" };
+  }
+
+  const sanitizedError = [errorCode, errorReason, errorDescription]
+    .filter((v) => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v!.trim())
+    .join(": ")
+    .slice(0, 300) || "Payment failed";
+
+  const eventMs =
+    typeof eventCreatedAtSec === "number" && Number.isFinite(eventCreatedAtSec) && eventCreatedAtSec > 0
+      ? eventCreatedAtSec * 1000
+      : nowMs;
+
+  return await db.runTransaction(async (tx) => {
+    const fenceCheck = await assertWebhookClaimInTransaction(tx, db, webhookClaim);
+    if (!fenceCheck.ok) {
+      return { success: false, resolved: false, errorCode: fenceCheck.errorCode, reason: fenceCheck.message };
+    }
+
+    const subRef = db.collection("subscriptions").doc(candidateSubId);
+    const subSnap = await tx.get(subRef);
+
+    if (!subSnap.exists) {
+      return { success: true, resolved: false, reason: "SUBSCRIPTION_NOT_FOUND" };
+    }
+
+    const subData = subSnap.data() || {};
+    if (subData.lastFailedPaymentId === paymentId) {
+      return { success: true, resolved: true, subscriptionId: candidateSubId, alreadyRecorded: true };
+    }
+
+    if (typeof subData.lastPaymentSucceededAtMs === "number" && eventMs < subData.lastPaymentSucceededAtMs) {
+      return { success: true, resolved: true, subscriptionId: candidateSubId, skippedStaleFailure: true };
+    }
+
+    tx.set(subRef, {
+      lastPaymentFailedAt: FieldValue.serverTimestamp(),
+      lastFailedPaymentId: paymentId,
+      lastPaymentError: sanitizedError,
+      updatedAt: FieldValue.serverTimestamp()
+    }, { merge: true });
+
+    return { success: true, resolved: true, subscriptionId: candidateSubId };
+  });
+}
+
+export interface CancelSubscriptionClientLike {
+  subscriptions: {
+    cancel(subscriptionId: string, cancelAtCycleEnd?: boolean | number): Promise<any>;
+  };
+}
+
+export interface CancelUserSubscriptionResult {
+  success: boolean;
+  statusCode: number;
+  subscriptionId?: string;
+  status?: string;
+  alreadyTerminal?: boolean;
+  alreadyRequested?: boolean;
+  cancelAtCycleEnd?: boolean;
+  errorCode?: string;
+  message?: string;
+}
+
+export async function cancelUserSubscription(
+  db: Firestore,
+  razorpayClient: CancelSubscriptionClientLike,
+  params: { userId: string; logger?: (msg: string, meta?: any) => void }
+): Promise<CancelUserSubscriptionResult> {
+  const { userId, logger = console.error } = params;
+  if (!userId || typeof userId !== "string") {
+    return {
+      success: false,
+      statusCode: 401,
+      errorCode: "UNAUTHENTICATED",
+      message: "Authentication required."
+    };
+  }
+
+  const userSnap = await db.collection("users").doc(userId).get();
+  if (!userSnap.exists) {
+    return {
+      success: false,
+      statusCode: 404,
+      errorCode: "USER_NOT_FOUND",
+      message: "User profile not found."
+    };
+  }
+
+  const userData = userSnap.data() || {};
+  const subscriptionId = typeof userData.subscriptionId === "string" ? userData.subscriptionId.trim() : "";
+  if (!subscriptionId) {
+    return {
+      success: false,
+      statusCode: 404,
+      errorCode: "NO_ACTIVE_SUBSCRIPTION",
+      message: "No active subscription found for this account."
+    };
+  }
+
+  const subRef = db.collection("subscriptions").doc(subscriptionId);
+  const subSnap = await subRef.get();
+  if (!subSnap.exists) {
+    return {
+      success: false,
+      statusCode: 404,
+      errorCode: "SUBSCRIPTION_NOT_FOUND",
+      message: "Subscription record not found."
+    };
+  }
+
+  const subData = subSnap.data() || {};
+  if (subData.userId !== userId) {
+    return {
+      success: false,
+      statusCode: 403,
+      errorCode: "FORBIDDEN",
+      message: "Subscription does not belong to the authenticated user."
+    };
+  }
+
+  const currentStatus = String(subData.status || "").toLowerCase();
+  if (["cancelled", "completed", "expired", "halted"].includes(currentStatus)) {
+    return {
+      success: true,
+      statusCode: 200,
+      subscriptionId,
+      status: currentStatus,
+      alreadyTerminal: true,
+      message: "Subscription is already in a terminal state."
+    };
+  }
+
+  if (subData.cancelAtCycleEndRequested === true) {
+    return {
+      success: true,
+      statusCode: 200,
+      subscriptionId,
+      status: currentStatus || "active",
+      alreadyRequested: true,
+      cancelAtCycleEnd: true,
+      message: "Cancellation at end of billing cycle has already been requested."
+    };
+  }
+
+  try {
+    await razorpayClient.subscriptions.cancel(subscriptionId, true);
+  } catch (rzpErr: any) {
+    logger("Razorpay subscription cancellation failed:", {
+      subscriptionId,
+      userId,
+      error: rzpErr?.message || String(rzpErr)
+    });
+    return {
+      success: false,
+      statusCode: 502,
+      errorCode: "RAZORPAY_CANCEL_FAILED",
+      message: "Unable to cancel subscription with payment provider. Please retry."
+    };
+  }
+
+  try {
+    await subRef.set({
+      cancelAtCycleEndRequested: true,
+      cancelRequestedAt: FieldValue.serverTimestamp(),
+      cancelRequestedBy: userId,
+      updatedAt: FieldValue.serverTimestamp()
+    }, { merge: true });
+  } catch (dbErr: any) {
+    logger("CRITICAL: Razorpay subscription cancelled at cycle end, but Firestore persistence failed:", {
+      subscriptionId,
+      userId,
+      error: dbErr?.message || String(dbErr)
+    });
+    return {
+      success: false,
+      statusCode: 500,
+      errorCode: "CANCELLATION_PERSISTENCE_FAILED",
+      message: "Subscription cancellation was submitted, but saving state failed. Please contact support."
+    };
+  }
+
+  return {
+    success: true,
+    statusCode: 200,
+    subscriptionId,
+    status: currentStatus || "active",
+    cancelAtCycleEnd: true,
+    message: "Subscription will be cancelled at the end of the current billing cycle."
+  };
 }

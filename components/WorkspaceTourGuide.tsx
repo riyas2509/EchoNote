@@ -156,18 +156,16 @@ export const WorkspaceTourGuide: React.FC<WorkspaceTourGuideProps> = ({
     advancingRef.current = false;
   }, [currentStepIndex]);
 
-  // Listen for real interaction on the highlighted target
+  // Listen for real interaction on the highlighted target (retries until async tabs/modals mount)
   useEffect(() => {
     if (!isActive || !currentStep || !currentStep.targetSelector) return;
 
-    let targetEl = document.querySelector(currentStep.targetSelector) as HTMLElement | null;
-    if (!targetEl && currentStep.targetFallbackSelector) {
-      targetEl = document.querySelector(currentStep.targetFallbackSelector) as HTMLElement | null;
-    }
+    let attachedEl: HTMLElement | null = null;
+    let cancelled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let observer: MutationObserver | null = null;
 
-    if (!targetEl) return;
-
-    const handleTargetInteraction = (e: MouseEvent | TouchEvent) => {
+    const handleTargetInteraction = (_e: MouseEvent | TouchEvent) => {
       // Guard against double advancement from bubbling or rapid repeated clicks
       if (advancingRef.current) return;
 
@@ -188,11 +186,42 @@ export const WorkspaceTourGuide: React.FC<WorkspaceTourGuideProps> = ({
       }
     };
 
-    targetEl.addEventListener('click', handleTargetInteraction as any);
-    return () => {
-      targetEl?.removeEventListener('click', handleTargetInteraction as any);
+    const tryAttach = () => {
+      if (cancelled || attachedEl) return;
+      let targetEl = document.querySelector(currentStep.targetSelector!) as HTMLElement | null;
+      if (!targetEl && currentStep.targetFallbackSelector) {
+        targetEl = document.querySelector(currentStep.targetFallbackSelector) as HTMLElement | null;
+      }
+      if (targetEl) {
+        attachedEl = targetEl;
+        targetEl.addEventListener('click', handleTargetInteraction as any);
+        updateTargetMeasurements();
+        if (observer) {
+          observer.disconnect();
+          observer = null;
+        }
+        if (pollTimer) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+      }
     };
-  }, [isActive, currentStep, currentStepIndex, steps.length, onStepChange, onActionCompleted]);
+
+    tryAttach();
+
+    if (!attachedEl && typeof MutationObserver !== 'undefined' && document.body) {
+      observer = new MutationObserver(() => tryAttach());
+      observer.observe(document.body, { childList: true, subtree: true });
+      pollTimer = setTimeout(tryAttach, 120);
+    }
+
+    return () => {
+      cancelled = true;
+      if (observer) observer.disconnect();
+      if (pollTimer) clearTimeout(pollTimer);
+      attachedEl?.removeEventListener('click', handleTargetInteraction as any);
+    };
+  }, [isActive, currentStep, currentStepIndex, steps.length, onStepChange, onActionCompleted, updateTargetMeasurements]);
 
   // Keyboard accessibility: Escape to exit, Arrows for Back/Forward when supported
   useEffect(() => {
@@ -376,11 +405,12 @@ export const WorkspaceTourGuide: React.FC<WorkspaceTourGuideProps> = ({
       {/* 4. Tour Tooltip Card */}
       <div
         ref={tooltipRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="false"
         aria-labelledby="tour-tooltip-title"
         aria-describedby="tour-tooltip-instruction"
-        className="fixed z-[130] pointer-events-auto bg-white rounded-3xl shadow-2xl border border-slate-200/90 p-5 md:p-6 w-[92vw] max-w-md transition-all duration-200 focus:outline-none"
+        className="fixed z-[130] pointer-events-auto bg-white rounded-3xl shadow-2xl border border-slate-200/90 p-5 md:p-6 w-[92vw] max-w-md transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-[#EAC435]"
         style={{
           top: `${tooltipPos.top}px`,
           left: `${tooltipPos.left}px`

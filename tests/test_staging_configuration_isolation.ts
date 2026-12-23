@@ -141,6 +141,7 @@ test('1. Staging manifest generates cleanly with environment=staging and explici
   assert.strictEqual(env.find(e => e.name === 'GOOGLE_CLOUD_PROJECT')?.value, 'echonote-staging');
   assert.strictEqual(env.find(e => e.name === 'FIRESTORE_DATABASE_ID')?.value, '(default)');
   assert.strictEqual(env.find(e => e.name === 'STORAGE_BUCKET')?.value, 'echonote-staging-reports');
+  assert.strictEqual(env.find(e => e.name === 'RECORDING_STORAGE_BUCKET')?.value, 'echonote-staging-recordings');
   assert.strictEqual(env.find(e => e.name === 'SCHEDULER_SERVICE_ACCOUNT')?.value, 'echo-scheduler@echonote-staging.iam.gserviceaccount.com');
   assert.strictEqual(env.find(e => e.name === 'SCHEDULER_OIDC_AUDIENCE')?.value, 'https://echonote-staging-3fgo4kkjgq-uw.a.run.app');
   assert.strictEqual(env.find(e => e.name === 'APP_URL')?.value, 'https://echonote-staging-3fgo4kkjgq-uw.a.run.app');
@@ -653,6 +654,7 @@ test('25. All required staging environment variables appear in generated manifes
     { name: 'GOOGLE_CLOUD_PROJECT', expected: 'echonote-staging' },
     { name: 'FIRESTORE_DATABASE_ID', expected: '(default)' },
     { name: 'STORAGE_BUCKET', expected: 'echonote-staging-reports' },
+    { name: 'RECORDING_STORAGE_BUCKET', expected: 'echonote-staging-recordings' },
     { name: 'SCHEDULER_SERVICE_ACCOUNT', expected: 'echo-scheduler@echonote-staging.iam.gserviceaccount.com' },
     { name: 'SCHEDULER_OIDC_AUDIENCE', expected: 'https://echonote-staging-3fgo4kkjgq-uw.a.run.app' },
     { name: 'APP_URL', expected: 'https://echonote-staging-3fgo4kkjgq-uw.a.run.app' },
@@ -829,6 +831,60 @@ test('30. Staging mode frontend serving selects static dist bundle and avoids im
     serverSource.includes('process.env.NODE_ENV !== "staging"') ||
     serverSource.includes("process.env.NODE_ENV !== 'staging'"),
     'server.ts must explicitly exclude staging from Vite development middleware'
+  );
+});
+
+// 31. Staging declarative manifest rejects missing, equal-to-reports, or production RECORDING_STORAGE_BUCKET
+test('31. Staging declarative manifest rejects invalid RECORDING_STORAGE_BUCKET values', () => {
+  assert.throws(
+    () => {
+      transformServiceManifest({
+        inputYamlContent: SAMPLE_STAGING_YAML,
+        imageDigest: IMMUTABLE_DIGEST,
+        serviceName: 'echonote-staging',
+        environment: 'staging',
+        servingRevision: VALID_STAGING_REV,
+        serviceAccount: VALID_STAGING_SA,
+        ordinaryEnvOverrides: {
+          RECORDING_STORAGE_BUCKET: '',
+        },
+      });
+    },
+    /\[STAGING CONFIG ERROR\]: RECORDING_STORAGE_BUCKET must be configured for staging/
+  );
+
+  assert.throws(
+    () => {
+      transformServiceManifest({
+        inputYamlContent: SAMPLE_STAGING_YAML,
+        imageDigest: IMMUTABLE_DIGEST,
+        serviceName: 'echonote-staging',
+        environment: 'staging',
+        servingRevision: VALID_STAGING_REV,
+        serviceAccount: VALID_STAGING_SA,
+        ordinaryEnvOverrides: {
+          RECORDING_STORAGE_BUCKET: 'echonote-staging-reports',
+        },
+      });
+    },
+    /\[STAGING ISOLATION BREACH\]: RECORDING_STORAGE_BUCKET must not equal STORAGE_BUCKET/
+  );
+
+  assert.throws(
+    () => {
+      transformServiceManifest({
+        inputYamlContent: SAMPLE_STAGING_YAML,
+        imageDigest: IMMUTABLE_DIGEST,
+        serviceName: 'echonote-staging',
+        environment: 'staging',
+        servingRevision: VALID_STAGING_REV,
+        serviceAccount: VALID_STAGING_SA,
+        ordinaryEnvOverrides: {
+          RECORDING_STORAGE_BUCKET: 'echonote-2509.firebasestorage.app',
+        },
+      });
+    },
+    /\[STAGING ISOLATION BREACH\]: Cannot use production RECORDING_STORAGE_BUCKET/
   );
 });
 

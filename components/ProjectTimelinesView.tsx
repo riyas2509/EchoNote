@@ -6,21 +6,163 @@ import {
 import { 
   Calendar, Clock, CheckCircle2, AlertTriangle, 
   Filter, Flag, User, Layers, ArrowRight, ShieldCheck, 
-  ChevronRight, Sparkles, TrendingUp, AlertCircle
+  ChevronRight, Sparkles, TrendingUp, AlertCircle, GitBranch
 } from 'lucide-react';
 import { Project, ProjectTask, ProjectMember, TimelineGanttItem, ProjectMilestone } from '../types';
+import { ProjectDependencyGraph } from './ProjectDependencyGraph';
+import {
+  computeExecutionMetrics,
+  isActiveTask,
+  isFulfilledCompleted,
+  isTaskOverdue,
+  isTerminalResolution,
+  normalizeTaskStatus
+} from '../lib/executionMetrics';
 
 interface ProjectTimelinesViewProps {
   project: Project;
   tasks: ProjectTask[];
   members: ProjectMember[];
+  loading?: boolean;
+  initialMode?: 'gantt' | 'dependency_graph';
+}
+
+export interface BuildTimelineGanttDataParams {
+  tasks: ProjectTask[];
+  milestones: ProjectMilestone[];
+  filterAssignee: string;
+  filterStatus: string;
+  viewScope: 'all' | 'high_priority' | 'milestones_only';
+  timelineBase: Date;
+  today: Date;
+  todayStartMs: number;
+}
+
+export function buildTimelineGanttData({
+  tasks,
+  milestones,
+  filterAssignee,
+  filterStatus,
+  viewScope,
+  timelineBase,
+  today,
+  todayStartMs,
+}: BuildTimelineGanttDataParams): TimelineGanttItem[] {
+  let dataset = tasks.filter(t => !isTerminalResolution(t));
+
+  // Filter by Assignee
+  if (filterAssignee !== 'all') {
+    dataset = dataset.filter(t =>
+      t.assigneeEmail.toLowerCase() === filterAssignee.toLowerCase() ||
+      t.assigneeName?.toLowerCase() === filterAssignee.toLowerCase()
+    );
+  }
+
+  // Filter by Status
+  if (filterStatus !== 'all') {
+    if (filterStatus === 'overdue') {
+      dataset = dataset.filter(t => isTaskOverdue(t, todayStartMs));
+    } else if (filterStatus === 'completed') {
+      dataset = dataset.filter(t => isFulfilledCompleted(t));
+    } else if (filterStatus === 'in_progress') {
+      dataset = dataset.filter(t => isActiveTask(t) && normalizeTaskStatus(t.status) === 'in_progress');
+    } else if (filterStatus === 'pending') {
+      dataset = dataset.filter(t => isActiveTask(t) && normalizeTaskStatus(t.status) === 'pending');
+    } else {
+      dataset = dataset.filter(t => normalizeTaskStatus(t.status) === normalizeTaskStatus(filterStatus));
+    }
+  }
+
+  // Filter by Scope
+  if (viewScope === 'high_priority') {
+    dataset = dataset.filter(t => t.priority === 'high' || t.priority === 'urgent');
+  }
+
+  const items: TimelineGanttItem[] = [];
+
+  // Add Milestones to Gantt if view allows
+  if (viewScope !== 'high_priority') {
+    milestones.forEach(ms => {
+      const msStart = new Date(ms.startDate);
+      const msDue = new Date(ms.dueDate);
+      const startDiff = Math.max(0, Math.floor((msStart.getTime() - timelineBase.getTime()) / (1000 * 60 * 60 * 24)));
+      const duration = Math.max(3, Math.ceil((msDue.getTime() - msStart.getTime()) / (1000 * 60 * 60 * 24)));
+      const completedDays = Math.round(duration * (ms.progressPercentage / 100));
+      const remainingDays = duration - completedDays;
+      const daysToDue = Math.ceil((msDue.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+
+      items.push({
+        id: ms.id,
+        name: `🚩 ${ms.title}`,
+        category: 'Milestone',
+        assignee: ms.ownerName || 'Milestone Lead',
+        status: ms.status === 'at_risk' ? 'in_progress' : ms.status,
+        priority: 'urgent',
+        startDateStr: ms.startDate,
+        dueDateStr: ms.dueDate,
+        startOffsetDays: startDiff,
+        completedDays,
+        remainingDays,
+        totalDurationDays: duration,
+        progress: ms.progressPercentage,
+        daysRemaining: daysToDue,
+        isOverdue: ms.status === 'overdue',
+        details: `${ms.completedTasks}/${ms.totalTasks} Tasks Completed`
+      });
+    });
+  }
+
+  if (viewScope !== 'milestones_only') {
+    dataset.forEach(task => {
+      const taskCreated = task.createdAt ? new Date(task.createdAt) : timelineBase;
+      const taskDue = task.dueDate ? new Date(task.dueDate) : new Date(taskCreated.getTime() + 7 * 24 * 60 * 60 * 1000);
+
+      const startDiff = Math.max(0, Math.floor((taskCreated.getTime() - timelineBase.getTime()) / (1000 * 60 * 60 * 24)));
+      const duration = Math.max(2, Math.ceil((taskDue.getTime() - taskCreated.getTime()) / (1000 * 60 * 60 * 24)));
+
+      const taskFulfilled = isFulfilledCompleted(task);
+      const normalizedStatus = normalizeTaskStatus(task.status);
+      let progress = 0;
+      if (taskFulfilled) progress = 100;
+      else if (normalizedStatus === 'in_progress') progress = 50;
+
+      const completedDays = Math.round(duration * (progress / 100));
+      const remainingDays = duration - completedDays;
+      const daysToDue = Math.ceil((taskDue.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+      const isOverdue = isTaskOverdue(task, todayStartMs);
+
+      items.push({
+        id: task.id,
+        name: task.title,
+        category: 'Task',
+        assignee: task.assigneeName || task.assigneeEmail.split('@')[0] || 'Unassigned',
+        status: isOverdue ? 'overdue' : taskFulfilled ? 'completed' : (normalizedStatus === 'in_progress' ? 'in_progress' : 'pending'),
+        priority: task.priority || 'medium',
+        startDateStr: taskCreated.toISOString().split('T')[0],
+        dueDateStr: taskDue.toISOString().split('T')[0],
+        startOffsetDays: startDiff,
+        completedDays,
+        remainingDays,
+        totalDurationDays: duration,
+        progress,
+        daysRemaining: daysToDue,
+        isOverdue,
+        details: task.description || ''
+      });
+    });
+  }
+
+  return items;
 }
 
 export const ProjectTimelinesView: React.FC<ProjectTimelinesViewProps> = ({
   project,
   tasks,
-  members
+  members,
+  loading = false,
+  initialMode = 'gantt'
 }) => {
+  const [timelineViewMode, setTimelineViewMode] = useState<'gantt' | 'dependency_graph'>(initialMode);
   const [filterStatus, setFilterStatus] = useState<string>('all');
   const [filterAssignee, setFilterAssignee] = useState<string>('all');
   const [viewScope, setViewScope] = useState<'all' | 'high_priority' | 'milestones_only'>('all');
@@ -43,6 +185,10 @@ export const ProjectTimelinesView: React.FC<ProjectTimelinesViewProps> = ({
   }, [tasks]);
 
   const today = useMemo(() => new Date(), []);
+  const todayStartMs = useMemo(
+    () => new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime(),
+    [today]
+  );
   const todayOffsetDays = useMemo(() => {
     const diffTime = today.getTime() - timelineBase.getTime();
     return Math.max(0, Math.floor(diffTime / (1000 * 60 * 60 * 24)));
@@ -58,13 +204,14 @@ export const ProjectTimelinesView: React.FC<ProjectTimelinesViewProps> = ({
       startDate: Date;
     }>();
 
-    // Default canonical milestones if project has tasks
-    if (tasks.length === 0) {
+    // Exclude terminal non-fulfilled tasks (cancelled, canceled, superseded) before milestone grouping
+    const eligibleTasks = tasks.filter(t => isActiveTask(t) || isFulfilledCompleted(t));
+    if (eligibleTasks.length === 0) {
       return [];
     }
 
     // Categorize into milestone sprints based on task dates or order
-    const sortedTasks = [...tasks].sort((a, b) => {
+    const sortedTasks = [...eligibleTasks].sort((a, b) => {
       const dateA = a.dueDate ? new Date(a.dueDate).getTime() : new Date(a.createdAt).getTime();
       const dateB = b.dueDate ? new Date(b.dueDate).getTime() : new Date(b.createdAt).getTime();
       return dateA - dateB;
@@ -96,13 +243,15 @@ export const ProjectTimelinesView: React.FC<ProjectTimelinesViewProps> = ({
 
     const result: ProjectMilestone[] = [];
     milestoneMap.forEach((val, key) => {
-      const total = val.tasks.length;
-      const completed = val.tasks.filter(t => t.status === 'completed').length;
-      const inProgress = val.tasks.filter(t => t.status === 'in_progress').length;
-      const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
+      const metrics = computeExecutionMetrics(val.tasks, today);
+      const total = metrics.activeOrFulfilledTasks;
+      if (total === 0) return;
+      const completed = metrics.fulfilledCompletedTasks;
+      const inProgress = metrics.inProgressTasks;
+      const pct = metrics.completionRate;
 
-      const isOverdue = val.dueDate < today && pct < 100;
-      const isAtRisk = !isOverdue && val.dueDate.getTime() - today.getTime() < 3 * 24 * 60 * 60 * 1000 && pct < 50;
+      const isOverdue = val.dueDate.getTime() < todayStartMs && pct < 100;
+      const isAtRisk = !isOverdue && val.dueDate.getTime() - todayStartMs < 3 * 24 * 60 * 60 * 1000 && pct < 50;
 
       let status: ProjectMilestone['status'] = 'pending';
       if (pct === 100) status = 'completed';
@@ -125,112 +274,21 @@ export const ProjectTimelinesView: React.FC<ProjectTimelinesViewProps> = ({
     });
 
     return result;
-  }, [tasks, project.id, timelineBase, today]);
+  }, [tasks, project.id, timelineBase, today, todayStartMs]);
 
   // Prepare Gantt Chart Data using Recharts horizontal stacked BarChart
   const ganttData: TimelineGanttItem[] = useMemo(() => {
-    let dataset = [...tasks];
-
-    // Filter by Assignee
-    if (filterAssignee !== 'all') {
-      dataset = dataset.filter(t => 
-        t.assigneeEmail.toLowerCase() === filterAssignee.toLowerCase() ||
-        t.assigneeName?.toLowerCase() === filterAssignee.toLowerCase()
-      );
-    }
-
-    // Filter by Status
-    if (filterStatus !== 'all') {
-      if (filterStatus === 'overdue') {
-        dataset = dataset.filter(t => {
-          if (t.status === 'completed') return false;
-          if (!t.dueDate) return false;
-          return new Date(t.dueDate) < today;
-        });
-      } else {
-        dataset = dataset.filter(t => t.status === filterStatus);
-      }
-    }
-
-    // Filter by Scope
-    if (viewScope === 'high_priority') {
-      dataset = dataset.filter(t => t.priority === 'high' || t.priority === 'urgent');
-    }
-
-    const items: TimelineGanttItem[] = [];
-
-    // Add Milestones to Gantt if view allows
-    if (viewScope !== 'high_priority') {
-      milestones.forEach(ms => {
-        const msStart = new Date(ms.startDate);
-        const msDue = new Date(ms.dueDate);
-        const startDiff = Math.max(0, Math.floor((msStart.getTime() - timelineBase.getTime()) / (1000 * 60 * 60 * 24)));
-        const duration = Math.max(3, Math.ceil((msDue.getTime() - msStart.getTime()) / (1000 * 60 * 60 * 24)));
-        const completedDays = Math.round(duration * (ms.progressPercentage / 100));
-        const remainingDays = duration - completedDays;
-        const daysToDue = Math.ceil((msDue.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
-
-        items.push({
-          id: ms.id,
-          name: `🚩 ${ms.title}`,
-          category: 'Milestone',
-          assignee: ms.ownerName || 'Milestone Lead',
-          status: ms.status === 'at_risk' ? 'in_progress' : ms.status,
-          priority: 'urgent',
-          startDateStr: ms.startDate,
-          dueDateStr: ms.dueDate,
-          startOffsetDays: startDiff,
-          completedDays,
-          remainingDays,
-          totalDurationDays: duration,
-          progress: ms.progressPercentage,
-          daysRemaining: daysToDue,
-          isOverdue: ms.status === 'overdue',
-          details: `${ms.completedTasks}/${ms.totalTasks} Tasks Completed`
-        });
-      });
-    }
-
-    if (viewScope !== 'milestones_only') {
-      dataset.forEach(task => {
-        const taskCreated = task.createdAt ? new Date(task.createdAt) : timelineBase;
-        const taskDue = task.dueDate ? new Date(task.dueDate) : new Date(taskCreated.getTime() + 7 * 24 * 60 * 60 * 1000);
-
-        const startDiff = Math.max(0, Math.floor((taskCreated.getTime() - timelineBase.getTime()) / (1000 * 60 * 60 * 24)));
-        const duration = Math.max(2, Math.ceil((taskDue.getTime() - taskCreated.getTime()) / (1000 * 60 * 60 * 24)));
-        
-        let progress = 0;
-        if (task.status === 'completed') progress = 100;
-        else if (task.status === 'in_progress') progress = 50;
-
-        const completedDays = Math.round(duration * (progress / 100));
-        const remainingDays = duration - completedDays;
-        const daysToDue = Math.ceil((taskDue.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
-        const isOverdue = daysToDue < 0 && task.status !== 'completed';
-
-        items.push({
-          id: task.id,
-          name: task.title,
-          category: 'Task',
-          assignee: task.assigneeName || task.assigneeEmail.split('@')[0] || 'Unassigned',
-          status: isOverdue ? 'overdue' : task.status,
-          priority: task.priority || 'medium',
-          startDateStr: taskCreated.toISOString().split('T')[0],
-          dueDateStr: taskDue.toISOString().split('T')[0],
-          startOffsetDays: startDiff,
-          completedDays,
-          remainingDays,
-          totalDurationDays: duration,
-          progress,
-          daysRemaining: daysToDue,
-          isOverdue,
-          details: task.description || ''
-        });
-      });
-    }
-
-    return items;
-  }, [tasks, milestones, filterAssignee, filterStatus, viewScope, timelineBase, today]);
+    return buildTimelineGanttData({
+      tasks,
+      milestones,
+      filterAssignee,
+      filterStatus,
+      viewScope,
+      timelineBase,
+      today,
+      todayStartMs,
+    });
+  }, [tasks, milestones, filterAssignee, filterStatus, viewScope, timelineBase, today, todayStartMs]);
 
   // Deadline tracking alerts
   const deadlineMetrics = useMemo(() => {
@@ -239,25 +297,29 @@ export const ProjectTimelinesView: React.FC<ProjectTimelinesViewProps> = ({
     let completedOnSchedule = 0;
 
     tasks.forEach(t => {
-      if (t.status === 'completed') {
+      if (isFulfilledCompleted(t)) {
         completedOnSchedule++;
+        return;
+      }
+      if (!isActiveTask(t)) return;
+      if (isTaskOverdue(t, todayStartMs)) {
+        overdueCount++;
         return;
       }
       if (t.dueDate) {
         const d = new Date(t.dueDate);
         const diffDays = Math.ceil((d.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
-        if (diffDays < 0) overdueCount++;
-        else if (diffDays <= 7) dueNext7Days++;
+        if (diffDays <= 7) dueNext7Days++;
       }
     });
 
     return { overdueCount, dueNext7Days, completedOnSchedule };
-  }, [tasks, today]);
+  }, [tasks, today, todayStartMs]);
 
   // Urgent upcoming deadlines
   const upcomingUrgentDeadlines = useMemo(() => {
     return tasks
-      .filter(t => t.status !== 'completed' && t.dueDate)
+      .filter(t => isActiveTask(t) && t.dueDate)
       .map(t => {
         const d = new Date(t.dueDate!);
         const diffDays = Math.ceil((d.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
@@ -340,72 +402,123 @@ export const ProjectTimelinesView: React.FC<ProjectTimelinesViewProps> = ({
       <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-2">
           <div className="w-8 h-8 rounded-xl bg-indigo-50 border border-indigo-200 flex items-center justify-center text-indigo-600">
-            <Calendar className="w-4 h-4" />
+            {timelineViewMode === 'dependency_graph' ? <GitBranch className="w-4 h-4" /> : <Calendar className="w-4 h-4" />}
           </div>
           <div>
-            <h3 className="text-sm font-bold text-slate-900">Project Timelines & Gantt Visualizer</h3>
-            <p className="text-xs text-slate-500">Track milestone progress, completion duration, and deadline tracking</p>
+            <h3 className="text-sm font-bold text-slate-900">
+              {timelineViewMode === 'dependency_graph'
+                ? 'Project Task Dependency Graph'
+                : 'Project Timelines & Gantt Visualizer'}
+            </h3>
+            <p className="text-xs text-slate-500">
+              {timelineViewMode === 'dependency_graph'
+                ? 'Inspect prerequisite bottlenecks, upstream blockers, and downstream task impact'
+                : 'Track milestone progress, completion duration, and deadline tracking'}
+            </p>
           </div>
         </div>
 
-        {/* Filters */}
+        {/* View Mode Switcher + Gantt Filters */}
         <div className="flex flex-wrap items-center gap-2.5">
-          {/* Scope switch */}
-          <div className="flex items-center bg-slate-100 p-1 rounded-xl">
+          {/* Gantt vs Dependency Graph Switch */}
+          <div role="tablist" aria-label="Timeline visualization mode" className="flex items-center bg-slate-100 p-1 rounded-xl">
             <button
-              onClick={() => setViewScope('all')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                viewScope === 'all' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              type="button"
+              role="tab"
+              aria-selected={timelineViewMode === 'gantt'}
+              data-testid="toggle-gantt-view"
+              onClick={() => setTimelineViewMode('gantt')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
+                timelineViewMode === 'gantt' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              All Items
+              <Calendar className="w-3.5 h-3.5" />
+              <span>Gantt Timeline</span>
             </button>
             <button
-              onClick={() => setViewScope('milestones_only')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                viewScope === 'milestones_only' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              type="button"
+              role="tab"
+              aria-selected={timelineViewMode === 'dependency_graph'}
+              data-testid="toggle-dependency-graph-view"
+              onClick={() => setTimelineViewMode('dependency_graph')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
+                timelineViewMode === 'dependency_graph' ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Milestones
-            </button>
-            <button
-              onClick={() => setViewScope('high_priority')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                viewScope === 'high_priority' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Urgent & High
+              <GitBranch className="w-3.5 h-3.5" />
+              <span>Dependency Graph</span>
             </button>
           </div>
 
-          {/* Status filter */}
-          <select
-            value={filterStatus}
-            onChange={(e) => setFilterStatus(e.target.value)}
-            className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-          >
-            <option value="all">Status: All</option>
-            <option value="in_progress">In Progress</option>
-            <option value="pending">Pending</option>
-            <option value="completed">Completed</option>
-            <option value="overdue">Overdue</option>
-          </select>
+          {timelineViewMode === 'gantt' && (
+            <>
+              {/* Scope switch */}
+              <div className="flex items-center bg-slate-100 p-1 rounded-xl">
+                <button
+                  onClick={() => setViewScope('all')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                    viewScope === 'all' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  All Items
+                </button>
+                <button
+                  onClick={() => setViewScope('milestones_only')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                    viewScope === 'milestones_only' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Milestones
+                </button>
+                <button
+                  onClick={() => setViewScope('high_priority')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                    viewScope === 'high_priority' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Urgent & High
+                </button>
+              </div>
 
-          {/* Member filter */}
-          <select
-            value={filterAssignee}
-            onChange={(e) => setFilterAssignee(e.target.value)}
-            className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-          >
-            <option value="all">Member: All</option>
-            {members.map((m, idx) => (
-              <option key={idx} value={m.email}>
-                {m.displayName || m.email.split('@')[0]}
-              </option>
-            ))}
-          </select>
+              {/* Status filter */}
+              <select
+                value={filterStatus}
+                onChange={(e) => setFilterStatus(e.target.value)}
+                className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              >
+                <option value="all">Status: All</option>
+                <option value="in_progress">In Progress</option>
+                <option value="pending">Pending</option>
+                <option value="completed">Completed</option>
+                <option value="overdue">Overdue</option>
+              </select>
+
+              {/* Member filter */}
+              <select
+                value={filterAssignee}
+                onChange={(e) => setFilterAssignee(e.target.value)}
+                className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              >
+                <option value="all">Member: All</option>
+                {members.map((m, idx) => (
+                  <option key={idx} value={m.email}>
+                    {m.displayName || m.email.split('@')[0]}
+                  </option>
+                ))}
+              </select>
+            </>
+          )}
         </div>
       </div>
+
+      {timelineViewMode === 'dependency_graph' ? (
+        <ProjectDependencyGraph
+          tasks={tasks}
+          loading={loading}
+          projectName={project.name}
+        />
+      ) : (
+        <>
 
       {/* Quick Deadline KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -664,6 +777,8 @@ export const ProjectTimelinesView: React.FC<ProjectTimelinesViewProps> = ({
             ))}
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

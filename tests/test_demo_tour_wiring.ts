@@ -362,8 +362,9 @@ export async function runWorkspaceTourGuideTests() {
   );
 
   assert(
-    appCode.includes('setSelectedGroupFilter(DEMO_PROJECT_NAME)') &&
-    appCode.includes('setCurrentTab(AppWorkflow.COLLABORATION_DASHBOARD)'),
+    (appCode.includes('setSelectedGroupFilter(DEMO_PROJECT_NAME)') &&
+      appCode.includes('setCurrentTab(AppWorkflow.COLLABORATION_DASHBOARD)')) ||
+    appCode.includes('handleNavigateTab(AppWorkflow.COLLABORATION_DASHBOARD, DEMO_PROJECT_NAME)'),
     '8.2 handleStartInteractiveDemo selects Enterprise API Migration project and routes to Collaboration Dashboard'
   );
 

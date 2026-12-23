@@ -8,6 +8,7 @@ import {
   normalizeEmail
 } from './notificationModel';
 import { parseCalendarDate, diffCalendarDays } from './taskScheduling';
+import { isTerminalResolution } from './executionMetrics';
 
 export interface OverdueScanOptions {
   projectId?: string;
@@ -74,6 +75,10 @@ export function evaluateTaskOverdueEligibility(
 
   if (isTaskTerminalOrCompleted(task.status)) {
     return { eligible: false, reason: 'Task status is terminal (' + task.status + ')' };
+  }
+
+  if (isTerminalResolution(task)) {
+    return { eligible: false, reason: 'Task continuity resolution is terminal (' + task.resolution.outcome + ')' };
   }
 
   const rawDueDate = task.dueDate;
@@ -163,30 +168,34 @@ export async function createOverdueNotificationAtomic(
 
   const dedupKey = generateTaskOverdueDedupKey(projectId, taskId, recipientIdentifier, dueDate);
   const notifRef = db.collection('notifications').doc(dedupKey);
-  const taskRef = db.collection('projects').doc(projectId).collection('tasks').doc(taskId);
+  const authTaskRef = db.collection('tasks').doc(taskId);
+  const legacyTaskRef = db.collection('projects').doc(projectId).collection('tasks').doc(taskId);
 
   return await db.runTransaction(async (transaction) => {
-    // 1. Transactional check for existing notification with this episode key
+    // 1. Transactional reads first: notification + authoritative top-level task + legacy fallback task
     const notifSnap = await transaction.get(notifRef);
     if (notifSnap.exists) {
       return { status: 'already_notified', reason: 'Notification already exists for this overdue episode', notificationId: dedupKey };
     }
 
-    // 2. Transactional check on fresh task document to prevent stale race conditions
-    const taskSnap = await transaction.get(taskRef);
+    const authTaskSnap = await transaction.get(authTaskRef);
+    const taskSnap = authTaskSnap.exists ? authTaskSnap : await transaction.get(legacyTaskRef);
     if (!taskSnap.exists) {
       return { status: 'skipped', reason: 'Task document no longer exists' };
     }
 
     const freshTask = taskSnap.data() || {};
 
-    // Revalidate project association
+    // Revalidate project association (authoritative top-level tasks must match target projectId)
+    if (authTaskSnap.exists && freshTask.projectId !== projectId) {
+      return { status: 'skipped', reason: 'Task project association mismatch (' + (freshTask.projectId || 'missing') + ' vs ' + projectId + ')' };
+    }
     if (freshTask.projectId && freshTask.projectId !== projectId) {
       return { status: 'skipped', reason: 'Task project association changed concurrently (' + freshTask.projectId + ' vs ' + projectId + ')' };
     }
 
-    if (isTaskTerminalOrCompleted(freshTask.status)) {
-      return { status: 'skipped', reason: 'Task was completed before processing (' + freshTask.status + ')' };
+    if (isTaskTerminalOrCompleted(freshTask.status) || isTerminalResolution(freshTask)) {
+      return { status: 'skipped', reason: 'Task is completed or has terminal continuity resolution (' + (freshTask.resolution?.outcome || freshTask.status) + ')' };
     }
 
     // Check if due date was modified mid-flight
@@ -283,150 +292,183 @@ export async function scanAndCreateOverdueNotifications(
   };
 
   try {
-    let baseQuery: any;
+    const seenTaskKeys = new Set<string>();
+
+    const processTaskDoc = async (doc: any, isAuthoritativeTopLevel: boolean) => {
+      const taskData = doc.data() || {};
+      const taskId = doc.id;
+
+      let taskProjectId = taskData.projectId;
+      if (!taskProjectId && doc.ref && doc.ref.parent) {
+        const projectDocRef = doc.ref.parent.parent;
+        if (projectDocRef) {
+          taskProjectId = projectDocRef.id;
+        }
+      }
+
+      if (options.projectId && taskProjectId !== options.projectId) {
+        return;
+      }
+
+      if (!taskProjectId) {
+        result.scannedCount++;
+        result.skippedCount++;
+        result.details.push({
+          taskId,
+          projectId: 'unknown',
+          taskTitle: taskData.title || 'Untitled',
+          dueDate: taskData.dueDate || '',
+          daysOverdue: 0,
+          recipientIdentifier: 'unknown',
+          status: 'skipped',
+          reason: 'Could not determine projectId for task'
+        });
+        return;
+      }
+
+      const compositeKey = `${taskProjectId}::${taskId}`;
+      if (!isAuthoritativeTopLevel && seenTaskKeys.has(compositeKey)) {
+        // Already evaluated from authoritative top-level `tasks` collection; skip duplicate legacy mirror
+        return;
+      }
+      if (isAuthoritativeTopLevel && seenTaskKeys.has(compositeKey)) {
+        return;
+      }
+      seenTaskKeys.add(compositeKey);
+      result.scannedCount++;
+
+      // 1. Evaluate Overdue Eligibility (excludes completed, superseded, and cancelled)
+      const evalOutcome = evaluateTaskOverdueEligibility(taskData, evalDate);
+      if (!evalOutcome.eligible) {
+        result.skippedCount++;
+        return;
+      }
+
+      result.eligibleOverdueCount++;
+
+      // 2. Resolve Recipient
+      const recipient = resolveTaskRecipient(taskData);
+      if (!recipient) {
+        result.skippedCount++;
+        result.details.push({
+          taskId,
+          projectId: taskProjectId,
+          taskTitle: taskData.title || 'Untitled',
+          dueDate: evalOutcome.dueDate,
+          daysOverdue: evalOutcome.daysOverdue,
+          recipientIdentifier: 'unassigned',
+          status: 'skipped',
+          reason: 'Task has no assigned user ID or valid recipient email'
+        });
+        return;
+      }
+
+      // 3. Dry Run Check
+      if (options.dryRun) {
+        result.details.push({
+          taskId,
+          projectId: taskProjectId,
+          taskTitle: taskData.title || 'Untitled',
+          dueDate: evalOutcome.dueDate,
+          daysOverdue: evalOutcome.daysOverdue,
+          recipientIdentifier: recipient.identifier,
+          status: 'skipped',
+          reason: 'Dry run requested'
+        });
+        return;
+      }
+
+      // 4. Atomic Transactional Creation
+      try {
+        const outcome = await createOverdueNotificationAtomic(db, {
+          projectId: taskProjectId,
+          taskId,
+          taskTitle: taskData.title || 'Untitled',
+          dueDate: evalOutcome.dueDate,
+          daysOverdue: evalOutcome.daysOverdue,
+          recipientUserId: recipient.recipientUserId,
+          recipientEmail: recipient.recipientEmail,
+          recipientIdentifier: recipient.identifier,
+          priority: taskData.priority,
+          evaluationDate: evalDate
+        });
+
+        if (outcome.status === 'created') {
+          result.createdCount++;
+        } else if (outcome.status === 'already_notified') {
+          result.alreadyNotifiedCount++;
+        } else {
+          result.skippedCount++;
+        }
+
+        result.details.push({
+          taskId,
+          projectId: taskProjectId,
+          taskTitle: taskData.title || 'Untitled',
+          dueDate: evalOutcome.dueDate,
+          daysOverdue: evalOutcome.daysOverdue,
+          recipientIdentifier: recipient.identifier,
+          status: outcome.status,
+          reason: outcome.reason,
+          notificationId: outcome.notificationId
+        });
+      } catch (itemErr: any) {
+        result.errorCount++;
+        result.details.push({
+          taskId,
+          projectId: taskProjectId,
+          taskTitle: taskData.title || 'Untitled',
+          dueDate: evalOutcome.dueDate,
+          daysOverdue: evalOutcome.daysOverdue,
+          recipientIdentifier: recipient.identifier,
+          status: 'error',
+          reason: (itemErr && itemErr.message) || 'Transaction error'
+        });
+      }
+    };
+
+    const scanPaginated = async (queryBase: any, isAuthoritativeTopLevel: boolean) => {
+      if (!queryBase || typeof queryBase.limit !== 'function') return;
+      let lastDoc: any = null;
+      let hasMore = true;
+
+      while (hasMore) {
+        let pageQuery = queryBase.limit(pageSize);
+        if (lastDoc && typeof pageQuery.startAfter === 'function') {
+          pageQuery = pageQuery.startAfter(lastDoc);
+        }
+
+        const snapshot = await pageQuery.get();
+        if (!snapshot || snapshot.empty || !Array.isArray(snapshot.docs) || snapshot.docs.length === 0) {
+          break;
+        }
+
+        lastDoc = snapshot.docs[snapshot.docs.length - 1];
+        for (const doc of snapshot.docs) {
+          await processTaskDoc(doc, isAuthoritativeTopLevel);
+        }
+
+        if (snapshot.docs.length < pageSize) {
+          hasMore = false;
+        }
+      }
+    };
+
+    // Pass 1: Authoritative top-level `tasks` collection
+    const topTasksColl = db.collection('tasks');
+    const authTasksQuery = (options.projectId && typeof (topTasksColl as any).where === 'function')
+      ? (topTasksColl as any).where('projectId', '==', options.projectId)
+      : topTasksColl;
+    await scanPaginated(authTasksQuery, true);
+
+    // Pass 2: Legacy subcollection compatibility (`projects/{id}/tasks` or collectionGroup `tasks`),
+    // skipping any task already processed in authoritative top-level `tasks`.
     if (options.projectId) {
-      baseQuery = db.collection('projects').doc(options.projectId).collection('tasks');
-    } else {
-      baseQuery = db.collectionGroup('tasks');
-    }
-
-    let lastDoc: any = null;
-    let hasMore = true;
-
-    while (hasMore) {
-      let pageQuery = baseQuery.limit(pageSize);
-      if (lastDoc) {
-        pageQuery = pageQuery.startAfter(lastDoc);
-      }
-
-      const snapshot = await pageQuery.get();
-      if (snapshot.empty) {
-        break;
-      }
-
-      result.scannedCount += snapshot.docs.length;
-      lastDoc = snapshot.docs[snapshot.docs.length - 1];
-
-      for (const doc of snapshot.docs) {
-        const taskData = doc.data() || {};
-        const taskId = doc.id;
-        
-        let taskProjectId = taskData.projectId;
-        if (!taskProjectId) {
-          const projectDocRef = doc.ref.parent ? doc.ref.parent.parent : null;
-          if (projectDocRef) {
-            taskProjectId = projectDocRef.id;
-          }
-        }
-
-        if (!taskProjectId) {
-          result.skippedCount++;
-          result.details.push({
-            taskId,
-            projectId: 'unknown',
-            taskTitle: taskData.title || 'Untitled',
-            dueDate: taskData.dueDate || '',
-            daysOverdue: 0,
-            recipientIdentifier: 'unknown',
-            status: 'skipped',
-            reason: 'Could not determine projectId for task'
-          });
-          continue;
-        }
-
-        // 1. Evaluate Overdue Eligibility
-        const evalOutcome = evaluateTaskOverdueEligibility(taskData, evalDate);
-        if (!evalOutcome.eligible) {
-          result.skippedCount++;
-          continue;
-        }
-
-        result.eligibleOverdueCount++;
-
-        // 2. Resolve Recipient
-        const recipient = resolveTaskRecipient(taskData);
-        if (!recipient) {
-          result.skippedCount++;
-          result.details.push({
-            taskId,
-            projectId: taskProjectId,
-            taskTitle: taskData.title || 'Untitled',
-            dueDate: evalOutcome.dueDate,
-            daysOverdue: evalOutcome.daysOverdue,
-            recipientIdentifier: 'unassigned',
-            status: 'skipped',
-            reason: 'Task has no assigned user ID or valid recipient email'
-          });
-          continue;
-        }
-
-        // 3. Dry Run Check
-        if (options.dryRun) {
-          result.details.push({
-            taskId,
-            projectId: taskProjectId,
-            taskTitle: taskData.title || 'Untitled',
-            dueDate: evalOutcome.dueDate,
-            daysOverdue: evalOutcome.daysOverdue,
-            recipientIdentifier: recipient.identifier,
-            status: 'skipped',
-            reason: 'Dry run requested'
-          });
-          continue;
-        }
-
-        // 4. Atomic Transactional Creation
-        try {
-          const outcome = await createOverdueNotificationAtomic(db, {
-            projectId: taskProjectId,
-            taskId,
-            taskTitle: taskData.title || 'Untitled',
-            dueDate: evalOutcome.dueDate,
-            daysOverdue: evalOutcome.daysOverdue,
-            recipientUserId: recipient.recipientUserId,
-            recipientEmail: recipient.recipientEmail,
-            recipientIdentifier: recipient.identifier,
-            priority: taskData.priority,
-            evaluationDate: evalDate
-          });
-
-          if (outcome.status === 'created') {
-            result.createdCount++;
-          } else if (outcome.status === 'already_notified') {
-            result.alreadyNotifiedCount++;
-          } else {
-            result.skippedCount++;
-          }
-
-          result.details.push({
-            taskId,
-            projectId: taskProjectId,
-            taskTitle: taskData.title || 'Untitled',
-            dueDate: evalOutcome.dueDate,
-            daysOverdue: evalOutcome.daysOverdue,
-            recipientIdentifier: recipient.identifier,
-            status: outcome.status,
-            reason: outcome.reason,
-            notificationId: outcome.notificationId
-          });
-        } catch (itemErr: any) {
-          result.errorCount++;
-          result.details.push({
-            taskId,
-            projectId: taskProjectId,
-            taskTitle: taskData.title || 'Untitled',
-            dueDate: evalOutcome.dueDate,
-            daysOverdue: evalOutcome.daysOverdue,
-            recipientIdentifier: recipient.identifier,
-            status: 'error',
-            reason: (itemErr && itemErr.message) || 'Transaction error'
-          });
-        }
-      }
-
-      if (snapshot.docs.length < pageSize) {
-        hasMore = false;
-      }
+      const legacyProjectTasks = db.collection('projects').doc(options.projectId).collection('tasks');
+      await scanPaginated(legacyProjectTasks, false);
+    } else if (typeof (db as any).collectionGroup === 'function') {
+      const legacyGroupQuery = (db as any).collectionGroup('tasks');
+      await scanPaginated(legacyGroupQuery, false);
     }
   } catch (err: any) {
     result.errorCount++;

@@ -25,18 +25,12 @@ import { toast } from 'sonner';
 import { apiFetch, getApiUrl, safeApiJson } from '../lib/apiClient';
 import { 
   db, 
-  doc, 
-  updateDoc, 
   collection, 
-  addDoc, 
-  setDoc,
   onSnapshot, 
   query, 
-  orderBy,
-  where
+  orderBy 
 } from '../firebase';
 import { Organization, OrgMember, UserProfile, OrgRole } from '../types';
-import { logAction } from '../services/auditService';
 
 interface OrganizationBillingProps {
   organization: (Organization & {
@@ -138,33 +132,23 @@ export const OrganizationBilling: React.FC<OrganizationBillingProps> = ({
   const thinkingIncluded = organization.billingSettings?.thinkingRequestsIncluded ?? activePlan.thinking;
   const topUpMinutes = organization.billingSettings?.topUpBalance ?? 0;
 
-  // Initialize Billing settings if empty (for backwards compatibility)
+  // Initialize Billing settings via authenticated backend endpoint
   const handleInitializeBilling = async () => {
     setIsProcessing(true);
-    const bsPayload = {
-      renewalDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-      seats: activePlan.seats,
-      minutesIncluded: activePlan.minutes,
-      thinkingRequestsIncluded: activePlan.thinking,
-      topUpBalance: 0,
-      billingContactName: organization.ownerEmail?.split('@')[0] || 'Finance Administrator',
-      billingContactEmail: organization.ownerEmail || '',
-      billingContactPhone: '+91 99999 99999'
-    };
-
     try {
-      await updateDoc(doc(db, 'organizations', organization.id), {
-        billingSettings: bsPayload
+      const resp = await apiFetch(`/api/organizations/${encodeURIComponent(organization.id)}/billing/initialize`, {
+        method: 'POST'
       });
+      await safeApiJson(resp);
       toast.success("Billing profile initialized successfully!");
     } catch (err: any) {
-      toast.error("Initialization failed: " + err.message);
+      toast.error("Initialization failed: " + (err?.message || "Unknown error"));
     } finally {
       setIsProcessing(false);
     }
   };
 
-  // Save modified Billing Contact details
+  // Save modified Billing Contact details via authenticated backend endpoint
   const handleSaveBillingContact = async (e: React.FormEvent) => {
     e.preventDefault();
     if (userOrgRole !== 'owner' && userOrgRole !== 'org_admin' && organization.ownerEmail !== userProfile?.email) {
@@ -174,34 +158,20 @@ export const OrganizationBilling: React.FC<OrganizationBillingProps> = ({
 
     setIsProcessing(true);
     try {
-      await updateDoc(doc(db, 'organizations', organization.id), {
-        'billingSettings.billingContactName': billingContactName.trim(),
-        'billingSettings.billingContactEmail': billingContactEmail.trim(),
-        'billingSettings.billingContactPhone': billingContactPhone.trim()
+      const resp = await apiFetch(`/api/organizations/${encodeURIComponent(organization.id)}/billing/contact`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          billingContactName: billingContactName.trim(),
+          billingContactEmail: billingContactEmail.trim(),
+          billingContactPhone: billingContactPhone.trim()
+        })
       });
-      
-      // Also add an audit log if available
-      const secSettings = organization.securitySettings || {};
-      const updatedAudit = [
-        {
-          id: 'l_' + Date.now(),
-          action: 'Update Billing Contact',
-          actor: userProfile?.email || 'Admin',
-          ip: '192.168.1.1',
-          details: `Changed billing administrator to ${billingContactName.trim()} (${billingContactEmail.trim()}).`,
-          timestamp: new Date().toISOString()
-        },
-        ...(secSettings.auditLogs || [])
-      ].slice(0, 50);
-
-      await updateDoc(doc(db, 'organizations', organization.id), {
-        'securitySettings.auditLogs': updatedAudit
-      });
+      await safeApiJson(resp);
 
       setIsBillingContactEditing(false);
-      toast.success("Billing contact details updated in Firestore!");
+      toast.success("Billing contact details updated!");
     } catch (err: any) {
-      toast.error("Failed to update contact: " + err.message);
+      toast.error("Failed to update contact: " + (err?.message || "Unknown error"));
     } finally {
       setIsProcessing(false);
     }
@@ -238,7 +208,8 @@ export const OrganizationBilling: React.FC<OrganizationBillingProps> = ({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ 
           planId: targetPlanId, 
-          billingCycle
+          billingCycle,
+          organizationId: organization.id
         })
       });
       const sub = await safeApiJson<{ key: string; subscriptionId: string }>(resp);
@@ -249,114 +220,30 @@ export const OrganizationBilling: React.FC<OrganizationBillingProps> = ({
         name: `EchoNote ${targetPlanId.toUpperCase()}`,
         description: `Corporate ${billingCycle.charAt(0).toUpperCase() + billingCycle.slice(1)} Subscription`,
         handler: async (response: any) => {
-          const verifyResp = await apiFetch(getApiUrl("/api/verify-payment"), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              razorpay_payment_id: response.razorpay_payment_id,
-              razorpay_subscription_id: response.razorpay_subscription_id,
-              razorpay_signature: response.razorpay_signature,
-              planId: targetPlanId,
-              billingCycle
-            })
-          });
-          const result = await safeApiJson<{ success: boolean; error?: string }>(verifyResp);
-          
-          if (result.success) {
-            try {
-              // Successfully verified. Sync with Firestore for this organization!
-              const targetLimits = planLimits[targetPlanId] || planLimits.free;
-              const monthsToAdd = billingCycle === 'yearly' ? 12 : 1;
-              const renewalDate = new Date();
-              renewalDate.setMonth(renewalDate.getMonth() + monthsToAdd);
+          try {
+            const verifyResp = await apiFetch(
+              getApiUrl(`/api/organizations/${encodeURIComponent(organization.id)}/billing/verify-payment`),
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  razorpay_payment_id: response.razorpay_payment_id,
+                  razorpay_subscription_id: response.razorpay_subscription_id,
+                  razorpay_signature: response.razorpay_signature
+                })
+              }
+            );
+            const result = await safeApiJson<{ success: boolean; plan?: string; error?: string }>(verifyResp);
 
-              const newBillingSettings = {
-                renewalDate: renewalDate.toISOString(),
-                seats: targetLimits.seats,
-                minutesIncluded: targetLimits.minutes,
-                thinkingRequestsIncluded: targetLimits.thinking,
-                topUpBalance: topUpMinutes,
-                billingContactName,
-                billingContactEmail,
-                billingContactPhone
-              };
-
-              // Update organization document
-              await updateDoc(doc(db, 'organizations', organization.id), {
-                plan: targetPlanId,
-                billingSettings: newBillingSettings,
-                monthlyMinutesUsed: 0,
-                thinkingEngineUsage: 0
-              });
-
-              // Create invoice document inside subcollection
-              const isYearly = billingCycle === 'yearly';
-              const amountVal = targetPlanId === 'team' 
-                ? (isYearly ? 1999 * 12 : 2499) 
-                : (isYearly ? 799 * 12 : 999);
-              const invoiceId = 'inv_' + Math.random().toString(36).substring(2, 9);
-              const invoicePayload = {
-                id: invoiceId,
-                invoiceNumber: `INV-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`,
-                date: new Date().toISOString(),
-                dueDate: new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toISOString(),
-                amount: amountVal,
-                status: 'paid',
-                plan: targetPlanId,
-                billingCycle,
-                seats: targetLimits.seats,
-                minutesIncluded: targetLimits.minutes,
-                thinkingRequestsIncluded: targetLimits.thinking,
-                paymentId: response.razorpay_payment_id || `pay_${Math.random().toString(36).substring(2, 10)}`,
-                orderId: response.razorpay_order_id || `order_${Math.random().toString(36).substring(2, 10)}`,
-                billingContactName,
-                billingContactEmail,
-                createdAt: new Date().toISOString()
-              };
-
-              await setDoc(doc(db, 'organizations', organization.id, 'invoices', invoiceId), invoicePayload);
-
-              // Add success audit log
-              await logAction(organization.id, {
-                action: 'Subscription Changed',
-                actor: userProfile?.email || 'Admin',
-                details: `Upgraded organization subscription to ${targetPlanId.toUpperCase()} (${billingCycle}).`,
-                organizationName: organization.name
-              });
-
-              await logAction(organization.id, {
-                action: 'Payment Completed',
-                actor: userProfile?.email || 'Admin',
-                details: `Paid ₹${amountVal.toLocaleString('en-IN')} via Razorpay for ${targetPlanId.toUpperCase()} (${billingCycle}) license activation.`,
-                organizationName: organization.name
-              });
-
-              const secSettings = organization.securitySettings || {};
-              const updatedAudit = [
-                {
-                  id: 'l_' + Date.now(),
-                  action: 'Upgrade Plan License',
-                  actor: userProfile?.email || 'Admin',
-                  ip: '192.168.1.1',
-                  details: `Upgraded organization subscription to ${targetPlanId.toUpperCase()} (${billingCycle}).`,
-                  timestamp: new Date().toISOString()
-                },
-                ...(secSettings.auditLogs || [])
-              ].slice(0, 50);
-
-              await updateDoc(doc(db, 'organizations', organization.id), {
-                'securitySettings.auditLogs': updatedAudit
-              });
-
-              toast.success(`Successfully upgraded organization to ${targetPlanId.toUpperCase()}!`);
-            } catch (dbErr: any) {
-              console.error("Firestore sync error:", dbErr);
-              toast.error("Syncing organization profile failed: " + dbErr.message);
-            } finally {
-              setIsProcessing(false);
+            if (result.success) {
+              toast.success(`Successfully upgraded organization to ${(result.plan || targetPlanId).toUpperCase()}!`);
+            } else {
+              toast.error("Razorpay verification failed.");
             }
-          } else {
-            toast.error("Razorpay verification failed.");
+          } catch (dbErr: any) {
+            console.error("Organization billing verification error:", dbErr);
+            toast.error("Billing verification failed: " + (dbErr?.message || "Unknown error"));
+          } finally {
             setIsProcessing(false);
           }
         },
@@ -377,7 +264,7 @@ export const OrganizationBilling: React.FC<OrganizationBillingProps> = ({
     }
   };
 
-  // Downgrade Plan
+  // Downgrade Plan via authenticated backend endpoint
   const handleDowngrade = async (targetPlanId: string) => {
     if (userOrgRole !== 'owner' && userOrgRole !== 'org_admin' && organization.ownerEmail !== userProfile?.email) {
       toast.error("Access Denied: Only administrators can downgrade corporate plans.");
@@ -389,66 +276,25 @@ export const OrganizationBilling: React.FC<OrganizationBillingProps> = ({
 
     setIsProcessing(true);
     try {
-      const targetLimits = planLimits[targetPlanId] || planLimits.free;
-      const renewalDate = new Date();
-      renewalDate.setMonth(renewalDate.getMonth() + 1);
-
-      const bsPayload = {
-        renewalDate: renewalDate.toISOString(),
-        seats: targetLimits.seats,
-        minutesIncluded: targetLimits.minutes,
-        thinkingRequestsIncluded: targetLimits.thinking,
-        topUpBalance: topUpMinutes,
-        billingContactName,
-        billingContactEmail,
-        billingContactPhone
-      };
-
-      await updateDoc(doc(db, 'organizations', organization.id), {
-        plan: targetPlanId,
-        billingSettings: bsPayload
-      });
-
-      // Log invoice
-      const invoiceId = 'inv_' + Math.random().toString(36).substring(2, 9);
-      const invoicePayload = {
-        id: invoiceId,
-        invoiceNumber: `INV-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`,
-        date: new Date().toISOString(),
-        dueDate: new Date().toISOString(),
-        amount: 0,
-        status: 'paid',
-        plan: targetPlanId,
-        billingCycle: 'monthly',
-        seats: targetLimits.seats,
-        minutesIncluded: targetLimits.minutes,
-        thinkingRequestsIncluded: targetLimits.thinking,
-        paymentId: `downgrade_free_${Math.random().toString(36).substring(2, 10)}`,
-        orderId: 'N/A',
-        billingContactName,
-        billingContactEmail,
-        createdAt: new Date().toISOString()
-      };
-
-      await setDoc(doc(db, 'organizations', organization.id, 'invoices', invoiceId), invoicePayload);
-
-      await logAction(organization.id, {
-        action: 'Subscription Changed',
-        actor: userProfile?.email || 'Admin',
-        details: `Downgraded organization subscription to ${targetPlanId.toUpperCase()} (Monthly).`,
-        organizationName: organization.name
-      });
+      const resp = await apiFetch(
+        getApiUrl(`/api/organizations/${encodeURIComponent(organization.id)}/billing/downgrade`),
+        {
+          method: 'POST',
+          body: JSON.stringify({ targetPlanId })
+        }
+      );
+      await safeApiJson(resp);
 
       toast.success(`Successfully downgraded corporate workspace to ${targetPlanId.toUpperCase()}!`);
     } catch (err: any) {
-      toast.error("Downgrade failed: " + err.message);
+      toast.error("Downgrade failed: " + (err?.message || "Unknown error"));
     } finally {
       setIsProcessing(false);
     }
   };
 
   // Minute Topup checkout
-  const handleTopupCheckout = async (minutes: number, price: number) => {
+  const handleTopupCheckout = async (minutes: number, _price: number) => {
     if (!userProfile?.uid) {
       toast.error("Sign in to complete transaction.");
       return;
@@ -461,7 +307,8 @@ export const OrganizationBilling: React.FC<OrganizationBillingProps> = ({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ 
           type: 'topup',
-          minutes
+          minutes,
+          organizationId: organization.id
         })
       });
       const order = await safeApiJson<{ id: string; key: string; amount: number; currency: string }>(resp);
@@ -474,55 +321,29 @@ export const OrganizationBilling: React.FC<OrganizationBillingProps> = ({
         description: `Transcription Balance +${minutes} Minutes`,
         order_id: order.id,
         handler: async (response: any) => {
-          const verifyResp = await apiFetch(getApiUrl("/api/verify-payment"), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              ...response,
-              type: 'topup',
-              minutes
-            })
-          });
-          const result = await safeApiJson<{ success: boolean; error?: string }>(verifyResp);
-          
-          if (result.success) {
-            try {
-              // Add top-up minutes in Firestore for organization!
-              await updateDoc(doc(db, 'organizations', organization.id), {
-                'billingSettings.topUpBalance': topUpMinutes + minutes
-              });
+          try {
+            const verifyResp = await apiFetch(
+              getApiUrl(`/api/organizations/${encodeURIComponent(organization.id)}/billing/verify-payment`),
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  razorpay_payment_id: response.razorpay_payment_id,
+                  razorpay_order_id: response.razorpay_order_id,
+                  razorpay_signature: response.razorpay_signature
+                })
+              }
+            );
+            const result = await safeApiJson<{ success: boolean; error?: string }>(verifyResp);
 
-              // Create Invoice document
-              const invoiceId = 'inv_' + Math.random().toString(36).substring(2, 9);
-              const invoicePayload = {
-                id: invoiceId,
-                invoiceNumber: `INV-TOP-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`,
-                date: new Date().toISOString(),
-                dueDate: new Date().toISOString(),
-                amount: price,
-                status: 'paid',
-                plan: 'Top-Up Minutes',
-                billingCycle: 'one-time',
-                seats: seatsMax,
-                minutesIncluded: minutes,
-                thinkingRequestsIncluded: 0,
-                paymentId: response.razorpay_payment_id || `pay_${Math.random().toString(36).substring(2, 10)}`,
-                orderId: response.razorpay_order_id || `order_${Math.random().toString(36).substring(2, 10)}`,
-                billingContactName,
-                billingContactEmail,
-                createdAt: new Date().toISOString()
-              };
-
-              await setDoc(doc(db, 'organizations', organization.id, 'invoices', invoiceId), invoicePayload);
-
+            if (result.success) {
               toast.success(`Successfully added ${minutes} Top-Up minutes!`);
-            } catch (dbErr: any) {
-              toast.error("Top-up Sync Failed: " + dbErr.message);
-            } finally {
-              setIsProcessing(false);
+            } else {
+              toast.error("Payment verification failed.");
             }
-          } else {
-            toast.error("Payment verification failed.");
+          } catch (dbErr: any) {
+            toast.error("Top-up Sync Failed: " + (dbErr?.message || "Unknown error"));
+          } finally {
             setIsProcessing(false);
           }
         },

@@ -212,13 +212,19 @@ async function runStep4krTests() {
   const retryRes = await store.acquireReservation(USER_A, FAILED_HASH);
   assert(retryRes.acquired === true && retryRes.status === 'acquired', 'Failed reservation is immediately re-acquirable on retry');
 
-  // C6: Expired in-flight lease is automatically re-acquirable
+  // C6: Expired in-flight lease still blocks new acquisition and preserves ownership
   const EXPIRED_HASH = 'e'.repeat(64);
   const shortLeaseMs = 50; // 50ms lease
-  await store.acquireReservation(USER_A, EXPIRED_HASH, { leaseDurationMs: shortLeaseMs });
+  const initialExpiredRes = await store.acquireReservation(USER_A, EXPIRED_HASH, { leaseDurationMs: shortLeaseMs });
+  assert(initialExpiredRes.acquired === true, 'Initial short-lease reservation acquired');
   await new Promise(r => setTimeout(r, 60)); // wait for lease to expire
   const expiredRes = await store.acquireReservation(USER_A, EXPIRED_HASH);
-  assert(expiredRes.acquired === true, 'Expired lease is automatically reclaimed by next request');
+  assert(expiredRes.acquired === false, 'Expired in_flight lease blocks next acquisition');
+  assert(expiredRes.status === 'in_progress', 'Blocked acquisition reports in_progress status');
+  assert(expiredRes.operationId === initialExpiredRes.operationId, 'Blocked acquisition preserves original operationId');
+  const storedExpiredRecord = store.getRecord(initialExpiredRes.reservationId!);
+  assert(storedExpiredRecord?.status === 'in_flight', 'Stored reservation status remains in_flight after expiry');
+  assert(storedExpiredRecord?.operationId === initialExpiredRes.operationId, 'Stored operationId remains unchanged after blocked acquisition');
 
   // =========================================================================
   // 4. Remediation D — History Navigation and Selection Contract

@@ -61,10 +61,11 @@ function createMockFirestore(initialData: Record<string, any> = {}) {
     store.set(key, JSON.parse(JSON.stringify(val)));
   }
 
-  const getDoc = (path: string) => {
+  const getDoc = (path: string): any => {
     return {
       id: path.split("/").pop()!,
       path,
+      collection: (subColName: string) => getCollection(`${path}/${subColName}`),
       get: async () => {
         const val = store.get(path);
         return {
@@ -197,13 +198,30 @@ function createMockFirestore(initialData: Record<string, any> = {}) {
  */
 function createMockStorage() {
   const files = new Map<string, Buffer>();
+  const fileMeta = new Map<string, { generation: string; metadata?: Record<string, any> }>();
+  let genCounter = 1;
   return {
     file: (path: string) => ({
-      save: async (buffer: Buffer) => {
+      save: async (buffer: Buffer, opts?: any) => {
         files.set(path, Buffer.from(buffer));
+        fileMeta.set(path, {
+          generation: String(genCounter++),
+          metadata: opts?.metadata?.metadata,
+        });
       },
       exists: async (): Promise<[boolean]> => {
         return [files.has(path)];
+      },
+      getMetadata: async (): Promise<[any]> => {
+        const b = files.get(path);
+        const m = fileMeta.get(path);
+        if (!b || !m) throw new Error("File not found in mock storage");
+        return [{
+          name: path,
+          generation: m.generation,
+          size: b.length,
+          metadata: m.metadata || {},
+        }];
       },
       download: async (): Promise<[Buffer]> => {
         const b = files.get(path);
@@ -214,6 +232,27 @@ function createMockStorage() {
     _getFiles: () => files
   };
 }
+
+function createMockQuotaService(): any {
+  return {
+    reserveQuota: async (p: any) => ({
+      success: true,
+      reservationId: p.reservationId,
+      operationId: `op_${crypto.randomUUID()}`,
+    }),
+    startInference: async (p: any) => ({
+      success: true,
+      operationId: p.operationId,
+      inferenceOperationId: p.inferenceOperationId || `inf_${crypto.randomUUID()}`,
+    }),
+    heartbeatInference: async () => ({ success: true }),
+    settleQuota: async () => ({ success: true, billedMinutes: 1 }),
+    releaseQuota: async () => ({ success: true }),
+    recordLateCompletionEvidence: async () => ({ success: true }),
+  };
+}
+
+const mockAudioDurationProber = async () => ({ durationSeconds: 60, source: 'mock' });
 
 async function runTestSuite() {
   console.log("================================================================================");
@@ -355,7 +394,9 @@ async function runTestSuite() {
         customStorageBucket: sharedStorage,
         customReservationStore: sharedReservationStore,
         customRateLimiterStore: sharedRateLimiter,
-        customAiClient: mockAiClient
+        customAiClient: mockAiClient,
+        audioDurationProber: mockAudioDurationProber,
+        quotaService: createMockQuotaService()
       }
     );
 
@@ -408,7 +449,9 @@ async function runTestSuite() {
         customStorageBucket: sharedStorage,
         customReservationStore: sharedReservationStore,
         customRateLimiterStore: sharedRateLimiter,
-        customAiClient: mockAiClient
+        customAiClient: mockAiClient,
+        audioDurationProber: mockAudioDurationProber,
+        quotaService: createMockQuotaService()
       }
     );
 
@@ -447,7 +490,9 @@ async function runTestSuite() {
         customStorageBucket: sharedStorage,
         customReservationStore: sharedReservationStore,
         customRateLimiterStore: sharedRateLimiter,
-        customAiClient: mockAiClient
+        customAiClient: mockAiClient,
+        audioDurationProber: mockAudioDurationProber,
+        quotaService: createMockQuotaService()
       }
     );
 
@@ -629,7 +674,9 @@ async function runTestSuite() {
         customStorageBucket: createMockStorage(),
         customReservationStore: failReservationStore,
         customRateLimiterStore: trackingLimiter,
-        customAiClient: failingAiClient
+        customAiClient: failingAiClient,
+        audioDurationProber: mockAudioDurationProber,
+        quotaService: createMockQuotaService()
       }
     );
 
@@ -637,10 +684,14 @@ async function runTestSuite() {
     assert(failResult.isRetryable === true, "FAIL-2", "Transient 503 classified as retryable");
     assert(Boolean(slotReleased), "FAIL-3", "AI concurrency slot was safely released in finally block");
 
-    // Check reservation was released
+    // Check provider-invoked reservation remains in_flight (GAP-01 Batch 1 barrier invariant)
     const key = deriveReservationKey("user_fail", sampleHash2);
     const resRecord = (failReservationStore as any).records.get(key);
-    assert(resRecord.status === "failed" && resRecord.leaseExpiresAt === 0, "FAIL-4", "Reservation was released upon Gemini failure");
+    assert(
+      resRecord.status === "in_flight" && resRecord.executionPhase === "provider_invoked",
+      "FAIL-4",
+      "Provider-invoked reservation remains in_flight upon post-barrier Gemini failure"
+    );
 
     // Check job record is retryable with backoff
     const jobSnap = await failDb.collection("zoom_import_jobs").doc(failResult.jobId).get();
@@ -663,11 +714,18 @@ async function runTestSuite() {
     const opId1 = acq1.operationId!;
     const resId = acq1.reservationId!;
 
-    // Wait for Worker 1's lease to expire
+    // Wait for Worker 1's lease to expire — expired in_flight MUST still block acquisition
     await new Promise(r => setTimeout(r, 60));
 
-    // Worker 2 reclaims the reservation (new operationId)
+    const blocked2 = await store.acquireReservation(userId, contentHash, { allowDuplicate: true });
+    assert(blocked2.acquired === false, "FENCE-0a", "Expired in_flight lease blocks Worker 2");
+    assert(blocked2.status === "in_progress", "FENCE-0b", "Blocked status is in_progress");
+    assert(blocked2.operationId === opId1, "FENCE-0c", "Existing operationId preserved");
+
+    // Worker 1 transitions to terminal state, then Worker 2 acquires a new operationId
+    assert(await store.release(resId, opId1, "worker 1 exited") === true, "FENCE-0d", "Worker 1 released");
     const acq2 = await store.acquireReservation(userId, contentHash);
+    assert(acq2.acquired === true, "FENCE-0e", "Worker 2 acquires terminal reservation");
     const opId2 = acq2.operationId!;
     assert(opId1 !== opId2, "FENCE-1", "Worker 2 gets a new distinct operationId");
 
@@ -724,10 +782,14 @@ async function runTestSuite() {
     await heartbeat.stop();
     assert(heartbeat.getIsRunning() === false, "HB-4", "Heartbeat cleanly stopped");
 
-    // Reclaim reservation by another worker to make token stale
+    // Expired in_flight lease must block acquisition; terminal transition allows new owner and makes old token stale
     (store as any).records.get(resId).leaseExpiresAt = Date.now() - 1000;
+    const blockedAcq = await store.acquireReservation(userId, contentHash);
+    assert(blockedAcq.acquired === false && blockedAcq.status === "in_progress" && blockedAcq.operationId === opId, "HB-5a", "Expired in_flight blocks acquisition");
+
+    assert(await store.release(resId, opId, "worker 1 exited") === true, "HB-5b", "Worker 1 transitions to terminal");
     const acq2 = await store.acquireReservation(userId, contentHash);
-    assert(acq2.acquired === true, "HB-5", "Lease reclaimed by Worker 2");
+    assert(acq2.acquired === true && acq2.operationId !== opId, "HB-5", "Terminal reservation acquired by Worker 2");
 
     // Old heartbeat ticking with stale token
     const staleHeartbeat = new ZoomTranscriptionHeartbeat(store, resId, opId);
@@ -810,7 +872,9 @@ async function runTestSuite() {
         customStorageBucket: retryStorage,
         customReservationStore: new MemoryTranscriptionReservationStore(),
         customRateLimiterStore: new LRUCacheRateLimitStore(),
-        customAiClient: retryAiClient
+        customAiClient: retryAiClient,
+        audioDurationProber: mockAudioDurationProber,
+        quotaService: createMockQuotaService()
       }
     );
 
@@ -838,7 +902,9 @@ async function runTestSuite() {
         customStorageBucket: retryStorage,
         customReservationStore: new MemoryTranscriptionReservationStore(),
         customRateLimiterStore: new LRUCacheRateLimitStore(),
-        customAiClient: retryAiClient
+        customAiClient: retryAiClient,
+        audioDurationProber: mockAudioDurationProber,
+        quotaService: createMockQuotaService()
       }
     );
 

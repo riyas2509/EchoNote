@@ -100,12 +100,20 @@ async function runRenewableLeaseTests() {
   const resIdA = leaseA.reservationId!;
   const opIdA = leaseA.operationId!;
 
-  // Wait for Worker A's lease to expire
+  // Wait for Worker A's lease to expire — expired in_flight MUST still block acquisition
   await new Promise(r => setTimeout(r, 60));
 
-  // Worker B reclaims the expired lease
+  const blockedB = await store.acquireReservation(USER_2, HASH_2, { leaseDurationMs: 5000, allowDuplicate: true });
+  assert(blockedB.acquired === false, '1.5b: Expired in_flight lease blocks Worker B acquisition');
+  assert(blockedB.status === 'in_progress', '1.5b2: Blocked status is in_progress');
+  assert(blockedB.operationId === opIdA, '1.5b3: Existing operationId preserved');
+
+  // Worker A transitions to terminal state, then Worker B acquires a new operationId
+  const relA = await store.release(resIdA, opIdA, 'Worker A exited');
+  assert(relA === true, '1.5b4: Worker A transitions to failed');
+
   const leaseB = await store.acquireReservation(USER_2, HASH_2, { leaseDurationMs: 5000 });
-  assert(leaseB.acquired === true, '1.5b: Worker B reclaims expired lease');
+  assert(leaseB.acquired === true, '1.5b5: Worker B acquires terminal reservation');
   const opIdB = leaseB.operationId!;
   assert(opIdB !== opIdA, '1.5c: Worker B receives distinct operationId');
 

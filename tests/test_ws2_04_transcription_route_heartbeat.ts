@@ -266,10 +266,11 @@ async function runAllTests() {
   });
 
   const mockSlowStore: TranscriptionReservationStore = {
-    acquireReservation: async () => ({ acquired: true, status: 'acquired' }),
+    acquireReservation: async () => ({ acquired: true, status: 'acquired', recoveryGeneration: 1 }),
     finalize: async () => true,
     release: async () => true,
-    renew: async () => slowPromise
+    renew: async () => slowPromise,
+    markProviderInvoked: async () => ({ invoked: true, providerInvokedAt: Date.now(), recoveryGeneration: 1 }),
   };
 
   const slowHb = new TestableTranscriptionReservationHeartbeat(
@@ -288,14 +289,21 @@ async function runAllTests() {
   await slowHb.stop();
   assert(slowHb.getStatus().isStopped === true, '1.3b: Slow heartbeat stopped cleanly');
 
-  // Test 1.4: Heartbeat stops on STALE_TOKEN
+  // Test 1.4: Expired in_flight blocks acquisition; Heartbeat stops on STALE_TOKEN after terminal transition
   const acqA = await store.acquireReservation('user_stale_test', 'hash_stale', { leaseDurationMs: 10 });
   const hbA = new TestableTranscriptionReservationHeartbeat(store, acqA.reservationId!, acqA.operationId!);
   hbA.start();
 
   await new Promise(r => setTimeout(r, 20));
+  const blockedB = await store.acquireReservation('user_stale_test', 'hash_stale');
+  assert(blockedB.acquired === false, '1.4a0: Expired in_flight lease blocks Worker B acquisition');
+  assert(blockedB.status === 'in_progress', '1.4a1: Blocked status is in_progress');
+  assert(blockedB.operationId === acqA.operationId, '1.4a2: Existing operationId preserved');
+
+  // Worker A transitions to terminal state, then Worker B acquires a new operationId
+  assert(await store.release(acqA.reservationId!, acqA.operationId!, 'Worker A exited') === true, '1.4a3: Worker A released');
   const acqB = await store.acquireReservation('user_stale_test', 'hash_stale');
-  assert(acqB.acquired === true, '1.4a: Worker B reclaimed expired lease');
+  assert(acqB.acquired === true, '1.4a: Worker B acquired terminal reservation');
   assert(acqB.operationId !== acqA.operationId, '1.4b: Worker B received new operationId');
 
   const staleResult = await hbA.tick();
@@ -538,8 +546,12 @@ async function runAllTests() {
       await new Promise(r => setTimeout(r, geminiDelayMs));
 
       if (staleReclaimDuringGemini && reservationLease) {
-        const rec = testStore.getRecord(reservationLease.reservationId);
-        if (rec) rec.leaseExpiresAt = 0;
+        // Simulate Worker 1 transitioning to terminal (e.g. via release) and Worker 2 acquiring a new operationId
+        await testStore.release(
+          reservationLease.reservationId,
+          reservationLease.operationId,
+          'Simulated terminal release before Worker 2 retry'
+        );
         await testStore.acquireReservation(userId, authoritativeHash);
         await heartbeat?.tick();
       }
@@ -750,18 +762,81 @@ async function runAllTests() {
   assert(normalCloseTriggered === false, '2.8a: Normal flushed response (writableFinished=true) does NOT trigger premature disconnect');
   await hbNormal.stop();
 
-  // Test 2.9: Stale worker reclamation during processing preserves HTTP 200 response
+  // Test 2.9: Genuine worker-liveness simulation with deterministic barrier (no expired in_flight takeover)
   routeStore.clear();
-  const staleWorkerResult = await simulateTranscribeAudioRoute({
-    userId: 'user_stale_gemini',
-    audioBase64: testAudioB64,
-    geminiDelayMs: 40,
-    staleReclaimDuringGemini: true
-  }, routeStore);
+  let resolveGeminiStarted!: () => void;
+  const geminiStarted = new Promise<void>((r) => {
+    resolveGeminiStarted = r;
+  });
+  let rejectGeminiExecution!: (err: Error) => void;
+  const geminiGate = new Promise<void>((_resolve, reject) => {
+    rejectGeminiExecution = reject;
+  });
 
-  assert(staleWorkerResult.httpStatus === 200, '2.9a: Route preserves HTTP 200 response when finalization returns false');
-  assert(staleWorkerResult.reservationFinalized === false, '2.9b: Stale worker finalize rejected by fencing token');
-  assert(staleWorkerResult.heartbeatRunningAtEnd === false, '2.9c: Stale worker heartbeat stopped after loss of ownership');
+  // 1. Worker A acquires reservation and enters simulated unresolved Gemini operation
+  const workerAAcq = await routeStore.acquireReservation('user_stale_gemini', 'hash_liveness_29', {
+    leaseDurationMs: 60_000,
+  });
+  assert(workerAAcq.acquired === true, '2.9a: Worker A acquires reservation');
+  const opIdA = workerAAcq.operationId!;
+  const resId29 = workerAAcq.reservationId!;
+  const hbWorkerA = new TestableTranscriptionReservationHeartbeat(routeStore, resId29, opIdA);
+  hbWorkerA.start();
+
+  const workerAPromise = (async () => {
+    resolveGeminiStarted();
+    try {
+      await geminiGate;
+      await hbWorkerA.stop();
+      return await routeStore.finalize(resId29, opIdA, { qualityScore: 95 });
+    } catch (err: any) {
+      await hbWorkerA.stop();
+      return await routeStore.release(resId29, opIdA, err?.message || 'Worker A failed');
+    }
+  })();
+
+  await geminiStarted;
+
+  // 2. Simulate lease expiry AND MAX_RESERVATION_LIFETIME_MS expiry while Worker A is still running
+  const liveRec = routeStore.getRecord(resId29)!;
+  liveRec.createdAt = Date.now() - MAX_RESERVATION_LIFETIME_MS - 60_000;
+  liveRec.leaseExpiresAt = Date.now() - 10_000;
+  const maxTick = await hbWorkerA.tick();
+  assert(maxTick?.code === 'MAX_LIFETIME_EXCEEDED', '2.9b: Worker A heartbeat stops on MAX_LIFETIME_EXCEEDED');
+  assert(hbWorkerA.getStatus().isRunning === false, '2.9c: Worker A heartbeat stopped');
+
+  // 3. Worker B attempts acquisition while Worker A is still unresolved -> MUST BE REJECTED
+  const workerBBlocked = await routeStore.acquireReservation('user_stale_gemini', 'hash_liveness_29', {
+    allowDuplicate: true,
+  });
+  assert(workerBBlocked.acquired === false, '2.9d: Worker B blocked while Worker A unresolved');
+  assert(workerBBlocked.status === 'in_progress', '2.9e: Blocked status is in_progress');
+  assert(workerBBlocked.operationId === opIdA, '2.9f: Existing operationId preserved');
+
+  // 4. Explicitly resolve/reject Worker A's external operation so Worker A performs terminal transition
+  rejectGeminiExecution(new Error('Provider error after max lifetime'));
+  const workerAReleased = await workerAPromise;
+  assert(workerAReleased === true, '2.9g: Worker A completes terminal release');
+
+  // 5. Only AFTER terminal transition may Worker B acquire a new operationId
+  const workerBAcq = await routeStore.acquireReservation('user_stale_gemini', 'hash_liveness_29');
+  assert(workerBAcq.acquired === true, '2.9h: Worker B acquires after Worker A terminal transition');
+  assert(workerBAcq.operationId !== opIdA, '2.9i: Worker B receives distinct operationId');
+
+  // 6. Worker A's stale operationId cannot mutate Worker B's reservation
+  assert(
+    (await routeStore.finalize(resId29, opIdA, { stale: true })) === false,
+    '2.9j: Stale Worker A finalize rejected'
+  );
+  assert(
+    (await routeStore.release(resId29, opIdA, 'stale_err')) === false,
+    '2.9k: Stale Worker A release rejected'
+  );
+  assert(
+    (await routeStore.renew(resId29, opIdA)).code === 'STALE_TOKEN',
+    '2.9l: Stale Worker A renew rejected with STALE_TOKEN'
+  );
+  assert(routeStore.getRecord(resId29)?.operationId === workerBAcq.operationId, '2.9m: Worker B remains owner');
 
   console.log('');
 

@@ -39,7 +39,7 @@ const GlobalPlayer: React.FC<GlobalPlayerProps> = ({
   const isGuest = authStatus === AuthStatus.GUEST;
 
   return (
-    <div className="fixed bottom-16 md:bottom-0 left-0 right-0 z-[100] bg-white/95 backdrop-blur-xl border-t border-brand-divider/20 shadow-sm animate-in slide-in-from-bottom-full duration-500">
+    <div className="fixed bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] md:bottom-0 left-0 right-0 z-[100] bg-white/95 md:pb-[env(safe-area-inset-bottom,0px)] backdrop-blur-xl border-t border-brand-divider/20 shadow-sm animate-in slide-in-from-bottom-full duration-500">
       <div className="max-w-6xl mx-auto px-4 md:px-6 py-3 md:py-4 flex flex-col md:flex-row items-center gap-3 md:gap-6">
         {/* Asset Info */}
         <div className="flex items-center space-x-3 md:space-x-4 w-full md:w-64 shrink-0">

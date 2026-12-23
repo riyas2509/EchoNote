@@ -1,7 +1,6 @@
-import { db } from '../firebase';
-import { collection, doc, updateDoc, addDoc, serverTimestamp, arrayUnion } from 'firebase/firestore';
 import { detectAndAssignTeamMentions } from './geminiService';
 import { ProjectTask, ProjectMember, AutomatedTaggingDetection, AutomatedTaggingResult } from '../types';
+import { isActiveTask } from '../lib/executionMetrics';
 
 export interface RunAutomatedTaggingOptions {
   transcript: any;
@@ -28,7 +27,7 @@ export const runAutomatedTaggingService = async (
     members,
     tasks,
     currentUser,
-    autoApply = true,
+    autoApply = false,
     autoCreateTasks = false
   } = options;
 
@@ -44,8 +43,8 @@ export const runAutomatedTaggingService = async (
     uid: m.uid || (m as any).userId || ''
   }));
 
-  // Map existing tasks for backend payload
-  const tasksPayload = tasks.map(t => ({
+  // Map active existing tasks for backend payload (exclude fulfilled completed & terminal tasks)
+  const tasksPayload = tasks.filter(isActiveTask).map(t => ({
     id: t.id,
     title: t.title,
     description: t.description || '',
@@ -68,74 +67,20 @@ export const runAutomatedTaggingService = async (
     });
 
     const detections: AutomatedTaggingDetection[] = apiResult.detections || [];
-    let updatedTasksCount = apiResult.updatedTasksCount || 0;
+    const updatedTasksCount = apiResult.updatedTasksCount || 0;
     const updatedTaskIds = [...(apiResult.updatedTaskIds || [])];
-    let createdTasksCount = apiResult.createdTasksCount || 0;
+    const createdTasksCount = apiResult.createdTasksCount || 0;
     const createdTaskIds = [...(apiResult.createdTaskIds || [])];
 
-    // 2. Client-side fallback / reinforcement in case the backend was unable to write due to connection or offline state
-    if (autoApply && updatedTasksCount === 0 && detections.length > 0 && db) {
-      for (const det of detections) {
-        if (det.taskId && !updatedTaskIds.includes(det.taskId)) {
-          try {
-            const taskDocRef = doc(db, 'tasks', det.taskId);
-            const matchedMember = members.find(m => m.email.toLowerCase() === det.memberEmail.toLowerCase());
-
-            const activityEntry = {
-              id: Math.random().toString(36).substring(2, 9),
-              action: 'automated_tagging',
-              performedBy: 'EchoNote AI (Automated Tagging)',
-              timestamp: new Date().toISOString(),
-              details: `Auto-assigned to ${det.memberName} (${det.memberEmail}) from transcript mention. Quote: "${det.transcriptQuote}"`
-            };
-
-            const updatePayload: Record<string, any> = {
-              assigneeEmail: det.memberEmail.toLowerCase(),
-              assigneeName: det.memberName,
-              assigneeId: matchedMember?.uid || det.memberUid || '',
-              updatedAt: new Date().toISOString(),
-              activityHistory: arrayUnion(activityEntry)
-            };
-
-            if (det.detectedDeadline) {
-              updatePayload.dueDate = det.detectedDeadline;
-            }
-
-            await updateDoc(taskDocRef, updatePayload);
-            updatedTaskIds.push(det.taskId);
-            updatedTasksCount++;
-            det.applied = true;
-
-            // Add notification
-            try {
-              await addDoc(collection(db, 'notifications'), {
-                userId: matchedMember?.uid || det.memberUid || '',
-                userEmail: det.memberEmail.toLowerCase(),
-                title: 'Task Assigned from Meeting',
-                message: `EchoNote AI detected your mention in the transcript and assigned you "${det.taskTitle}". Quote: "${det.transcriptQuote}"`,
-                projectId: projectId || '',
-                taskId: det.taskId,
-                type: 'info',
-                isRead: false,
-                createdAt: serverTimestamp()
-              });
-            } catch (err) {
-              console.warn('[automatedTaggingService] Notification write error:', err);
-            }
-          } catch (err) {
-            console.warn(`[automatedTaggingService] Client fallback update failed for ${det.taskId}:`, err);
-          }
-        }
-      }
-    }
-
     return {
-      success: true,
+      success: Boolean(apiResult.success ?? true),
       detections,
       updatedTasksCount,
       createdTasksCount,
       updatedTaskIds,
       createdTaskIds,
+      failedCount: apiResult.failedCount || 0,
+      failedItems: apiResult.failedItems || [],
       message: apiResult.message || `Assigned ${updatedTasksCount} task(s) based on transcript mentions.`
     };
   } catch (err: any) {

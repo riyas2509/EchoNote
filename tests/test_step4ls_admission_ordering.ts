@@ -291,21 +291,37 @@ async function runStep4lsTests() {
 
   const fenceAudio = crypto.createHash('sha256').update('audio_fence').digest('hex');
   const shortLease = await reservationStore.acquireReservation(USER_1, fenceAudio, { leaseDurationMs: 40 });
+  const staleResId = shortLease.reservationId!;
   const staleOpId = shortLease.operationId!;
 
   // Wait for short lease to expire
   await new Promise(r => setTimeout(r, 50));
 
-  // Newer operation reclaims lease
+  // Worker B is blocked while Worker A's reservation remains in_flight (even after lease expiry)
+  const blockedLease = await reservationStore.acquireReservation(USER_1, fenceAudio, { leaseDurationMs: 5000 });
+  assert(blockedLease.acquired === false, 'Expired in_flight reservation blocks new acquisition');
+  assert(blockedLease.status === 'in_progress', 'Blocked acquisition reports in_progress status');
+  assert(blockedLease.operationId === staleOpId, 'Blocked acquisition preserves Worker A operationId');
+
+  const recordWhileInFlight = reservationStore.getRecord(staleResId);
+  assert(recordWhileInFlight?.status === 'in_flight', 'Stored record remains in_flight after blocked acquisition');
+  assert(recordWhileInFlight?.operationId === staleOpId, 'Stored record ownership remains with Worker A');
+
+  // Worker A performs a valid terminal release before Worker B retries
+  const workerARelease = await reservationStore.release(staleResId, staleOpId, 'Worker A terminal release');
+  assert(workerARelease === true, 'Worker A performs valid terminal release');
+
+  // Worker B retries acquisition after terminal transition
   const newLease = await reservationStore.acquireReservation(USER_1, fenceAudio, { leaseDurationMs: 5000 });
+  assert(newLease.acquired === true, 'Worker B acquires reservation after terminal release');
   const activeOpId = newLease.operationId!;
   assert(activeOpId !== staleOpId, 'New operation receives distinct operationId');
 
   // Stale operation tries to release with staleOpId
-  const staleRelease = await reservationStore.release(shortLease.reservationId!, staleOpId, 'Stale throttle');
+  const staleRelease = await reservationStore.release(staleResId, staleOpId, 'Stale throttle');
   assert(staleRelease === false, 'Stale operation release is rejected by operationId fencing check');
 
-  const recordAfterStale = reservationStore.getRecord(shortLease.reservationId!);
+  const recordAfterStale = reservationStore.getRecord(staleResId);
   assert(recordAfterStale?.operationId === activeOpId, 'Record ownership remains with active operation');
   assert(recordAfterStale?.status === 'in_flight', 'Record status remains in_flight for active operation');
 

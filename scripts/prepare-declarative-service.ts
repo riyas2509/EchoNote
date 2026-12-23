@@ -23,6 +23,7 @@ export const STAGING_DEFAULT_APP_URL = 'https://echonote-staging-3fgo4kkjgq-uw.a
 export const STAGING_PROJECT_NUMBER = '113524085497';
 export const STAGING_DEFAULT_FIRESTORE_DB = '(default)';
 export const STAGING_DEFAULT_STORAGE_BUCKET = 'echonote-staging-reports';
+export const STAGING_DEFAULT_RECORDING_STORAGE_BUCKET = 'echonote-staging-recordings';
 export const STAGING_DEFAULT_SCHEDULER_SA = 'echo-scheduler@echonote-staging.iam.gserviceaccount.com';
 export const STAGING_DEFAULT_RAZORPAY_KEY_ID = 'rzp_test_stagingKey123';
 
@@ -84,11 +85,12 @@ export interface OrdinaryEnvVarConfig {
   GOOGLE_CLOUD_PROJECT?: string;
   FIRESTORE_DATABASE_ID?: string;
   STORAGE_BUCKET?: string;
+  RECORDING_STORAGE_BUCKET?: string;
   SCHEDULER_SERVICE_ACCOUNT?: string;
   SCHEDULER_OIDC_AUDIENCE?: string;
 }
 
-export const DEFAULT_ORDINARY_ENV_VARS: Readonly<Record<Exclude<keyof OrdinaryEnvVarConfig, 'RAZORPAY_KEY_ID' | 'STAGING_ISOLATION_REQUIRED' | 'STAGING_EMAIL_DELIVERY_ENABLED' | 'GOOGLE_CLOUD_PROJECT' | 'FIRESTORE_DATABASE_ID' | 'STORAGE_BUCKET' | 'SCHEDULER_SERVICE_ACCOUNT' | 'SCHEDULER_OIDC_AUDIENCE'>, string>> = {
+export const DEFAULT_ORDINARY_ENV_VARS: Readonly<Record<Exclude<keyof OrdinaryEnvVarConfig, 'RAZORPAY_KEY_ID' | 'STAGING_ISOLATION_REQUIRED' | 'STAGING_EMAIL_DELIVERY_ENABLED' | 'GOOGLE_CLOUD_PROJECT' | 'FIRESTORE_DATABASE_ID' | 'STORAGE_BUCKET' | 'RECORDING_STORAGE_BUCKET' | 'SCHEDULER_SERVICE_ACCOUNT' | 'SCHEDULER_OIDC_AUDIENCE'>, string>> = {
   RAZORPAY_MODE: 'live',
   NODE_ENV: 'production',
   ALLOW_PRODUCTION_RESOURCES: 'true',
@@ -108,6 +110,7 @@ export const DEFAULT_STAGING_ORDINARY_ENV_VARS: Readonly<Record<Exclude<keyof Or
   GOOGLE_CLOUD_PROJECT: STAGING_PROJECT_ID,
   FIRESTORE_DATABASE_ID: STAGING_DEFAULT_FIRESTORE_DB,
   STORAGE_BUCKET: STAGING_DEFAULT_STORAGE_BUCKET,
+  RECORDING_STORAGE_BUCKET: STAGING_DEFAULT_RECORDING_STORAGE_BUCKET,
   SCHEDULER_SERVICE_ACCOUNT: STAGING_DEFAULT_SCHEDULER_SA,
   SCHEDULER_OIDC_AUDIENCE: STAGING_DEFAULT_APP_URL,
   APP_URL: STAGING_DEFAULT_APP_URL,
@@ -375,6 +378,7 @@ export function transformServiceManifest(options: TransformOptions): TransformRe
       'GOOGLE_CLOUD_PROJECT',
       'FIRESTORE_DATABASE_ID',
       'STORAGE_BUCKET',
+      'RECORDING_STORAGE_BUCKET',
       'SCHEDULER_SERVICE_ACCOUNT',
       'SCHEDULER_OIDC_AUDIENCE',
       'APP_URL',
@@ -417,6 +421,12 @@ export function transformServiceManifest(options: TransformOptions): TransformRe
     if (ordinaryValues.STORAGE_BUCKET === 'echonote-2509.firebasestorage.app') {
       throw new Error('[STAGING ISOLATION BREACH]: Cannot use production STORAGE_BUCKET in staging.');
     }
+    if (ordinaryValues.RECORDING_STORAGE_BUCKET === 'echonote-2509.firebasestorage.app') {
+      throw new Error('[STAGING ISOLATION BREACH]: Cannot use production RECORDING_STORAGE_BUCKET in staging.');
+    }
+    if (ordinaryValues.RECORDING_STORAGE_BUCKET === 'echonote-local-dev.appspot.com') {
+      throw new Error('[STAGING ISOLATION BREACH]: Cannot use local development RECORDING_STORAGE_BUCKET in staging.');
+    }
     // Fail closed if required staging variables are missing or empty
     if (!ordinaryValues.GOOGLE_CLOUD_PROJECT || ordinaryValues.GOOGLE_CLOUD_PROJECT.trim() === '') {
       throw new Error('[STAGING CONFIG ERROR]: GOOGLE_CLOUD_PROJECT must be configured for staging.');
@@ -426,6 +436,12 @@ export function transformServiceManifest(options: TransformOptions): TransformRe
     }
     if (!ordinaryValues.STORAGE_BUCKET || ordinaryValues.STORAGE_BUCKET.trim() === '') {
       throw new Error('[STAGING CONFIG ERROR]: STORAGE_BUCKET must be configured for staging.');
+    }
+    if (!ordinaryValues.RECORDING_STORAGE_BUCKET || ordinaryValues.RECORDING_STORAGE_BUCKET.trim() === '') {
+      throw new Error('[STAGING CONFIG ERROR]: RECORDING_STORAGE_BUCKET must be configured for staging.');
+    }
+    if (ordinaryValues.RECORDING_STORAGE_BUCKET.trim() === ordinaryValues.STORAGE_BUCKET.trim()) {
+      throw new Error('[STAGING ISOLATION BREACH]: RECORDING_STORAGE_BUCKET must not equal STORAGE_BUCKET (reports bucket) in staging.');
     }
     if (!ordinaryValues.SCHEDULER_SERVICE_ACCOUNT || ordinaryValues.SCHEDULER_SERVICE_ACCOUNT.trim() === '') {
       throw new Error('[STAGING CONFIG ERROR]: SCHEDULER_SERVICE_ACCOUNT must be configured for staging.');

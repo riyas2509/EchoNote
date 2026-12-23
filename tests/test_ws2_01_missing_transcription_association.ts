@@ -496,11 +496,12 @@ async function runWs201Tests() {
   }
 
   // --------------------------------------------------------------------------
-  // SECTION 3: Static Source Code Analysis of server.ts
+  // SECTION 3: Static Source Code Analysis of server.ts & lib/recordingAssociationRoutes.ts
   // --------------------------------------------------------------------------
-  console.log("\n--- Section 3: Static Source Code Verification in server.ts ---");
+  console.log("\n--- Section 3: Static Source Code Verification in server.ts & lib/recordingAssociationRoutes.ts ---");
   const serverPath = path.resolve(process.cwd(), "server.ts");
-  const serverCode = fs.readFileSync(serverPath, "utf8");
+  const routePath = path.resolve(process.cwd(), "lib/recordingAssociationRoutes.ts");
+  const serverCode = fs.readFileSync(serverPath, "utf8") + "\n" + fs.readFileSync(routePath, "utf8");
 
   // Check POST handler
   const postHasTrnGet = serverCode.includes("const trnSnap = await t.get(trnRef);");

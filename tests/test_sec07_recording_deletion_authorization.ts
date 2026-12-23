@@ -13,10 +13,22 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import express from 'express';
+import admin from 'firebase-admin';
 import { authorizeRecordingAccess } from '../middleware/auth.ts';
+import { requireAuth } from '../middleware/auth.ts';
+import {
+  createRecordingDeleteHandler,
+  purgeRecordingStorageAndDocs,
+  resolveStoragePath
+} from '../lib/recordingDeletionRoutes.ts';
+
+interface MockFirestoreOptions {
+  shouldFailBatchCommit?: boolean;
+  shouldFailDecisionHistoryQuery?: boolean;
+}
 
 // Deterministic in-memory mock Firestore supporting chained .where(), .limit(), and .doc()
-function createMockFirestoreDb(docs: Map<string, any>) {
+function createMockFirestoreDb(docs: Map<string, any>, options?: MockFirestoreOptions) {
   function getDocsForCollection(collName: string): Array<{ id: string; data: any; ref: any }> {
     const prefix = `${collName}/`;
     const results: Array<{ id: string; data: any; ref: any }> = [];
@@ -42,6 +54,9 @@ function createMockFirestoreDb(docs: Map<string, any>) {
         return createQuery(collName, filters, n);
       },
       get: async () => {
+        if (collName === 'decisionHistory' && options?.shouldFailDecisionHistoryQuery) {
+          throw new Error('Simulated decisionHistory query failure (e.g. index building or Firestore error)');
+        }
         let items = getDocsForCollection(collName);
         for (const f of filters) {
           items = items.filter(item => {
@@ -108,11 +123,66 @@ function createMockFirestoreDb(docs: Map<string, any>) {
           });
         },
         commit: async () => {
+          if (options?.shouldFailBatchCommit) {
+            throw new Error('Simulated Firestore batch commit failure');
+          }
           for (const op of ops) op();
         }
       };
     }
   } as any;
+}
+
+interface MockStorageBucketOptions {
+  failDeletePaths?: Set<string>;
+  failAllDeletes?: boolean;
+  failListing?: boolean;
+}
+
+// Deterministic in-memory mock Cloud Storage bucket tracking actual files
+function createMockStorageBucket(storageFiles: Map<string, string>, options: MockStorageBucketOptions = {}) {
+  return {
+    file: (filePath: string) => ({
+      exists: async () => [storageFiles.has(filePath)],
+      delete: async () => {
+        if (options.failAllDeletes || options.failDeletePaths?.has(filePath)) {
+          const err: any = new Error(`Simulated Cloud Storage delete failure for ${filePath}`);
+          err.code = 500;
+          throw err;
+        }
+        if (!storageFiles.has(filePath)) {
+          const err: any = new Error(`No such object: ${filePath}`);
+          err.code = 404;
+          throw err;
+        }
+        storageFiles.delete(filePath);
+      }
+    }),
+    getFiles: async ({ prefix }: { prefix: string }) => {
+      if (options.failListing) {
+        const err: any = new Error(`Simulated Cloud Storage listing failure for prefix ${prefix}`);
+        err.code = 500;
+        throw err;
+      }
+      const files: any[] = [];
+      for (const key of storageFiles.keys()) {
+        if (key.startsWith(prefix)) {
+          files.push({
+            name: key,
+            delete: async () => {
+              if (options.failAllDeletes || options.failDeletePaths?.has(key)) {
+                const err: any = new Error(`Simulated Cloud Storage delete failure for ${key}`);
+                err.code = 500;
+                throw err;
+              }
+              storageFiles.delete(key);
+            }
+          });
+        }
+      }
+      return [files];
+    }
+  };
 }
 
 // Simulated backend endpoint handler matching the updated server.ts implementation
@@ -189,89 +259,45 @@ async function simulateDeleteRecordingEndpoint(
   };
 }
 
-// Factory constructing an Express server mounting the actual DELETE /api/recordings/:id route
+// Factory constructing an Express server mounting the actual production DELETE /api/recordings/:id route
+// wired with the REAL requireAuth middleware and controlled dependency injection.
 function createHttpRecordingServer(
   mockDb: any,
   tokenUserMap: Record<string, any>,
-  purgeSpy: (record: any) => void,
-  shouldFailPurge = false
+  getMockBucket: () => any
 ) {
   const app = express();
   app.use(express.json());
 
-  // RequireAuth middleware verifying tokens
-  const requireAuth = (req: any, res: express.Response, next: express.NextFunction) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return res.status(401).json({
-        error: 'Unauthorized',
-        message: "Missing or invalid Authorization header. Expected 'Bearer <token>'."
-      });
-    }
-    const token = authHeader.split('Bearer ')[1]?.trim();
-    const user = tokenUserMap[token || ''];
-    if (!user) {
-      return res.status(401).json({
-        error: 'Unauthorized',
-        message: 'Invalid, expired, or revoked authentication token.'
-      });
-    }
-    req.user = user;
-    next();
-  };
-
-  // Exact endpoint route registration matching server.ts
-  app.delete('/api/recordings/:id', requireAuth, async (req: any, res: express.Response) => {
-    try {
-      const recordingId = req.params.id;
-      if (!recordingId) {
-        return res.status(400).json({ error: 'Bad Request', message: 'Recording ID is required.' });
-      }
-
-      // Authoritative access & permission check enforcing Policy C
-      const authResult = await authorizeRecordingAccess(mockDb, req.user, recordingId, {
-        allowDeleted: true,
-        requiredAction: 'DELETE'
-      });
-      if (!authResult.authorized) {
-        if (authResult.status === 404 && req.query.idempotent === 'true') {
-          return res.json({
-            success: true,
-            message: 'Recording already deleted or does not exist.',
-            recordingId
-          });
+  // Wire Firebase Admin Auth to in-memory test token claims for the REAL requireAuth middleware
+  Object.defineProperty(admin, 'auth', {
+    value: () => ({
+      verifyIdToken: async (token: string) => {
+        if (!token || token === 'tok_invalid_token_999' || !tokenUserMap[token]) {
+          const err: any = new Error('Invalid or revoked authentication token.');
+          err.code = 'auth/invalid-token';
+          throw err;
         }
-        return res.status(authResult.status).json({
-          error: authResult.status === 404 ? 'Not Found' : (authResult.status === 410 ? 'Gone' : 'Forbidden'),
-          message: authResult.message
-        });
+        return {
+          ...tokenUserMap[token],
+          auth_time: Math.floor(Date.now() / 1000)
+        };
       }
-
-      // Explicit permission check: Must possess canDelete permission from authoritative helper
-      if (!authResult.permissions?.canDelete) {
-        return res.status(403).json({
-          error: 'Forbidden',
-          message: 'You do not have permission to permanently delete this recording.'
-        });
-      }
-
-      if (shouldFailPurge) {
-        throw new Error('Simulated atomic Cloud Storage / Firestore deletion failure');
-      }
-
-      const record = authResult.record;
-      purgeSpy(record);
-
-      return res.json({
-        success: true,
-        message: 'Recording and associated storage assets permanently deleted via server-coordinated deletion.',
-        recordingId
-      });
-    } catch (err: any) {
-      console.error('[Permanent Delete Error]:', err?.message || err);
-      return res.status(500).json({ error: 'Internal Server Error', message: 'Failed to permanently delete recording.' });
-    }
+    }),
+    configurable: true,
+    writable: true
   });
+
+  // Mount endpoint using the ACTUAL production route handler from lib/recordingDeletionRoutes.ts
+  const deleteHandler = createRecordingDeleteHandler({
+    db: mockDb,
+    getBucket: getMockBucket,
+    authorizeRecordingAccess: (user: any, recId: string, opts?: any) =>
+      authorizeRecordingAccess(mockDb, user, recId, opts),
+    purgeRecordingStorageAndDocs
+  });
+
+  app.delete('/api/recordings/:id', requireAuth, deleteHandler);
 
   return app;
 }
@@ -424,7 +450,7 @@ async function runSec07Tests() {
     storagePath: `recordings/${recCreatorUid}/${standaloneRecordingId}/audio.webm`
   });
 
-  // Soft-deleted Recording fixture
+  // Soft-deleted Recording fixture (expired retention so Policy C authorization test can verify purge)
   const softDeletedRecordingId = 'rec_soft_deleted_doc';
   docs.set(`recordings/${softDeletedRecordingId}`, {
     id: softDeletedRecordingId,
@@ -432,6 +458,8 @@ async function runSec07Tests() {
     projectId: projId,
     organizationId: orgId,
     deletedAt: new Date(Date.now() - 3600000).toISOString(),
+    retentionUntil: '2020-01-01T00:00:00.000Z',
+    legalHold: false,
     title: 'Trashed Recording'
   });
 
@@ -712,30 +740,51 @@ async function runSec07Tests() {
     assert(endpointIndex !== -1, 'server.ts contains app.delete("/api/recordings/:id")');
 
     if (endpointIndex !== -1) {
-      const endpointText = serverContent.substring(endpointIndex, endpointIndex + 2000);
+      const endpointText = serverContent.substring(endpointIndex, endpointIndex + 500);
       assert(
-        !endpointText.includes('const isOwner = record.userId === req.user.uid;'),
+        !serverContent.includes('const isOwner = record.userId === req.user.uid;'),
         'server.ts endpoint NO LONGER contains defective creator-only inline check'
       );
       assert(
-        endpointText.includes("requiredAction: 'DELETE'"),
-        "server.ts passes requiredAction: 'DELETE' to authorizeRecordingAccess"
+        serverContent.includes('handlePermanentRecordingDelete = createRecordingDeleteHandler({'),
+        'server.ts initializes handlePermanentRecordingDelete with createRecordingDeleteHandler'
       );
       assert(
-        endpointText.includes('authResult.permissions?.canDelete'),
-        'server.ts checks authResult.permissions?.canDelete before purge'
+        endpointText.includes('handlePermanentRecordingDelete'),
+        'server.ts registers handlePermanentRecordingDelete directly on app.delete'
       );
       assert(
-        endpointText.includes('purgeRecordingStorageAndDocs(db, bucket, record)'),
-        'server.ts preserves purgeRecordingStorageAndDocs'
+        endpointText.includes('requireAuth'),
+        'server.ts route uses requireAuth middleware'
+      );
+
+      // Verify lib/recordingDeletionRoutes.ts enforces fail-closed checks
+      const routesPath = path.resolve('lib/recordingDeletionRoutes.ts');
+      const routesContent = fs.readFileSync(routesPath, 'utf8');
+
+      assert(
+        routesContent.includes("requiredAction: \"DELETE\"") || routesContent.includes("requiredAction: 'DELETE'"),
+        "lib/recordingDeletionRoutes.ts passes requiredAction: 'DELETE' to authorizeRecordingAccess"
+      );
+      assert(
+        routesContent.includes('authResult.permissions?.canDelete'),
+        'lib/recordingDeletionRoutes.ts checks authResult.permissions?.canDelete before purge'
+      );
+      assert(
+        routesContent.includes('storageBucketObj.file !== "function"') || routesContent.includes("storageBucketObj.file !== 'function'"),
+        'lib/recordingDeletionRoutes.ts fails closed when storage bucket is unavailable'
+      );
+      assert(
+        !routesContent.includes('catch (decErr'),
+        'lib/recordingDeletionRoutes.ts NO LONGER swallows decisionHistory query errors'
       );
     }
   }
 
   // ==========================================================================
-  // 4. Runtime HTTP Express Endpoint Integration Tests (SEC-07 Step 2.2)
+  // 4. Runtime HTTP Express Endpoint Integration Tests (Production Route & Real Middleware)
   // ==========================================================================
-  console.log('\n--- 4. Runtime HTTP Express Endpoint Integration Tests ---');
+  console.log('\n--- 4. Runtime HTTP Express Endpoint Integration Tests (Production Route & Real Middleware) ---');
 
   const tokenUserMap: Record<string, any> = {
     'tok_creator': { uid: recCreatorUid, email: 'creator@acme.com' },
@@ -749,14 +798,56 @@ async function runSec07Tests() {
     'tok_cross_org': { uid: crossOrgUserUid, email: 'attacker@othercorp.com' }
   };
 
-  const httpPurgeTracker = { count: 0, lastRecord: null as any };
-  const purgeSpy = (rec: any) => {
-    httpPurgeTracker.count++;
-    httpPurgeTracker.lastRecord = rec;
-  };
+  const dbOptions: MockFirestoreOptions = { shouldFailBatchCommit: false };
+  const httpDb = createMockFirestoreDb(docs, dbOptions);
 
-  // Instantiate Express app with mock db and token map
-  const testApp = createHttpRecordingServer(db, tokenUserMap, purgeSpy);
+  const storageFiles = new Map<string, string>();
+  const bucketOptions: MockStorageBucketOptions = {};
+  const httpBucket = createMockStorageBucket(storageFiles, bucketOptions);
+  let currentBucket: any = httpBucket;
+
+  // Helper to re-seed standard recording fixture with storage and linked decisions
+  function seedRecordingFixture() {
+    docs.set(`recordings/${projectRecordingId}`, {
+      id: projectRecordingId,
+      userId: recCreatorUid,
+      projectId: projId,
+      organizationId: orgId,
+      title: 'Q4 Strategy Review Audio',
+      storagePath: `recordings/${recCreatorUid}/${projectRecordingId}/audio.webm`,
+      retentionUntil: '2020-01-01T00:00:00.000Z',
+      legalHold: false,
+    });
+    docs.set(`transcriptions/${projectRecordingId}`, {
+      id: projectRecordingId,
+      userId: recCreatorUid,
+      projectId: projId,
+      transcript: 'Hello world'
+    });
+    docs.set(`decisionHistory/dec_q4_1`, {
+      id: 'dec_q4_1',
+      recordingId: projectRecordingId,
+      title: 'Q4 Roadmap Approval'
+    });
+    docs.set(`decisionHistory/dec_q4_2`, {
+      id: 'dec_q4_2',
+      recordingId: projectRecordingId,
+      title: 'Budget Allocation'
+    });
+    docs.set(`decisionHistory/dec_unrelated`, {
+      id: 'dec_unrelated',
+      recordingId: 'rec_other_unrelated',
+      title: 'Other Meeting Decision'
+    });
+
+    storageFiles.clear();
+    storageFiles.set(`recordings/${recCreatorUid}/${projectRecordingId}/audio.webm`, 'audio_content');
+    storageFiles.set(`recordings/${recCreatorUid}/${projectRecordingId}/waveform.json`, 'waveform_content');
+    storageFiles.set(`recordings/${recCreatorUid}/${projectRecordingId}/chunk_1.webm`, 'chunk_content');
+  }
+
+  // Instantiate Express app mounting the ACTUAL production route handler wired to real requireAuth
+  const testApp = createHttpRecordingServer(httpDb, tokenUserMap, () => currentBucket);
   const httpServer = http.createServer(testApp);
 
   await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
@@ -764,9 +855,9 @@ async function runSec07Tests() {
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
   try {
-    // Test 16: HTTP Authorized deletion by Creator invokes purge and returns 200
+    // Test 16: Valid recording owner deletion purges storage & metadata
     {
-      httpPurgeTracker.count = 0;
+      seedRecordingFixture();
       const res = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
         method: 'DELETE',
         headers: { 'Authorization': 'Bearer tok_creator' }
@@ -774,21 +865,19 @@ async function runSec07Tests() {
       const data = await res.json();
       assert(res.status === 200, 'HTTP DELETE: Creator receives 200 OK');
       assert(data.success === true && data.recordingId === projectRecordingId, 'HTTP DELETE: Response payload matches expected success schema');
-      assert(httpPurgeTracker.count === 1, 'HTTP DELETE: Authorized creator invokes purge helper');
-      assert(httpPurgeTracker.lastRecord?.id === projectRecordingId, 'HTTP DELETE: Purge receives correct recording record');
+      assert(!docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Recording document deleted from Firestore');
+      assert(!docs.has(`transcriptions/${projectRecordingId}`), 'HTTP DELETE: Transcription document deleted from Firestore');
+      assert(!docs.has(`decisionHistory/dec_q4_1`), 'HTTP DELETE: Linked decisionHistory doc 1 deleted from Firestore');
+      assert(!docs.has(`decisionHistory/dec_q4_2`), 'HTTP DELETE: Linked decisionHistory doc 2 deleted from Firestore');
+      assert(docs.has(`decisionHistory/dec_unrelated`), 'HTTP DELETE: Unrelated decisionHistory doc preserved');
+      assert(!storageFiles.has(`recordings/${recCreatorUid}/${projectRecordingId}/audio.webm`), 'HTTP DELETE: Primary storage file deleted');
+      assert(!storageFiles.has(`recordings/${recCreatorUid}/${projectRecordingId}/waveform.json`), 'HTTP DELETE: Prefix storage file 1 deleted');
+      assert(!storageFiles.has(`recordings/${recCreatorUid}/${projectRecordingId}/chunk_1.webm`), 'HTTP DELETE: Prefix storage file 2 deleted');
     }
 
-    // Test 17: HTTP Authorized deletion by Non-creator Project Owner invokes purge and returns 200
+    // Test 17: Authorized non-creator Project Owner deletion purges storage & metadata
     {
-      // Re-seed recording fixture
-      docs.set(`recordings/${projectRecordingId}`, {
-        id: projectRecordingId,
-        userId: recCreatorUid,
-        projectId: projId,
-        organizationId: orgId,
-        title: 'Q4 Strategy Review Audio'
-      });
-      httpPurgeTracker.count = 0;
+      seedRecordingFixture();
       const res = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
         method: 'DELETE',
         headers: { 'Authorization': 'Bearer tok_proj_owner' }
@@ -796,19 +885,13 @@ async function runSec07Tests() {
       const data = await res.json();
       assert(res.status === 200, 'HTTP DELETE: Project Owner receives 200 OK');
       assert(data.success === true, 'HTTP DELETE: Project Owner receives success: true');
-      assert(httpPurgeTracker.count === 1, 'HTTP DELETE: Project Owner invokes purge helper');
+      assert(!docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Project Owner deletion removes recording document');
+      assert(storageFiles.size === 0, 'HTTP DELETE: Project Owner deletion purges all storage files');
     }
 
-    // Test 18: HTTP Authorized deletion by Organization Supervisory Admin invokes purge and returns 200
+    // Test 18: Authorized Organization Administrator deletion purges storage & metadata
     {
-      docs.set(`recordings/${projectRecordingId}`, {
-        id: projectRecordingId,
-        userId: recCreatorUid,
-        projectId: projId,
-        organizationId: orgId,
-        title: 'Q4 Strategy Review Audio'
-      });
-      httpPurgeTracker.count = 0;
+      seedRecordingFixture();
       const res = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
         method: 'DELETE',
         headers: { 'Authorization': 'Bearer tok_org_admin' }
@@ -816,19 +899,13 @@ async function runSec07Tests() {
       const data = await res.json();
       assert(res.status === 200, 'HTTP DELETE: Org Admin receives 200 OK');
       assert(data.success === true, 'HTTP DELETE: Org Admin receives success: true');
-      assert(httpPurgeTracker.count === 1, 'HTTP DELETE: Org Admin invokes purge helper');
+      assert(!docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Org Admin deletion removes recording document');
+      assert(storageFiles.size === 0, 'HTTP DELETE: Org Admin deletion purges all storage files');
     }
 
-    // Test 19: HTTP Denied canDelete permission (Viewer) returns 403 and NEVER invokes purge
+    // Test 19: Viewer denial returns 403 Forbidden with zero persistence/storage mutations
     {
-      docs.set(`recordings/${projectRecordingId}`, {
-        id: projectRecordingId,
-        userId: recCreatorUid,
-        projectId: projId,
-        organizationId: orgId,
-        title: 'Q4 Strategy Review Audio'
-      });
-      httpPurgeTracker.count = 0;
+      seedRecordingFixture();
       const res = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
         method: 'DELETE',
         headers: { 'Authorization': 'Bearer tok_viewer' }
@@ -836,46 +913,45 @@ async function runSec07Tests() {
       const data = await res.json();
       assert(res.status === 403, 'HTTP DELETE: Viewer receives 403 Forbidden');
       assert(data.error === 'Forbidden', 'HTTP DELETE: Viewer error is "Forbidden"');
-      assert(httpPurgeTracker.count === 0, 'HTTP DELETE: Denied viewer NEVER invokes purge helper');
+      assert(docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Denied viewer leaves recording document intact');
+      assert(storageFiles.has(`recordings/${recCreatorUid}/${projectRecordingId}/audio.webm`), 'HTTP DELETE: Denied viewer leaves storage files intact');
     }
 
-    // Test 20: HTTP Denied canDelete permission (Commenter) returns 403 and NEVER invokes purge
+    // Test 20: Commenter denial returns 403 Forbidden with zero persistence/storage mutations
     {
-      httpPurgeTracker.count = 0;
       const res = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
         method: 'DELETE',
         headers: { 'Authorization': 'Bearer tok_commenter' }
       });
       assert(res.status === 403, 'HTTP DELETE: Commenter receives 403 Forbidden');
-      assert(httpPurgeTracker.count === 0, 'HTTP DELETE: Denied commenter NEVER invokes purge helper');
+      assert(docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Denied commenter leaves recording document intact');
+      assert(storageFiles.has(`recordings/${recCreatorUid}/${projectRecordingId}/audio.webm`), 'HTTP DELETE: Denied commenter leaves storage files intact');
     }
 
-    // Test 21: HTTP Unauthorized request without Authorization header returns 401 and NEVER invokes purge
+    // Test 21: Unauthenticated request (no Authorization header) returns 401 Unauthorized via real requireAuth
     {
-      httpPurgeTracker.count = 0;
       const res = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
         method: 'DELETE'
       });
       const data = await res.json();
       assert(res.status === 401, 'HTTP DELETE: Unauthenticated caller receives 401 Unauthorized');
       assert(data.error === 'Unauthorized', 'HTTP DELETE: Error code is Unauthorized');
-      assert(httpPurgeTracker.count === 0, 'HTTP DELETE: Unauthenticated request NEVER invokes purge helper');
+      assert(docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Unauthenticated request leaves recording intact');
     }
 
-    // Test 22: HTTP Unauthorized request with invalid token returns 401 and NEVER invokes purge
+    // Test 22: Invalid token request returns 401 Unauthorized via real requireAuth
     {
-      httpPurgeTracker.count = 0;
       const res = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
         method: 'DELETE',
         headers: { 'Authorization': 'Bearer tok_invalid_token_999' }
       });
+      const data = await res.json();
       assert(res.status === 401, 'HTTP DELETE: Invalid token receives 401 Unauthorized');
-      assert(httpPurgeTracker.count === 0, 'HTTP DELETE: Invalid token request NEVER invokes purge helper');
+      assert(docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Invalid token leaves recording intact');
     }
 
-    // Test 23: HTTP Cross-organization deletion request returns 403 and NEVER invokes purge
+    // Test 23: Cross-organization deletion request returns 403 Tenant Isolation
     {
-      httpPurgeTracker.count = 0;
       const res = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
         method: 'DELETE',
         headers: { 'Authorization': 'Bearer tok_cross_org' }
@@ -883,39 +959,11 @@ async function runSec07Tests() {
       const data = await res.json();
       assert(res.status === 403, 'HTTP DELETE: Cross-org attacker receives 403 Forbidden');
       assert(data.message.includes('Tenant isolation') || data.message.includes('denied'), 'HTTP DELETE: Cross-org rejection cites tenant isolation');
-      assert(httpPurgeTracker.count === 0, 'HTTP DELETE: Cross-org request NEVER invokes purge helper');
+      assert(docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Cross-org attack leaves recording intact');
     }
 
-    // Test 24: HTTP Missing recording returns 404 by default and NEVER invokes purge
+    // Test 24: Client payload spoofing attempt is rejected without mutation
     {
-      httpPurgeTracker.count = 0;
-      const res = await fetch(`${baseUrl}/api/recordings/non_existent_rec_404`, {
-        method: 'DELETE',
-        headers: { 'Authorization': 'Bearer tok_creator' }
-      });
-      const data = await res.json();
-      assert(res.status === 404, 'HTTP DELETE: Missing recording without idempotent flag returns 404 Not Found');
-      assert(data.error === 'Not Found', 'HTTP DELETE: Error indicates Not Found');
-      assert(httpPurgeTracker.count === 0, 'HTTP DELETE: 404 missing recording NEVER invokes purge helper');
-    }
-
-    // Test 25: HTTP Missing recording with ?idempotent=true returns 200 OK
-    {
-      httpPurgeTracker.count = 0;
-      const res = await fetch(`${baseUrl}/api/recordings/non_existent_rec_404?idempotent=true`, {
-        method: 'DELETE',
-        headers: { 'Authorization': 'Bearer tok_creator' }
-      });
-      const data = await res.json();
-      assert(res.status === 200, 'HTTP DELETE: Missing recording with ?idempotent=true returns 200 OK');
-      assert(data.success === true, 'HTTP DELETE: Idempotent response returns success: true');
-      assert(httpPurgeTracker.count === 0, 'HTTP DELETE: Idempotent missing recording NEVER invokes purge helper');
-    }
-
-    // Test 26: HTTP Client payload spoofing attempt is completely ignored
-    {
-      httpPurgeTracker.count = 0;
-      // An ordinary viewer sends a malicious body claiming to be org_admin and owner
       const res = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
         method: 'DELETE',
         headers: {
@@ -933,27 +981,284 @@ async function runSec07Tests() {
       const data = await res.json();
       assert(res.status === 403, 'HTTP DELETE: Client body spoofing is rejected with 403 Forbidden');
       assert(data.error === 'Forbidden', 'HTTP DELETE: Untrusted client claims do not grant delete permission');
-      assert(httpPurgeTracker.count === 0, 'HTTP DELETE: Spoofed payload NEVER invokes purge helper');
+      assert(docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Spoofed payload leaves recording intact');
     }
 
-    // Test 27: HTTP Purge execution failure returns 500 without crashing
+    // Test 25: Missing recording behavior (404 without idempotent flag, 200 with idempotent=true)
     {
-      const failingServerApp = createHttpRecordingServer(db, tokenUserMap, () => {}, true);
-      const failingServer = http.createServer(failingServerApp);
-      await new Promise<void>((resolve) => failingServer.listen(0, '127.0.0.1', () => resolve()));
-      const failPort = (failingServer.address() as any).port;
+      const res404 = await fetch(`${baseUrl}/api/recordings/non_existent_rec_404`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      const data404 = await res404.json();
+      assert(res404.status === 404, 'HTTP DELETE: Missing recording without idempotent flag returns 404 Not Found');
+      assert(data404.error === 'Not Found', 'HTTP DELETE: Error indicates Not Found');
 
-      try {
-        const res = await fetch(`http://127.0.0.1:${failPort}/api/recordings/${projectRecordingId}`, {
-          method: 'DELETE',
-          headers: { 'Authorization': 'Bearer tok_creator' }
-        });
-        const data = await res.json();
-        assert(res.status === 500, 'HTTP DELETE: Purge internal failure returns 500 Internal Server Error');
-        assert(data.error === 'Internal Server Error', 'HTTP DELETE: 500 error code returned');
-      } finally {
-        await new Promise<void>((resolve) => failingServer.close(() => resolve()));
-      }
+      const resIdem = await fetch(`${baseUrl}/api/recordings/non_existent_rec_404?idempotent=true`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      const dataIdem = await resIdem.json();
+      assert(resIdem.status === 200, 'HTTP DELETE: Missing recording with ?idempotent=true returns 200 OK');
+      assert(dataIdem.success === true, 'HTTP DELETE: Idempotent response returns success: true');
+    }
+
+    // Test 26: Soft-deleted recording can be permanently purged
+    {
+      docs.set(`recordings/${softDeletedRecordingId}`, {
+        id: softDeletedRecordingId,
+        userId: recCreatorUid,
+        projectId: projId,
+        organizationId: orgId,
+        deletedAt: new Date(Date.now() - 3600000).toISOString(),
+        retentionUntil: '2020-01-01T00:00:00.000Z',
+        legalHold: false,
+        title: 'Trashed Recording',
+        storagePath: `recordings/${recCreatorUid}/${softDeletedRecordingId}/audio.webm`
+      });
+      storageFiles.set(`recordings/${recCreatorUid}/${softDeletedRecordingId}/audio.webm`, 'trashed_audio');
+
+      const res = await fetch(`${baseUrl}/api/recordings/${softDeletedRecordingId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_proj_owner' }
+      });
+      const data = await res.json();
+      assert(res.status === 200, 'HTTP DELETE: Soft-deleted recording permanently purged');
+      assert(data.success === true, 'HTTP DELETE: Soft-deleted purge reports success');
+      assert(!docs.has(`recordings/${softDeletedRecordingId}`), 'HTTP DELETE: Soft-deleted recording removed from Firestore');
+      assert(!storageFiles.has(`recordings/${recCreatorUid}/${softDeletedRecordingId}/audio.webm`), 'HTTP DELETE: Soft-deleted audio removed from storage');
+    }
+
+    // Test 27: Storage object already missing is handled idempotently
+    {
+      seedRecordingFixture();
+      // Remove all files from storageFiles so they are already missing
+      storageFiles.clear();
+
+      const res = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      const data = await res.json();
+      assert(res.status === 200, 'HTTP DELETE: Already-missing storage object handled idempotently with 200 OK');
+      assert(data.success === true, 'HTTP DELETE: Reports success when storage objects were already missing');
+      assert(!docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Firestore docs deleted when storage was already cleaned up');
+    }
+
+    // Test 28: Storage deletion failure returns 500, PRESERVES Firestore metadata, and reports NO success
+    {
+      seedRecordingFixture();
+      const primaryPath = `recordings/${recCreatorUid}/${projectRecordingId}/audio.webm`;
+      bucketOptions.failDeletePaths = new Set([primaryPath]);
+
+      const res = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      const data = await res.json();
+      assert(res.status === 500, 'HTTP DELETE: Storage deletion failure returns 500 Internal Server Error');
+      assert(data.error === 'Internal Server Error', 'HTTP DELETE: Error code is Internal Server Error');
+      assert(data.success !== true, 'HTTP DELETE: Does NOT report success when storage cleanup failed');
+      assert(docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: CRITICAL — Firestore recording doc PRESERVED on storage failure');
+      assert(docs.has(`transcriptions/${projectRecordingId}`), 'HTTP DELETE: Firestore transcription doc PRESERVED on storage failure');
+      assert(storageFiles.has(primaryPath), 'HTTP DELETE: Storage object remains preserved for retry');
+
+      bucketOptions.failDeletePaths.clear();
+    }
+
+    // Test 29: Recording-specific prefix cleanup cleans all associated storage files
+    {
+      seedRecordingFixture();
+      const prefix = `recordings/${recCreatorUid}/${projectRecordingId}/`;
+      storageFiles.set(`${prefix}extra_export.pdf`, 'pdf_content');
+      storageFiles.set(`${prefix}temp_slice.wav`, 'wav_content');
+
+      const res = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      assert(res.status === 200, 'HTTP DELETE: Prefix cleanup receives 200 OK');
+      assert(storageFiles.size === 0, 'HTTP DELETE: All storage objects under recording prefix are cleaned up');
+      assert(!docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Recording document deleted');
+    }
+
+    // Test 30: Firestore batch failure returns 500 and does NOT report success
+    {
+      seedRecordingFixture();
+      dbOptions.shouldFailBatchCommit = true;
+
+      const res = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      const data = await res.json();
+      assert(res.status === 500, 'HTTP DELETE: Firestore batch failure returns 500 Internal Server Error');
+      assert(data.success !== true, 'HTTP DELETE: Does NOT report success when Firestore batch commit fails');
+      assert(docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Recording doc preserved when batch commit fails');
+
+      dbOptions.shouldFailBatchCommit = false;
+    }
+
+    // Test 31: Linked decision-history deletion removes all matching records
+    {
+      seedRecordingFixture();
+      const res = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      assert(res.status === 200, 'HTTP DELETE: Deletion succeeds');
+      assert(!docs.has(`decisionHistory/dec_q4_1`), 'HTTP DELETE: Linked decisionHistory doc 1 deleted');
+      assert(!docs.has(`decisionHistory/dec_q4_2`), 'HTTP DELETE: Linked decisionHistory doc 2 deleted');
+      assert(docs.has(`decisionHistory/dec_unrelated`), 'HTTP DELETE: Unrelated decisionHistory doc preserved');
+    }
+
+    // Test 32: Safe retry after partial failure (Storage failure on attempt 1, successful on attempt 2)
+    {
+      seedRecordingFixture();
+      const primaryPath = `recordings/${recCreatorUid}/${projectRecordingId}/audio.webm`;
+
+      // Attempt 1: Simulate transient storage failure
+      bucketOptions.failDeletePaths = new Set([primaryPath]);
+      const res1 = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      assert(res1.status === 500, 'HTTP DELETE: Retry test attempt 1 fails with 500');
+      assert(docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Retry test attempt 1 preserves Firestore metadata');
+      bucketOptions.failDeletePaths.clear();
+
+      // Attempt 2: Retry after transient storage failure resolves
+      const res2 = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      const data2 = await res2.json();
+      assert(res2.status === 200, 'HTTP DELETE: Retry test attempt 2 succeeds with 200 OK');
+      assert(data2.success === true, 'HTTP DELETE: Retry test attempt 2 reports success');
+      assert(!docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Retry test attempt 2 removes Firestore document');
+      assert(storageFiles.size === 0, 'HTTP DELETE: Retry test attempt 2 removes all storage files');
+    }
+
+    // Test 33: Safe retry after partial failure (Firestore batch failure on attempt 1, successful on attempt 2)
+    {
+      seedRecordingFixture();
+
+      // Attempt 1: Simulate transient Firestore failure (storage files deleted, but commit fails)
+      dbOptions.shouldFailBatchCommit = true;
+      const res1 = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      assert(res1.status === 500, 'HTTP DELETE: Batch retry attempt 1 fails with 500');
+      assert(docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Metadata preserved on attempt 1');
+      dbOptions.shouldFailBatchCommit = false;
+
+      // Attempt 2: Retry with storage files already deleted (idempotent storage handling)
+      const res2 = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      const data2 = await res2.json();
+      assert(res2.status === 200, 'HTTP DELETE: Batch retry attempt 2 succeeds with 200 OK');
+      assert(data2.success === true, 'HTTP DELETE: Batch retry attempt 2 reports success');
+      assert(!docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Firestore document successfully deleted on retry');
+    }
+
+    // Test 34: No success response when required cleanup is incomplete
+    {
+      seedRecordingFixture();
+      bucketOptions.failAllDeletes = true;
+      const res = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      const data = await res.json();
+      assert(res.status === 500, 'HTTP DELETE: Incomplete cleanup yields 500');
+      assert(data.success !== true, 'HTTP DELETE: Incomplete cleanup NEVER returns success: true');
+      bucketOptions.failAllDeletes = false;
+    }
+
+    // Test 35: Fail closed when Storage bucket is unavailable (null, undefined, invalid)
+    {
+      // 35a: getBucket returns null
+      seedRecordingFixture();
+      currentBucket = null;
+      const resNull = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      const dataNull = await resNull.json();
+      assert(resNull.status === 500, 'HTTP DELETE: Null bucket yields 500');
+      assert(dataNull.success !== true, 'HTTP DELETE: Null bucket NEVER returns success: true');
+      assert(docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Null bucket preserves recording doc');
+      assert(docs.has(`transcriptions/${projectRecordingId}`), 'HTTP DELETE: Null bucket preserves transcription doc');
+      assert(docs.has('decisionHistory/dec_q4_1'), 'HTTP DELETE: Null bucket preserves decisionHistory doc 1');
+      assert(docs.has('decisionHistory/dec_q4_2'), 'HTTP DELETE: Null bucket preserves decisionHistory doc 2');
+
+      // 35b: getBucket returns undefined
+      seedRecordingFixture();
+      currentBucket = undefined;
+      const resUndef = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      const dataUndef = await resUndef.json();
+      assert(resUndef.status === 500, 'HTTP DELETE: Undefined bucket yields 500');
+      assert(dataUndef.success !== true, 'HTTP DELETE: Undefined bucket NEVER returns success: true');
+      assert(docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Undefined bucket preserves recording doc');
+      assert(docs.has(`transcriptions/${projectRecordingId}`), 'HTTP DELETE: Undefined bucket preserves transcription doc');
+
+      // 35c: getBucket returns invalid object without .file function
+      seedRecordingFixture();
+      currentBucket = { notAFileFunction: true };
+      const resInvalid = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      const dataInvalid = await resInvalid.json();
+      assert(resInvalid.status === 500, 'HTTP DELETE: Invalid bucket yields 500');
+      assert(dataInvalid.success !== true, 'HTTP DELETE: Invalid bucket NEVER returns success: true');
+      assert(docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Invalid bucket preserves recording doc');
+      assert(docs.has(`transcriptions/${projectRecordingId}`), 'HTTP DELETE: Invalid bucket preserves transcription doc');
+
+      // Restore bucket
+      currentBucket = httpBucket;
+    }
+
+    // Test 36: Fail closed on decision-history query errors and verify safe retry
+    {
+      seedRecordingFixture();
+
+      // Attempt 1: Inject decisionHistory query failure
+      dbOptions.shouldFailDecisionHistoryQuery = true;
+      const res1 = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      const data1 = await res1.json();
+      assert(res1.status === 500, 'HTTP DELETE: Decision-history query failure yields 500');
+      assert(data1.success !== true, 'HTTP DELETE: Decision-history query failure NEVER returns success: true');
+      assert(docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Recording doc preserved on decision query failure');
+      assert(docs.has(`transcriptions/${projectRecordingId}`), 'HTTP DELETE: Transcription doc preserved on decision query failure');
+      assert(docs.has('decisionHistory/dec_q4_1'), 'HTTP DELETE: Linked decisionHistory doc 1 preserved on query failure');
+      assert(docs.has('decisionHistory/dec_q4_2'), 'HTTP DELETE: Linked decisionHistory doc 2 preserved on query failure');
+      assert(docs.has('decisionHistory/dec_unrelated'), 'HTTP DELETE: Unrelated decisionHistory doc preserved');
+
+      // Attempt 2: Clear failure; retry succeeds (idempotent storage handling + Firestore purge)
+      dbOptions.shouldFailDecisionHistoryQuery = false;
+      const res2 = await fetch(`${baseUrl}/api/recordings/${projectRecordingId}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': 'Bearer tok_creator' }
+      });
+      const data2 = await res2.json();
+      assert(res2.status === 200, 'HTTP DELETE: Retry after decision-history failure succeeds with 200 OK');
+      assert(data2.success === true, 'HTTP DELETE: Retry reports success: true');
+      assert(!docs.has(`recordings/${projectRecordingId}`), 'HTTP DELETE: Recording doc removed on retry');
+      assert(!docs.has(`transcriptions/${projectRecordingId}`), 'HTTP DELETE: Transcription doc removed on retry');
+      assert(!docs.has('decisionHistory/dec_q4_1'), 'HTTP DELETE: Linked decisionHistory doc 1 removed on retry');
+      assert(!docs.has('decisionHistory/dec_q4_2'), 'HTTP DELETE: Linked decisionHistory doc 2 removed on retry');
+      assert(docs.has('decisionHistory/dec_unrelated'), 'HTTP DELETE: Unrelated decisionHistory doc preserved on retry');
+      assert(storageFiles.size === 0, 'HTTP DELETE: All storage files cleaned up on retry');
     }
   } finally {
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));

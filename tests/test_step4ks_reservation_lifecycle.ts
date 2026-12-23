@@ -71,12 +71,21 @@ async function runStep4ksTests() {
   assert(typeof leaseA.operationId === 'string' && leaseA.operationId.length > 0, 'Operation A receives unique operationId');
   const opIdA = leaseA.operationId!;
 
-  // A2: Wait for lease A to expire
+  // A2: Wait for lease A to expire — expired in_flight MUST still block acquisition
   await new Promise(r => setTimeout(r, 60));
 
-  // A3: Operation B reclaims the expired lease with a new operationId
+  const blockedB = await store.acquireReservation(USER_1, HASH_X, { leaseDurationMs: 5000, allowDuplicate: true });
+  assert(blockedB.acquired === false, 'Expired in_flight lease blocks acquisition');
+  assert(blockedB.status === 'in_progress', 'Blocked acquisition reports in_progress');
+  assert(blockedB.operationId === opIdA, 'Blocked acquisition preserves existing operationId');
+  assert(store.getRecord(leaseA.reservationId!)?.operationId === opIdA, 'Stored operationId remains unchanged');
+
+  // A3: Operation A transitions to terminal state, then Operation B acquires a new operationId
+  const finA = await store.finalize(leaseA.reservationId!, opIdA, { mainTopic: 'Completed A' });
+  assert(finA === true, 'Operation A transitions to completed');
+
   const leaseB = await store.acquireReservation(USER_1, HASH_X, { leaseDurationMs: 5000 });
-  assert(leaseB.acquired === true, 'Operation B reclaims expired lease');
+  assert(leaseB.acquired === true, 'Operation B acquires terminal reservation');
   assert(leaseB.operationId !== opIdA, 'Operation B receives different operationId than Operation A');
   const opIdB = leaseB.operationId!;
 

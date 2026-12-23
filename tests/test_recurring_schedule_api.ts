@@ -180,9 +180,10 @@ async function runAllTests() {
   const mockDb = new MockDb();
 
   // Populate project records in mockDb
-    mockDb.collection('organizations').doc('org_main').set({
+  mockDb.collection('organizations').doc('org_main').set({
     id: 'org_main',
     name: 'Main Org',
+    ownerId: 'user_admin',
     ownerEmail: 'admin@echonote.ai',
     members: {
       'admin@echonote.ai': { role: 'org_admin' },
@@ -190,7 +191,25 @@ async function runAllTests() {
     },
   });
 
-  mockDb.collection('organizations').doc('org_otheq').set({
+  mockDb.collection('orgMembers').doc('org_main_admin@echonote.ai').set({
+    orgId: 'org_main',
+    organizationId: 'org_main',
+    userId: 'user_admin',
+    email: 'admin@echonote.ai',
+    role: 'org_admin',
+    status: 'active',
+  });
+
+  mockDb.collection('orgMembers').doc('org_main_viewer@echonote.ai').set({
+    orgId: 'org_main',
+    organizationId: 'org_main',
+    userId: 'user_viewer',
+    email: 'viewer@echonote.ai',
+    role: 'member',
+    status: 'active',
+  });
+
+  mockDb.collection('organizations').doc('org_other').set({
     id: 'org_other',
     name: 'Other Org',
     ownerEmail: 'foreign@echonote.ai',
@@ -220,6 +239,7 @@ mockDb.collection('projects').doc('proj_1').set({
   let currentUser: any = {
     uid: 'user_admin',
     email: 'admin@echonote.ai',
+    email_verified: true,
     name: 'Admin User',
   };
 
@@ -437,7 +457,7 @@ mockDb.collection('projects').doc('proj_1').set({
 
     test('10. Insufficient project permission rejected with 403', async () => {
       const prev = currentUser;
-      currentUser = { uid: 'user_viewer', email: 'viewer@echonote.ai', name: 'Viewer User' };
+      currentUser = { uid: 'user_viewer', email: 'viewer@echonote.ai', email_verified: true, name: 'Viewer User' };
       try {
         const res = await fetch(baseUrl + '/api/projects/proj_1/recurring-schedules', {
           method: 'POST',
@@ -461,6 +481,11 @@ mockDb.collection('projects').doc('proj_1').set({
     }),
 
     test('12. Cross-tenant access attempts rejected with 403/404', async () => {
+      const foreignOrgSnap = await mockDb.collection('organizations').doc('org_other').get();
+      assert.strictEqual(foreignOrgSnap.exists, true, 'Foreign organization org_other must exist in mockDb');
+      const foreignProjSnap = await mockDb.collection('projects').doc('proj_other_org').get();
+      assert.strictEqual(foreignProjSnap.exists, true, 'Foreign project proj_other_org must exist in mockDb');
+
       const res = await fetch(baseUrl + '/api/projects/proj_other_org/recurring-schedules', {
         method: 'GET',
       });

@@ -556,10 +556,21 @@ export function registerReportDeliveryRoutes(
         return res.status(403).json({ error: 'Forbidden', message: 'You do not have access to download this report.' });
       }
       let buffer: Buffer;
-      if (activeStorage && typeof activeStorage.download === 'function') {
+      if (activeStorage && typeof activeStorage.file === 'function') {
+        const storageFile = activeStorage.file(artifact.storagePath);
+        const [exists] = await storageFile.exists();
+        if (!exists) {
+          return res.status(404).json({ error: 'Not Found', message: 'Report artifact file not found in storage.' });
+        }
+        const [downloaded] = await storageFile.download();
+        buffer = Buffer.isBuffer(downloaded) ? downloaded : Buffer.from(downloaded);
+      } else if (activeStorage && typeof activeStorage.download === 'function') {
         buffer = await activeStorage.download(artifact.storagePath);
       } else {
-        buffer = Buffer.from('PK\x03\x04[MOCK_REPORT_CONTENT]', 'utf-8');
+        return res.status(503).json({
+          error: 'Service Unavailable',
+          message: 'Report artifact storage backend is unavailable.',
+        });
       }
       const ext = artifact.format === 'pptx' ? 'pptx' : 'xlsx';
       const filename = 'EchoNote_' + artifact.reportType + '_' + artifact.occurrenceId + '.' + ext;

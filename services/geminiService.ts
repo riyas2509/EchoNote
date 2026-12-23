@@ -1,13 +1,37 @@
-import { SubscriptionTier, TranscriptSegment, CallSummary, DecisionIntelligenceResult, StrategicAnalysis, UnifiedMeetingIntelligence, SmartRecap } from "../types";
+import { SubscriptionTier, TranscriptSegment, CallSummary, DecisionIntelligenceResult, StrategicAnalysis, UnifiedMeetingIntelligence, SmartRecap, MeetingKeywordIntelligence, KeywordAnalysisStatus, KeywordAnalysisDiagnostic } from "../types";
 import { apiFetch, ApiNetworkError } from "../lib/apiClient";
+import {
+  clearGuestSessionToken,
+  ensureGuestSessionToken,
+  isGuestTranscriptionSession,
+} from "../lib/guestSessionClient";
+
+import {
+  buildTranscribeAudioRequestPayload,
+  resolvePersistedRecordingContext,
+  type TranscribeAudioOptions,
+} from "../lib/manualTranscriptionClient";
+
+export { resolvePersistedRecordingContext, type TranscribeAudioOptions };
 
 export const transcribeAudio = async (
   base64Data: string, 
   mimeType: string, 
   targetLanguage: 'original' | 'english' = 'english',
   fileName?: string,
-  allowDuplicate?: boolean
-): Promise<{ transcript: TranscriptSegment[], qualityScore: number, summary: CallSummary }> => {
+  allowDuplicate?: boolean,
+  options?: TranscribeAudioOptions
+): Promise<{
+  transcript: TranscriptSegment[];
+  qualityScore: number;
+  summary: CallSummary;
+  detectedLanguage?: string;
+  keywordIntelligence?: MeetingKeywordIntelligence;
+  keywordAnalysisStatus?: KeywordAnalysisStatus;
+  keywordAnalysis?: KeywordAnalysisDiagnostic;
+  contentHash?: string;
+  transcriptVersion?: number;
+}> => {
   if (!base64Data || base64Data.trim().length === 0) {
     throw new Error("No audio data provided for transcription.");
   }
@@ -34,14 +58,21 @@ export const transcribeAudio = async (
 
   let processedBase64 = base64Data;
   let processedMimeType = cleanMime === 'audio/x-wav' ? 'audio/wav' : cleanMime;
+  const isGuest = isGuestTranscriptionSession();
+  const guestHeaders: Record<string, string> = {};
+  if (isGuest) {
+    const guestToken = await ensureGuestSessionToken();
+    guestHeaders['x-guest-token'] = guestToken;
+  }
 
   // If MIME is audio/opus or non-standard container, convert to standard WAV via backend
   if (!isDirectSupported || cleanMime === 'audio/opus') {
     console.log(`[GeminiService] Audio format '${mimeType}' requires conversion. Invoking backend converter...`);
     try {
-      const convResponse = await apiFetch('/api/convert-opus', {
+      const convEndpoint = isGuest ? '/api/guest/convert-opus' : '/api/convert-opus';
+      const convResponse = await apiFetch(convEndpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...guestHeaders },
         body: JSON.stringify({ 
           base64Audio: base64Data,
           fileName: fileName || (cleanMime === 'audio/opus' ? 'recording.opus' : 'audio_input'),
@@ -69,22 +100,30 @@ export const transcribeAudio = async (
 
   // Send normalized audio to Gemini Transcription endpoint
   try {
-    const response = await apiFetch('/api/ai/transcribe-audio', {
+    const transcribeEndpoint = isGuest ? '/api/guest/transcribe-audio' : '/api/ai/transcribe-audio';
+    const requestPayload = buildTranscribeAudioRequestPayload({
+      base64Data: processedBase64,
+      mimeType: processedMimeType,
+      targetLanguage,
+      fileName,
+      allowDuplicate,
+      isGuest,
+      options,
+    });
+    const response = await apiFetch(transcribeEndpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        base64Data: processedBase64,
-        mimeType: processedMimeType,
-        targetLanguage,
-        allowDuplicate: Boolean(allowDuplicate)
-      })
+      headers: { 'Content-Type': 'application/json', ...guestHeaders },
+      body: JSON.stringify(requestPayload)
     });
 
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
+      if (isGuest && response.status === 401) {
+        clearGuestSessionToken();
+      }
       const err: any = new Error(errorData.message || errorData.error || 'The audio was processed, but transcription could not be completed. Please try again.');
       err.status = response.status;
-      err.code = errorData.error;
+      err.code = errorData.code || errorData.error;
       throw err;
     }
 
@@ -112,7 +151,10 @@ export const summarizeTranscript = async (transcript: TranscriptSegment[], tier:
 
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
-      throw new Error(errorData.error || 'Transcript summarization failed');
+      const err: any = new Error(errorData.message || errorData.error || 'Transcript summarization failed');
+      err.status = response.status;
+      err.code = errorData.code || errorData.error;
+      throw err;
     }
 
     return await response.json();
@@ -136,7 +178,10 @@ export const synthesizeSpeech = async (text: string, gender: 'male' | 'female'):
 
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
-      throw new Error(errorData.error || 'Speech synthesis failed');
+      const err: any = new Error(errorData.message || errorData.error || 'Speech synthesis failed');
+      err.status = response.status;
+      err.code = errorData.code || errorData.error;
+      throw err;
     }
 
     const { base64Audio } = await response.json();
@@ -216,7 +261,10 @@ export const analyzeStrategically = async (
 
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
-      throw new Error(errorData.error || 'Strategic analysis failed');
+      const err: any = new Error(errorData.message || errorData.error || 'Strategic analysis failed');
+      err.status = response.status;
+      err.code = errorData.code || errorData.error;
+      throw err;
     }
 
     return await response.json();
@@ -253,7 +301,10 @@ export const analyzeDecisionIntelligence = async (
 
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
-      throw new Error(errorData.error || "Decision Intelligence analysis failed");
+      const err: any = new Error(errorData.message || errorData.error || "Decision Intelligence analysis failed");
+      err.status = response.status;
+      err.code = errorData.code || errorData.error;
+      throw err;
     }
 
     return await response.json();
@@ -275,7 +326,10 @@ export const processUnifiedMeetingIntelligence = async (transcript: string, tier
 
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
-      throw new Error(errorData.error || 'Meeting intelligence processing failed');
+      const err: any = new Error(errorData.message || errorData.error || 'Meeting intelligence processing failed');
+      err.status = response.status;
+      err.code = errorData.code || errorData.error;
+      throw err;
     }
 
     return await response.json();
@@ -307,7 +361,10 @@ export const generateSmartRecap = async (
 
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
-      throw new Error(errorData.error || 'AI Smart Recap generation failed');
+      const err: any = new Error(errorData.message || errorData.error || 'AI Smart Recap generation failed');
+      err.status = response.status;
+      err.code = errorData.code || errorData.error;
+      throw err;
     }
 
     const data = await response.json();
@@ -336,6 +393,8 @@ export const detectAndAssignTeamMentions = async (params: {
   createdTasksCount: number;
   updatedTaskIds: string[];
   createdTaskIds?: string[];
+  failedCount?: number;
+  failedItems?: Array<{ taskId?: string; taskTitle: string; reason: string }>;
   message: string;
 }> => {
   try {
@@ -347,7 +406,10 @@ export const detectAndAssignTeamMentions = async (params: {
 
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
-      throw new Error(errorData.error || 'Automated member tagging failed');
+      const err: any = new Error(errorData.message || errorData.error || 'Automated member tagging failed');
+      err.status = response.status;
+      err.code = errorData.code || errorData.error;
+      throw err;
     }
 
     return await response.json();

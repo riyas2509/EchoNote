@@ -3,15 +3,15 @@
 # EchoNote Production Deployment Script Safety Test Suite (Fix B.1 & B.1A)
 # ==============================================================================
 # Tests all security invariants, immutable Docker deployment guardrails, and
-# Secret Manager references for scripts/deploy-cloud-run.sh
+# Secret Manager references for deploy-cloud-run-B1A.sh
 # WITHOUT executing any real deployment or remote cloud commands.
 # ==============================================================================
 
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-DEPLOY_SCRIPT="$WORKSPACE_ROOT/scripts/deploy-cloud-run.sh"
+WORKSPACE_ROOT="$SCRIPT_DIR"
+DEPLOY_SCRIPT="$WORKSPACE_ROOT/deploy-cloud-run-B1A.sh"
 chmod +x "$DEPLOY_SCRIPT"
 
 PASSED_COUNT=0
@@ -19,7 +19,42 @@ FAILED_COUNT=0
 
 # Create sandbox test directory for mock binaries
 TEST_SANDBOX="$(mktemp -d)"
-trap 'rm -rf "$TEST_SANDBOX"' EXIT
+MOCK_HEALTH_PID=""
+cleanup_sandbox() {
+  if [ -n "${MOCK_HEALTH_PID:-}" ]; then
+    kill "$MOCK_HEALTH_PID" 2>/dev/null || true
+  fi
+  rm -rf "$TEST_SANDBOX"
+}
+trap cleanup_sandbox EXIT
+
+# Start local 127.0.0.1 mock candidate server for pre-traffic health & Zoom route checks
+MOCK_PORT_FILE="$TEST_SANDBOX/mock_port"
+node -e '
+  const http = require("http");
+  const fs = require("fs");
+  const server = http.createServer((req, res) => {
+    if (req.method === "GET" && req.url === "/api/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ status: "ok" }));
+    }
+    if (req.method === "POST" && req.url === "/api/webhooks/zoom") {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: "Invalid webhook signature" }));
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  server.listen(0, "127.0.0.1", () => {
+    fs.writeFileSync(process.argv[1], String(server.address().port));
+  });
+' "$MOCK_PORT_FILE" &
+MOCK_HEALTH_PID=$!
+for _ in $(seq 1 30); do
+  if [ -s "$MOCK_PORT_FILE" ]; then break; fi
+  sleep 0.1
+done
+MOCK_CANDIDATE_URL="http://127.0.0.1:$(cat "$MOCK_PORT_FILE")"
 
 MOCK_BIN="$TEST_SANDBOX/bin"
 mkdir -p "$MOCK_BIN"
@@ -146,6 +181,10 @@ if [ "\$1" = "run" ] && [ "\$2" = "services" ] && [ "\$3" = "update" ]; then
 fi
 
 if [ "\$1" = "run" ] && [ "\$2" = "services" ] && [ "\$3" = "describe" ]; then
+  if [[ "\$*" == *"status.traffic[].tag,status.traffic[].url"* ]]; then
+    echo "echonote-candidate,$MOCK_CANDIDATE_URL"
+    exit 0
+  fi
   echo "$mock_revision"
   exit 0
 fi
@@ -153,6 +192,10 @@ fi
 if [ "\$1" = "run" ] && [ "\$2" = "revisions" ] && [ "\$3" = "describe" ]; then
   if [[ "\$*" == *"--format=value(spec.containers[0].image)"* ]]; then
     echo "$mock_image"
+    exit 0
+  fi
+  if [[ "\$*" == *"--format=value(status.url)"* ]]; then
+    echo "$MOCK_CANDIDATE_URL"
     exit 0
   fi
   echo "$mock_ready"
@@ -245,6 +288,7 @@ setup_mock_npm 0 0
 setup_mock_git "a1b2c3d4e5f6"
 setup_mock_docker 0 0
 setup_mock_gcloud "echonote-2509"
+export RAZORPAY_KEY_ID="rzp_live_DummyTestKey123456"
 
 # ----------------------------------------------------------------------------
 # Test A: Correct Target & Validation Success with DRY_RUN=1
@@ -419,8 +463,10 @@ assert_test "Test K1: Update-env succeeds and invokes services update" \
 assert_test "Test K2: Update-env specifies --set-secrets flag" \
   "0" "--set-secrets=" "$EXIT_CODE_UPDATE" "$OUT_UPDATE"
 
-assert_test "Test K3: Update-env contains all 6 Secret Manager mappings" \
-  "0" "GEMINI_API_KEY=echonote-gemini-api-key:latest,RAZORPAY_KEY_SECRET=echonote-razorpay-key-secret:latest,RAZORPAY_WEBHOOK_SECRET=echonote-razorpay-webhook-secret:latest,RESEND_API_KEY=echonote-resend-api-key:latest,PLAYBACK_SECRET=echonote-playback-secret:latest,CRON_SECRET=echonote-cron-secret:latest" \
+EXPECTED_SECRETS_STR="GEMINI_API_KEY=echonote-gemini-api-key:latest,RAZORPAY_KEY_SECRET=echonote-razorpay-key-secret:latest,RAZORPAY_WEBHOOK_SECRET=echonote-razorpay-webhook-secret:latest,RESEND_API_KEY=echonote-resend-api-key:latest,PLAYBACK_SECRET=echonote-playback-secret:latest,CRON_SECRET=echonote-cron-secret:latest,INTEGRATION_ENCRYPTION_KEY=echonote-integration-encryption-key:latest,ZOOM_WEBHOOK_SECRET=echonote-zoom-webhook-secret:latest,REPORT_DOWNLOAD_SECRET=echonote-report-download-secret:latest"
+
+assert_test "Test K3: Update-env contains all 9 Secret Manager mappings" \
+  "0" "$EXPECTED_SECRETS_STR" \
   "$EXIT_CODE_UPDATE" "$OUT_UPDATE"
 
 assert_test "Test K4: Update-env uses --update-env-vars to preserve other non-secret env vars" \
@@ -457,7 +503,7 @@ fi
 # Test L: Static Security & Hardening Invariants
 # ----------------------------------------------------------------------------
 assert_test "Test L1: Summary displays Secret Manager References header" \
-  "0" "Secret Manager References (6 production secrets):" "$EXIT_CODE" "$OUT"
+  "0" "Secret Manager References (9 production secrets):" "$EXIT_CODE" "$OUT"
 
 assert_test "Test L2: Summary lists GEMINI_API_KEY mapping" \
   "0" "GEMINI_API_KEY -> echonote-gemini-api-key:latest" "$EXIT_CODE" "$OUT"
@@ -472,7 +518,7 @@ assert_pattern_absent "Test L5: No Gemini API-key-like values in deploy script" 
   "AIza[0-9A-Za-z_-]{30,}" "$DEPLOY_SCRIPT" "Gemini/Google API key format"
 
 assert_pattern_absent "Test L6: No Resend API-key-like values in deploy script" \
-  "re_[A-Za-z0-9_]{16,}" "$DEPLOY_SCRIPT" "Resend API key format"
+  "(^|[^a-zA-Z0-9_])re_[A-Za-z0-9_]{16,}" "$DEPLOY_SCRIPT" "Resend API key format"
 
 assert_pattern_absent "Test L7: No raw 64-character hex secret tokens in deploy script" \
   "[0-9a-fA-F]{64}" "$DEPLOY_SCRIPT" "Raw 64-character hex secret format"
@@ -528,8 +574,8 @@ assert_test "Fix B.1A Inv 8: Mutable 'latest' tag is strictly rejected" \
   "nonzero" "ERROR: Mutable 'latest' tag is strictly forbidden" "$EXIT_LATEST" "$OUT_LATEST"
 
 # Invariant 9: Secret Manager references remain configured
-assert_test "Fix B.1A Inv 9: All 6 Secret Manager references remain configured in deploy" \
-  "0" "--set-secrets=GEMINI_API_KEY=echonote-gemini-api-key:latest,RAZORPAY_KEY_SECRET=echonote-razorpay-key-secret:latest,RAZORPAY_WEBHOOK_SECRET=echonote-razorpay-webhook-secret:latest,RESEND_API_KEY=echonote-resend-api-key:latest,PLAYBACK_SECRET=echonote-playback-secret:latest,CRON_SECRET=echonote-cron-secret:latest" \
+assert_test "Fix B.1A Inv 9: All 9 Secret Manager references remain configured in deploy" \
+  "0" "--set-secrets=$EXPECTED_SECRETS_STR" \
   "$EXIT_CODE" "$OUT"
 
 # Invariant 10: Docker build is required
@@ -606,6 +652,52 @@ assert_test "Fix B.1A Inv 17a: Succeeded when Ready=True and image digest matche
   "0" "Explicit immutable Docker deployment completed and 100% traffic active" "$EXIT_SUCCESS" "$OUT_SUCCESS"
 assert_test "Fix B.1A Inv 17b: update-traffic is called targeting the verified revision" \
   "0" "MOCK_GCLOUD_UPDATE_TRAFFIC_INVOKED: run services update-traffic echonote --to-revisions=echonote-00010-abc=100" "$EXIT_SUCCESS" "$OUT_SUCCESS"
+
+# ----------------------------------------------------------------------------
+# Test N: Workstream 4 Batch 3 — RAZORPAY_KEY_ID Validation & Safety
+# ----------------------------------------------------------------------------
+echo "----------------------------------------------------------------------"
+echo "Verifying RAZORPAY_KEY_ID Validation & Propagation..."
+echo "----------------------------------------------------------------------"
+
+OUT_RZP_MISSING=$(env -u RAZORPAY_KEY_ID PATH="$MOCK_BIN:$PATH" DRY_RUN=1 "$DEPLOY_SCRIPT" deploy 2>&1)
+EXIT_RZP_MISSING=$?
+assert_test "Test N1: Missing RAZORPAY_KEY_ID is rejected on deploy" \
+  "nonzero" "ERROR: RAZORPAY_KEY_ID is required" "$EXIT_RZP_MISSING" "$OUT_RZP_MISSING"
+
+OUT_RZP_EMPTY=$(RAZORPAY_KEY_ID="" PATH="$MOCK_BIN:$PATH" DRY_RUN=1 "$DEPLOY_SCRIPT" update-env 2>&1)
+EXIT_RZP_EMPTY=$?
+assert_test "Test N2: Empty RAZORPAY_KEY_ID is rejected on update-env" \
+  "nonzero" "ERROR: RAZORPAY_KEY_ID is required" "$EXIT_RZP_EMPTY" "$OUT_RZP_EMPTY"
+
+OUT_RZP_TEST=$(RAZORPAY_KEY_ID="rzp_test_DummyTestKey123" PATH="$MOCK_BIN:$PATH" DRY_RUN=1 "$DEPLOY_SCRIPT" deploy 2>&1)
+EXIT_RZP_TEST=$?
+assert_test "Test N3: Test-mode rzp_test_... is rejected" \
+  "nonzero" "ERROR: Invalid RAZORPAY_KEY_ID format" "$EXIT_RZP_TEST" "$OUT_RZP_TEST"
+
+OUT_RZP_BAD=$(RAZORPAY_KEY_ID="bad_key_123" PATH="$MOCK_BIN:$PATH" DRY_RUN=1 "$DEPLOY_SCRIPT" deploy 2>&1)
+EXIT_RZP_BAD=$?
+assert_test "Test N4: Malformed RAZORPAY_KEY_ID is rejected" \
+  "nonzero" "ERROR: Invalid RAZORPAY_KEY_ID format" "$EXIT_RZP_BAD" "$OUT_RZP_BAD"
+
+assert_test "Test N5: Valid rzp_live_... is accepted and passed in --update-env-vars on deploy" \
+  "0" "RAZORPAY_KEY_ID=rzp_live_DummyTestKey123456" "$EXIT_SUCCESS" "$OUT_SUCCESS"
+
+assert_test "Test N6: Valid rzp_live_... is passed in --update-env-vars on update-env" \
+  "0" "RAZORPAY_KEY_ID=rzp_live_DummyTestKey123456" "$EXIT_CODE_UPDATE" "$OUT_UPDATE"
+
+SET_SECRETS_PART="$(echo "$OUT_SUCCESS" | grep -o -- '--set-secrets=[^ ]*' || true)"
+assert_absent "Test N7: RAZORPAY_KEY_ID never appears in --set-secrets" \
+  "RAZORPAY_KEY_ID" "$SET_SECRETS_PART"
+
+OUT_DRY_KEY=$(PATH="$MOCK_BIN:$PATH" DRY_RUN=1 "$DEPLOY_SCRIPT" deploy 2>&1)
+EXIT_DRY_KEY=$?
+assert_test "Test N8: DRY_RUN=1 prints VALID status without exposing key ID value" \
+  "0" "Razorpay Key ID:             VALID" "$EXIT_DRY_KEY" "$OUT_DRY_KEY"
+assert_absent "Test N9: Key ID value is never printed in deployment summary" \
+  "rzp_live_DummyTestKey123456" "$OUT_DRY_KEY"
+assert_absent "Test N10: DRY_RUN=1 invokes no remote gcloud deploy" \
+  "MOCK_GCLOUD_DEPLOY_INVOKED" "$OUT_DRY_KEY"
 
 # ----------------------------------------------------------------------------
 # Summary

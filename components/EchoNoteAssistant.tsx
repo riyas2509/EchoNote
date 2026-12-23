@@ -27,11 +27,32 @@ interface AssistantActions {
 interface EchoNoteAssistantProps {
   context: AssistantContext;
   actions: AssistantActions;
+  isPlayerActive?: boolean;
 }
 
-const EchoNoteAssistant: React.FC<EchoNoteAssistantProps> = ({ context, actions }) => {
+const EchoNoteAssistant: React.FC<EchoNoteAssistantProps> = ({ context, actions, isPlayerActive = false }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [isMinimized, setIsMinimized] = useState(false);
+  const [isShortViewport, setIsShortViewport] = useState(false);
+
+  // Viewport height listener for dynamic compact fallback
+  // At H < 420px with isPlayerActive, the expanded panel cannot fit inside the viewport alongside player and FAB.
+  useEffect(() => {
+    const checkViewportHeight = () => {
+      const height = window.innerHeight || document.documentElement.clientHeight || 0;
+      setIsShortViewport(height > 0 && height < 420);
+    };
+
+    checkViewportHeight();
+    window.addEventListener('resize', checkViewportHeight);
+    return () => window.removeEventListener('resize', checkViewportHeight);
+  }, []);
+
+  // When viewport is too short (< 420px) AND player is active, force effective minimization
+  // so the panel renders its accessible compact header bar without pushing outside the viewport.
+  // The user's explicit `isMinimized` preference is preserved when returning to taller viewports.
+  const effectiveMinimized = isMinimized || (isShortViewport && isPlayerActive);
+
   const [message, setMessage] = useState('');
   const [isTyping, setIsTyping] = useState(false);
   const [chatHistory, setChatHistory] = useState<{role: 'user' | 'assistant', text: string, timestamp: number}[]>([
@@ -127,8 +148,43 @@ const EchoNoteAssistant: React.FC<EchoNoteAssistantProps> = ({ context, actions 
     { label: 'Add to Project', icon: Layout, action: () => handleSendMessage(undefined, 'Add this to a project') },
   ];
 
+  // Responsive & safe-area aware bottom positioning offsets:
+  // Compact arrangement (viewport height < 420px AND player active):
+  // Anchor at 200px (12.5rem) + safe-area.
+  // 64px offset + 128px player = 192px player top edge.
+  // 200px bottom anchor provides exactly 8px clearance above the player top (200 - 192 = 8px).
+  // Standard active mobile (H >= 420px): 13rem (208px) + safe-area (16px clearance).
+  // Inactive mobile: 5rem (80px) + safe-area (20px clearance over 60px mobile nav).
+  // Desktop active: 5.5rem (88px) + safe-area (16px clearance over 72px player bar).
+  // Desktop inactive: 1.5rem (24px).
+  const isCompactActiveLayout = isShortViewport && isPlayerActive;
+
+  const containerPositionClass = isCompactActiveLayout
+    ? "bottom-[calc(12.5rem+env(safe-area-inset-bottom,0px))] md:bottom-[calc(5.5rem+env(safe-area-inset-bottom,0px))] right-2 md:right-6"
+    : isPlayerActive
+      ? "bottom-[calc(13rem+env(safe-area-inset-bottom,0px))] md:bottom-[calc(5.5rem+env(safe-area-inset-bottom,0px))] right-4 md:right-6"
+      : "bottom-[calc(5rem+env(safe-area-inset-bottom,0px))] md:bottom-6 right-4 md:right-6";
+
+  // Dynamic viewport-aware height constraint calculation
+  // Desktop: reserve 160px (10rem) for player (72px) / header margins
+  // Mobile inactive: reserve 160px (10rem) for bottom-nav (60px) + FAB (56px) + margin (16px) + top buffer (28px)
+  // Mobile active: reserve 288px (18rem) for player & nav (192px) + FAB (56px) + margin (16px) + top buffer (24px)
+  const expandedMaxHeightClass = isPlayerActive
+    ? "max-h-[calc(100dvh-18rem-env(safe-area-inset-bottom,0px))] md:max-h-[calc(100dvh-10rem)]"
+    : "max-h-[calc(100dvh-10rem-env(safe-area-inset-bottom,0px))] md:max-h-[calc(100dvh-8rem)]";
+
+  const targetHeight = effectiveMinimized
+    ? (isCompactActiveLayout ? '56px' : '64px')
+    : isPlayerActive
+      ? 'min(460px, calc(100dvh - 18rem - env(safe-area-inset-bottom, 0px)))'
+      : 'min(500px, calc(100dvh - 10rem - env(safe-area-inset-bottom, 0px)))';
+
+  const panelMarginBottomClass = isCompactActiveLayout ? "mb-2" : "mb-4";
+  const fabDimensionClass = isCompactActiveLayout ? "w-12 h-12" : "w-14 h-14";
+  const headerPaddingClass = isCompactActiveLayout ? "p-2.5" : "p-4";
+
   return (
-    <div className="fixed bottom-6 right-6 z-[100] flex flex-col items-end">
+    <div className={`fixed ${containerPositionClass} z-[105] flex flex-col items-end transition-all duration-300 ease-in-out`}>
       <AnimatePresence>
         {isOpen && (
           <motion.div
@@ -137,39 +193,44 @@ const EchoNoteAssistant: React.FC<EchoNoteAssistantProps> = ({ context, actions 
               opacity: 1, 
               scale: 1, 
               y: 0,
-              height: isMinimized ? '64px' : '500px'
+              height: targetHeight
             }}
             exit={{ opacity: 0, scale: 0.9, y: 20 }}
-            className="mb-4 w-[380px] bg-white rounded-2xl shadow-[0_20px_50px_rgba(0,0,0,0.15)] border border-brand-divider/20 overflow-hidden flex flex-col"
+            className={`${panelMarginBottomClass} w-[calc(100vw-2rem)] max-w-[380px] ${expandedMaxHeightClass} min-h-[56px] bg-white rounded-2xl shadow-[0_20px_50px_rgba(0,0,0,0.15)] border border-brand-divider/20 overflow-hidden flex flex-col`}
           >
             {/* Header */}
-            <div className="bg-brand-primary p-4 flex items-center justify-between text-white">
-              <div className="flex items-center space-x-3">
-                <div className="w-8 h-8 rounded-full bg-brand-accent flex items-center justify-center text-brand-primary">
-                  <Sparkles size={18} />
+            <div className={`bg-brand-primary ${headerPaddingClass} flex items-center justify-between text-white shrink-0`}>
+              <div className="flex items-center space-x-2.5">
+                <div className={`${isCompactActiveLayout ? 'w-7 h-7' : 'w-8 h-8'} rounded-full bg-brand-accent flex items-center justify-center text-brand-primary shrink-0`}>
+                  <Sparkles size={isCompactActiveLayout ? 15 : 18} />
                 </div>
-                <div>
-                  <h3 className="text-sm font-bold">EchoNote Assistant</h3>
-                  {!isMinimized && <p className="text-[10px] text-white/60">Action-driven AI Intelligence</p>}
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold truncate">EchoNote Assistant</h3>
+                  {!effectiveMinimized && <p className="text-[10px] text-white/60">Action-driven AI Intelligence</p>}
+                  {effectiveMinimized && isShortViewport && isPlayerActive && (
+                    <p className="text-[9px] text-brand-accent font-medium truncate">Compact mode (active playback)</p>
+                  )}
                 </div>
               </div>
-              <div className="flex items-center space-x-2">
+              <div className="flex items-center space-x-1.5 shrink-0">
                 <button 
-                  onClick={() => setIsMinimized(!isMinimized)}
+                  onClick={() => setIsMinimized(!effectiveMinimized)}
                   className="p-1 hover:bg-white/10 rounded-lg transition-colors"
+                  title={effectiveMinimized ? "Expand Assistant" : "Minimize Assistant"}
                 >
-                  {isMinimized ? <Maximize2 size={16} /> : <Minus size={16} />}
+                  {effectiveMinimized ? <Maximize2 size={16} /> : <Minus size={16} />}
                 </button>
                 <button 
                   onClick={() => setIsOpen(false)}
                   className="p-1 hover:bg-white/10 rounded-lg transition-colors"
+                  title="Close Assistant"
                 >
                   <X size={16} />
                 </button>
               </div>
             </div>
 
-            {!isMinimized && (
+            {!effectiveMinimized && (
               <>
                 {/* Chat Area */}
                 <div 
@@ -250,11 +311,11 @@ const EchoNoteAssistant: React.FC<EchoNoteAssistantProps> = ({ context, actions 
         whileHover={{ scale: 1.05 }}
         whileTap={{ scale: 0.95 }}
         onClick={() => setIsOpen(!isOpen)}
-        className={`w-14 h-14 rounded-full flex items-center justify-center shadow-2xl transition-all duration-300 ${
+        className={`${fabDimensionClass} rounded-full flex items-center justify-center shadow-2xl transition-all duration-300 ${
           isOpen ? 'bg-white text-brand-primary rotate-90' : 'bg-brand-primary text-white'
         }`}
       >
-        {isOpen ? <X size={24} /> : <Sparkles size={24} />}
+        {isOpen ? <X size={isCompactActiveLayout ? 20 : 24} /> : <Sparkles size={isCompactActiveLayout ? 20 : 24} />}
       </motion.button>
     </div>
   );

@@ -30,15 +30,15 @@ export const DuplicateAudioModal: React.FC<DuplicateAudioModalProps> = ({
   const isQueue = sourceContext === 'queue_pending' || sourceContext === 'queue_processing' || sourceContext === 'batch_selection';
 
   return (
-    <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[250] flex items-center justify-center p-4 animate-in fade-in duration-200">
+    <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[250] flex items-center justify-center p-4 sm:p-6 animate-in fade-in duration-200">
       <div 
-        className="bg-white rounded-2xl max-w-lg w-full p-6 md:p-8 space-y-6 shadow-2xl border border-slate-200/80 animate-in zoom-in-95 duration-200"
+        className="bg-white rounded-2xl max-w-lg w-full max-h-[85vh] flex flex-col p-6 sm:p-8 space-y-6 shadow-2xl border border-slate-200/80 animate-in zoom-in-95 duration-200"
         role="dialog"
         aria-labelledby="duplicate-audio-title"
         aria-modal="true"
       >
         {/* Header */}
-        <div className="flex items-start justify-between">
+        <div className="flex items-start justify-between shrink-0">
           <div className="flex items-center space-x-3">
             <div className={`w-12 h-12 rounded-xl flex items-center justify-center ${
               isExact ? 'bg-amber-50 text-amber-600 border border-amber-200' : 'bg-blue-50 text-blue-600 border border-blue-200'
@@ -66,7 +66,7 @@ export const DuplicateAudioModal: React.FC<DuplicateAudioModalProps> = ({
         </div>
 
         {/* Content Body */}
-        <div className="space-y-4">
+        <div className="space-y-4 overflow-y-auto custom-scrollbar flex-1 pr-1">
           <p className="text-sm text-slate-600 leading-relaxed">
             {isExact ? (
               isQueue ? (
@@ -119,7 +119,7 @@ export const DuplicateAudioModal: React.FC<DuplicateAudioModalProps> = ({
         </div>
 
         {/* Action Buttons */}
-        <div className="flex flex-col sm:flex-row items-center justify-end gap-2.5 pt-2">
+        <div className="flex flex-col sm:flex-row items-center justify-end gap-2.5 pt-3 border-t border-slate-100 shrink-0">
           <button
             type="button"
             onClick={onCancel}

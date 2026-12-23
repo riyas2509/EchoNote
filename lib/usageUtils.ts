@@ -1,5 +1,5 @@
 
-import { UserProfile, UsageStats } from '../types';
+import { AuthStatus, UserProfile, UsageStats } from '../types';
 import { PLAN_FEATURES } from '../config/planConfig';
 
 export interface CalculatedUsage {
@@ -266,4 +266,33 @@ export function getNextResetDate(billingStartDateRaw: string | undefined): strin
   }
   
   return nextReset.toLocaleDateString();
+}
+
+/**
+ * Determines whether the frontend should apply a client-side guest transcription
+ * usage increment. Authenticated users are billed authoritatively on the backend
+ * via `executeMeteredTranscription` -> `settleQuota`, so client-side increments
+ * must never run for authenticated sessions.
+ */
+export function shouldIncrementClientTranscriptionUsage(params: {
+  authStatus: AuthStatus;
+  hasUser?: boolean;
+  hasUserProfile?: boolean;
+}): boolean {
+  if (params.authStatus === AuthStatus.LOGGED_IN) return false;
+  if (params.hasUser || params.hasUserProfile) return false;
+  return params.authStatus === AuthStatus.GUEST;
+}
+
+/**
+ * Applies a positive transcription-minute increment to guest UsageStats without
+ * touching authenticated or non-guest state.
+ */
+export function applyGuestTranscriptionUsage(prev: UsageStats, minutes: number): UsageStats {
+  if (!Number.isFinite(minutes) || minutes <= 0) return prev;
+  if (prev.plan !== 'guest' && prev.mode !== 'guest') return prev;
+  return {
+    ...prev,
+    usedMinutes: prev.usedMinutes + minutes,
+  };
 }

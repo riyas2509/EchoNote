@@ -176,9 +176,9 @@ async function runTestSuite() {
   console.log("--- 1. Small Project Report (Under Limits) ---");
 
   // Seed 5 tasks and 2 recordings
-  db.store["projectTasks"] = {};
+  db.store["tasks"] = {};
   for (let i = 1; i <= 5; i++) {
-    db.store["projectTasks"][`task_${i}`] = {
+    db.store["tasks"][`task_${i}`] = {
       projectId: "proj_small",
       title: `Task ${i}`,
       status: i === 1 ? "completed" : "in_progress",
@@ -234,7 +234,7 @@ async function runTestSuite() {
   // Seed 650 tasks in proj_large (exceeding MAX_TASKS_PER_REPORT = 500)
   for (let i = 1; i <= 650; i++) {
     const padId = String(i).padStart(4, '0');
-    db.store["projectTasks"][`task_large_${padId}`] = {
+    db.store["tasks"][`task_large_${padId}`] = {
       projectId: "proj_large",
       title: `High-Scale Task ${i}`,
       status: i % 2 === 0 ? "completed" : "pending",

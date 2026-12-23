@@ -54,7 +54,9 @@ import {
   UserX,
   RotateCcw,
   ArrowRightLeft,
-  Loader2
+  Loader2,
+  ChevronRight,
+  ChevronLeft
 } from 'lucide-react';
 import { 
   db, 
@@ -82,9 +84,11 @@ import {
   OrgRole,
   OrgIdentityMapping,
   OrgJitSettings,
-  normalizeOrgRole
+  normalizeOrgRole,
+  resolveIsPlatformAdmin
 } from '../types';
 import { logAction } from '../services/auditService';
+import { useFirebase } from './FirebaseProvider';
 import { 
   ResponsiveContainer, 
   BarChart, 
@@ -106,6 +110,7 @@ import { IdentityMappingSettings } from './IdentityMappingSettings';
 import { EnterpriseSecurityHealth } from './EnterpriseSecurityHealth';
 import { 
   apiFetch,
+  safeApiJson,
   cancelOrgInvitation,
   assignMemberDepartment,
   deactivateMember,
@@ -147,11 +152,266 @@ export interface OrgInvitation {
   }>;
 }
 
-interface OrganizationDashboardProps {
+export interface OrganizationDashboardProps {
   projects: Project[];
   userProfile: UserProfile | undefined;
   addNotification: (notif: any) => void;
   userOrgRole: OrgRole;
+}
+
+export type OrgDashboardTab = 
+  | 'overview' 
+  | 'analytics' 
+  | 'departments' 
+  | 'members' 
+  | 'invitations' 
+  | 'projects' 
+  | 'roles' 
+  | 'security' 
+  | 'billing' 
+  | 'settings' 
+  | 'integrations';
+
+export type OrgSecondaryGroup = 
+  | 'overview' 
+  | 'people' 
+  | 'work' 
+  | 'governance' 
+  | 'business' 
+  | 'integrations';
+
+export interface OrgNavigationItem {
+  id: OrgDashboardTab;
+  label: string;
+  icon: string;
+  ariaLabel: string;
+  badge?: string | number;
+}
+
+export interface OrgGroupConfig {
+  key: OrgSecondaryGroup;
+  title: string;
+  icon: string;
+  defaultTab: OrgDashboardTab;
+  subtabs: OrgNavigationItem[];
+}
+
+export function getOrgGroupFromTab(tab: OrgDashboardTab): OrgSecondaryGroup {
+  switch (tab) {
+    case 'overview':
+      return 'overview';
+    case 'departments':
+    case 'members':
+    case 'invitations':
+    case 'roles':
+      return 'people';
+    case 'projects':
+      return 'work';
+    case 'security':
+    case 'settings':
+      return 'governance';
+    case 'billing':
+    case 'analytics':
+      return 'business';
+    case 'integrations':
+      return 'integrations';
+    default:
+      return 'overview';
+  }
+}
+
+export function getOrgNavigationGroups(): OrgGroupConfig[] {
+  return [
+    {
+      key: 'overview',
+      title: 'Overview',
+      icon: 'BarChart3',
+      defaultTab: 'overview',
+      subtabs: [
+        {
+          id: 'overview',
+          label: 'Overview',
+          icon: 'BarChart3',
+          ariaLabel: 'View Organization Overview'
+        }
+      ]
+    },
+    {
+      key: 'people',
+      title: 'People',
+      icon: 'Users',
+      defaultTab: 'members',
+      subtabs: [
+        {
+          id: 'members',
+          label: 'Members',
+          icon: 'Users',
+          ariaLabel: 'Manage Organization Members'
+        },
+        {
+          id: 'invitations',
+          label: 'Invitations',
+          icon: 'Mail',
+          ariaLabel: 'Manage Pending Invitations'
+        },
+        {
+          id: 'departments',
+          label: 'Departments',
+          icon: 'Layers',
+          ariaLabel: 'Manage Organization Departments'
+        },
+        {
+          id: 'roles',
+          label: 'Roles Matrix',
+          icon: 'Shield',
+          ariaLabel: 'Inspect Role Permissions Matrix'
+        }
+      ]
+    },
+    {
+      key: 'work',
+      title: 'Work',
+      icon: 'Briefcase',
+      defaultTab: 'projects',
+      subtabs: [
+        {
+          id: 'projects',
+          label: 'Projects',
+          icon: 'Briefcase',
+          ariaLabel: 'View Organization Projects'
+        }
+      ]
+    },
+    {
+      key: 'governance',
+      title: 'Governance',
+      icon: 'ShieldCheck',
+      defaultTab: 'security',
+      subtabs: [
+        {
+          id: 'security',
+          label: 'Security Center',
+          icon: 'ShieldCheck',
+          ariaLabel: 'Inspect Security Center, SAML SSO, and SCIM'
+        },
+        {
+          id: 'settings',
+          label: 'Settings',
+          icon: 'Settings',
+          ariaLabel: 'Manage Organization Settings'
+        }
+      ]
+    },
+    {
+      key: 'business',
+      title: 'Business',
+      icon: 'CreditCard',
+      defaultTab: 'billing',
+      subtabs: [
+        {
+          id: 'billing',
+          label: 'Billing',
+          icon: 'CreditCard',
+          ariaLabel: 'Manage Subscription & Invoices'
+        },
+        {
+          id: 'analytics',
+          label: 'Analytics',
+          icon: 'TrendingUp',
+          ariaLabel: 'Inspect Enterprise PMF & Usage Analytics'
+        }
+      ]
+    },
+    {
+      key: 'integrations',
+      title: 'Integrations',
+      icon: 'Globe',
+      defaultTab: 'integrations',
+      subtabs: [
+        {
+          id: 'integrations',
+          label: 'Integrations',
+          icon: 'Globe',
+          ariaLabel: 'Manage Enterprise Integrations'
+        }
+      ]
+    }
+  ];
+}
+
+export interface OrgSubcollectionAccess {
+  canListDepartments: boolean;
+  canListOrgMembers: boolean;
+  canListOrgInvitations: boolean;
+  canReadMonthlyTrends: boolean;
+  canReadAuditLogs: boolean;
+  canReadIdentityMappings: boolean;
+}
+
+export function resolveOrgSubcollectionAccess(params: {
+  orgId: string;
+  ownerUid: string;
+  userEmail: string;
+  emailVerified: boolean;
+  orgData?: { ownerId?: string; ownerEmail?: string } | null;
+  effectiveOrgRole?: string | null;
+  memberStatus?: string | null;
+  customClaims?: Record<string, any> | null;
+  profileRole?: string | null;
+  profileAccountStatus?: string | null;
+  profileDisabled?: boolean | null;
+}): OrgSubcollectionAccess {
+  const {
+    orgId,
+    ownerUid,
+    userEmail,
+    emailVerified,
+    orgData,
+    effectiveOrgRole,
+    memberStatus,
+    customClaims,
+    profileRole,
+    profileAccountStatus,
+    profileDisabled,
+  } = params;
+
+  // Mirrors firestore.rules isAdmin(): verified email + authoritative users/{uid} admin doc (active, not disabled)
+  const isVerifiedPlatformAdmin = resolveIsPlatformAdmin({
+    emailVerified,
+    profile: {
+      role: profileRole,
+      accountStatus: profileAccountStatus,
+      disabled: profileDisabled,
+    },
+  });
+  const hasOrgClaim = Boolean(customClaims?.orgId && customClaims.orgId === orgId);
+  const isOwnerByUid = Boolean(orgData?.ownerId && orgData.ownerId === ownerUid);
+  const isVerifiedOrgOwner = Boolean(
+    emailVerified &&
+      userEmail &&
+      orgData?.ownerEmail &&
+      orgData.ownerEmail.toLowerCase() === userEmail.toLowerCase()
+  );
+  // Mirrors firestore.rules isOrgAdminDirect(): requires active membership with admin role, or org ownership
+  const rawRole = String(effectiveOrgRole || '').toLowerCase();
+  const isActiveOrgAdminMember = Boolean(
+    memberStatus === 'active' &&
+      ['owner', 'org_admin', 'admin', 'super_admin'].includes(rawRole)
+  );
+  const isOrgAdminRole =
+    isVerifiedPlatformAdmin ||
+    isOwnerByUid ||
+    isVerifiedOrgOwner ||
+    isActiveOrgAdminMember;
+
+  return {
+    canListDepartments: isVerifiedPlatformAdmin || hasOrgClaim || isVerifiedOrgOwner,
+    canListOrgMembers: isVerifiedPlatformAdmin || hasOrgClaim,
+    canListOrgInvitations: isVerifiedPlatformAdmin || hasOrgClaim,
+    canReadMonthlyTrends: isOrgAdminRole,
+    canReadAuditLogs: isOrgAdminRole,
+    canReadIdentityMappings: isOrgAdminRole,
+  };
 }
 
 export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
@@ -160,11 +420,95 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   addNotification,
   userOrgRole
 }) => {
+  const { customClaims, profile } = useFirebase();
   const isAdmin = userOrgRole === 'owner' || userOrgRole === 'org_admin';
   const isOwner = userOrgRole === 'owner';
 
   // Navigation Tabs for Organization Management System
-  const [activeTab, setActiveTab] = useState<'overview' | 'analytics' | 'departments' | 'members' | 'invitations' | 'projects' | 'roles' | 'security' | 'billing' | 'settings' | 'integrations'>('overview');
+  const [activeTab, setActiveTab] = useState<OrgDashboardTab>('overview');
+
+  // Retain last active subtab across multi-tab groups
+  const [lastPeopleTab, setLastPeopleTab] = useState<'members' | 'invitations' | 'departments' | 'roles'>('members');
+  const [lastGovernanceTab, setLastGovernanceTab] = useState<'security' | 'settings'>('security');
+  const [lastBusinessTab, setLastBusinessTab] = useState<'billing' | 'analytics'>('billing');
+
+  useEffect(() => {
+    if (activeTab === 'members' || activeTab === 'invitations' || activeTab === 'departments' || activeTab === 'roles') {
+      setLastPeopleTab(activeTab);
+    } else if (activeTab === 'security' || activeTab === 'settings') {
+      setLastGovernanceTab(activeTab);
+    } else if (activeTab === 'billing' || activeTab === 'analytics') {
+      setLastBusinessTab(activeTab);
+    }
+  }, [activeTab]);
+
+  const currentGroup = getOrgGroupFromTab(activeTab);
+
+  const handleSelectGroup = (groupKey: OrgSecondaryGroup) => {
+    switch (groupKey) {
+      case 'overview':
+        setActiveTab('overview');
+        break;
+      case 'people':
+        setActiveTab(lastPeopleTab);
+        break;
+      case 'work':
+        setActiveTab('projects');
+        break;
+      case 'governance':
+        setActiveTab(lastGovernanceTab);
+        break;
+      case 'business':
+        setActiveTab(lastBusinessTab);
+        break;
+      case 'integrations':
+        setActiveTab('integrations');
+        break;
+      default:
+        setActiveTab('overview');
+    }
+    setMemberPage(1);
+  };
+
+  // Horizontal Overflow Affordance Detection for Organization Navigation
+  const orgNavRef = React.useRef<HTMLElement | null>(null);
+  const [canScrollOrgNavLeft, setCanScrollOrgNavLeft] = useState(false);
+  const [canScrollOrgNavRight, setCanScrollOrgNavRight] = useState(false);
+
+  const updateOrgNavOverflow = () => {
+    const el = orgNavRef.current;
+    if (!el) return;
+    const hasOverflow = el.scrollWidth > el.clientWidth + 2;
+    const atLeft = el.scrollLeft <= 2;
+    const atRight = el.scrollLeft >= el.scrollWidth - el.clientWidth - 2;
+    setCanScrollOrgNavLeft(hasOverflow && !atLeft);
+    setCanScrollOrgNavRight(hasOverflow && !atRight);
+  };
+
+  useEffect(() => {
+    updateOrgNavOverflow();
+    const el = orgNavRef.current;
+    if (!el) return;
+
+    el.addEventListener('scroll', updateOrgNavOverflow, { passive: true });
+    window.addEventListener('resize', updateOrgNavOverflow);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => updateOrgNavOverflow());
+      ro.observe(el);
+    }
+
+    return () => {
+      el.removeEventListener('scroll', updateOrgNavOverflow);
+      window.removeEventListener('resize', updateOrgNavOverflow);
+      if (ro) ro.disconnect();
+    };
+  }, []);
+
+  useEffect(() => {
+    updateOrgNavOverflow();
+  }, [currentGroup]);
 
   // Firestore Collections & UI States
   const [organization, setOrganization] = useState<Organization & {
@@ -282,8 +626,8 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   const [filterAction, setFilterAction] = useState<string>('all');
   const [filterProject, setFilterProject] = useState<string>('all');
 
-  // Interactive local states for API keys
-  const [apiKeys, setApiKeys] = useState<Array<{id: string, label: string, key: string, role: string, status: 'active' | 'revoked', createdAt: string}>>([]);
+  // Interactive local states for API keys (safe metadata only; secrets never stored in client state from Firestore)
+  const [apiKeys, setApiKeys] = useState<Array<{id: string, label: string, last4?: string, keyPreview?: string, role: string, status: 'active' | 'revoked', createdAt: string}>>([]);
   const [newKeyLabel, setNewKeyLabel] = useState('');
   const [newKeyRole, setNewKeyRole] = useState('Admin');
   const [generatedKeyResult, setGeneratedKeyResult] = useState<string | null>(null);
@@ -295,11 +639,37 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
 
   const [subcollectionAuditLogs, setSubcollectionAuditLogs] = useState<any[]>([]);
 
+  // Load safe API key metadata from authenticated backend endpoint (never plaintext secrets)
+  useEffect(() => {
+    if (!organization?.id || !isAdmin || !auth?.currentUser) {
+      setApiKeys([]);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await apiFetch(`/api/organizations/${encodeURIComponent(organization.id)}/api-keys`, {
+          method: 'GET'
+        });
+        const data = await safeApiJson<{ success: boolean; apiKeys?: any[] }>(res);
+        if (!cancelled && Array.isArray(data.apiKeys)) {
+          setApiKeys(data.apiKeys);
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          console.warn("⚠️ Failed to load organization API key metadata:", err?.message || 'Unknown error');
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [organization?.id, isAdmin]);
+
   // Load Organization & Sub-collections in real-time
   useEffect(() => {
-    if (!userProfile?.email) return;
-
-    if (!auth?.currentUser) {
+    const currentUser = auth?.currentUser;
+    if (!currentUser) {
       // Unauthenticated / Guest Mode: clean state without mock data
       setOrganization(null);
       setDepartments([]);
@@ -311,72 +681,174 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
       return;
     }
 
+    const ownerUid = userProfile?.uid || currentUser.uid;
+    const userEmail = userProfile?.email || currentUser.email || '';
+    const isEmailVerified = Boolean(currentUser.emailVerified);
+    const canQueryByEmail = Boolean(isEmailVerified && userEmail);
+
     setLoading(true);
+    let isDisposed = false;
+    let requestSeq = 0;
+    let activeOrgKey: string | null = null;
+    let unsubOrgDoc: (() => void) | null = null;
     let unsubSubcollections: (() => void) | null = null;
 
-    // Query organization where current user is the owner
+    const ensureSubcollections = (
+      orgId: string,
+      orgData: any,
+      effectiveRole: string | null | undefined,
+      memberStatus: string | null | undefined
+    ) => {
+      if (isDisposed) return;
+      const access = resolveOrgSubcollectionAccess({
+        orgId,
+        ownerUid,
+        userEmail,
+        emailVerified: isEmailVerified,
+        orgData,
+        effectiveOrgRole: effectiveRole,
+        memberStatus,
+        customClaims,
+        profileRole: profile?.role,
+        profileAccountStatus: (profile as any)?.accountStatus,
+        profileDisabled: (profile as any)?.disabled,
+      });
+      const nextKey = JSON.stringify({ orgId, access });
+      if (activeOrgKey === nextKey && unsubSubcollections) return;
+      if (unsubSubcollections) {
+        unsubSubcollections();
+        unsubSubcollections = null;
+      }
+      activeOrgKey = nextKey;
+      unsubSubcollections = setupSubcollectionListeners(orgId, access, () => isDisposed);
+    };
+
+    // Query organization where current user is the owner by uid (always permitted by firestore.rules)
     const ownerOrgQuery = query(
       collection(db, 'organizations'),
-      where('ownerEmail', '==', userProfile.email)
+      where('ownerId', '==', ownerUid)
     );
 
     const unsubscribe = onSnapshot(ownerOrgQuery, async (ownerSnap) => {
-      if (!ownerSnap.empty) {
-        // Current user is the owner of this organization
-        const orgDoc = ownerSnap.docs[0];
+      if (isDisposed) return;
+      const seq = ++requestSeq;
+
+      const applyOwnedOrgDoc = (orgDoc: any) => {
+        if (unsubOrgDoc) {
+          unsubOrgDoc();
+          unsubOrgDoc = null;
+        }
         const orgData = { id: orgDoc.id, ...orgDoc.data() };
         setOrganization(orgData as any);
         initSettingsForm(orgData);
-        if (unsubSubcollections) unsubSubcollections();
-        unsubSubcollections = setupSubcollectionListeners(orgDoc.id);
+        ensureSubcollections(orgDoc.id, orgData, 'owner', 'active');
         setLoading(false);
-      } else {
-        // Fallback: Check if the user is a registered member of any organization
-        const memberQuery = query(
-          collection(db, 'orgMembers'),
-          where('email', '==', userProfile.email)
-        );
+      };
 
-        const memberDocs = await getDocs(memberQuery);
-        if (!memberDocs.empty) {
-          const memberData = memberDocs.docs[0].data() as OrgMember;
-          const orgDocRef = doc(db, 'organizations', memberData.orgId);
-          
-          const unsubOrg = onSnapshot(orgDocRef, (orgDoc) => {
-            if (orgDoc.exists()) {
-              const orgData = { id: orgDoc.id, ...orgDoc.data() };
-              setOrganization(orgData as any);
-              initSettingsForm(orgData);
-              if (unsubSubcollections) unsubSubcollections();
-              unsubSubcollections = setupSubcollectionListeners(orgDoc.id);
-            } else {
-              setOrganization(null);
+      if (!ownerSnap.empty) {
+        applyOwnedOrgDoc(ownerSnap.docs[0]);
+      } else {
+        try {
+          // Optional email-based owner fallback only when emailVerified is true (firestore.rules requirement)
+          if (canQueryByEmail) {
+            const ownerByEmailSnap = await getDocs(
+              query(collection(db, 'organizations'), where('ownerEmail', '==', userEmail))
+            );
+            if (isDisposed || seq !== requestSeq) return;
+            if (!ownerByEmailSnap.empty) {
+              applyOwnedOrgDoc(ownerByEmailSnap.docs[0]);
+              return;
             }
+          }
+
+          // Fallback: Check if the user is a registered member by userId (always permitted by firestore.rules)
+          let memberDocs = await getDocs(
+            query(collection(db, 'orgMembers'), where('userId', '==', ownerUid))
+          );
+          if (isDisposed || seq !== requestSeq) return;
+
+          if (memberDocs.empty && canQueryByEmail) {
+            memberDocs = await getDocs(
+              query(collection(db, 'orgMembers'), where('email', '==', userEmail))
+            );
+            if (isDisposed || seq !== requestSeq) return;
+          }
+
+          if (!memberDocs.empty) {
+            const memberData = memberDocs.docs[0].data() as OrgMember;
+            if (unsubOrgDoc) {
+              unsubOrgDoc();
+              unsubOrgDoc = null;
+            }
+            const orgDocRef = doc(db, 'organizations', memberData.orgId);
+
+            unsubOrgDoc = onSnapshot(orgDocRef, (orgDoc) => {
+              if (isDisposed || seq !== requestSeq) return;
+              if (orgDoc.exists()) {
+                const orgData = { id: orgDoc.id, ...orgDoc.data() };
+                setOrganization(orgData as any);
+                initSettingsForm(orgData);
+                ensureSubcollections(orgDoc.id, orgData, memberData.role || userOrgRole, memberData.status);
+              } else {
+                setOrganization(null);
+              }
+              setLoading(false);
+            }, (err) => {
+              if (isDisposed) return;
+              console.warn("⚠️ Organization details fetch notice:", err);
+              setLoading(false);
+            });
+          } else {
+            if (unsubOrgDoc) {
+              unsubOrgDoc();
+              unsubOrgDoc = null;
+            }
+            if (unsubSubcollections) {
+              unsubSubcollections();
+              unsubSubcollections = null;
+            }
+            activeOrgKey = null;
+            setOrganization(null);
             setLoading(false);
-          }, (err) => {
-            console.warn("⚠️ Organization details fetch notice:", err);
-            setLoading(false);
-          });
-          return () => {
-            unsubOrg();
-            if (unsubSubcollections) unsubSubcollections();
-          };
-        } else {
-          // No organization found for this user
+          }
+        } catch (memberErr) {
+          if (isDisposed || seq !== requestSeq) return;
+          console.warn("⚠️ Organization membership fetch notice:", memberErr);
           setOrganization(null);
           setLoading(false);
         }
       }
     }, (error) => {
+      if (isDisposed) return;
       console.warn("⚠️ Organizations load notice:", error);
       setLoading(false);
     });
 
     return () => {
+      isDisposed = true;
+      requestSeq++;
       unsubscribe();
-      if (unsubSubcollections) unsubSubcollections();
+      if (unsubOrgDoc) {
+        unsubOrgDoc();
+        unsubOrgDoc = null;
+      }
+      if (unsubSubcollections) {
+        unsubSubcollections();
+        unsubSubcollections = null;
+      }
+      activeOrgKey = null;
     };
-  }, [userProfile?.email]);
+  }, [
+    userProfile?.uid,
+    userProfile?.email,
+    userOrgRole,
+    customClaims?.orgId,
+    customClaims?.role,
+    customClaims?.platform_admin,
+    profile?.role,
+    (profile as any)?.accountStatus,
+    (profile as any)?.disabled,
+  ]);
 
   // Set up local forms with loaded organization values
   const initSettingsForm = (org: any) => {
@@ -395,10 +867,10 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
     const sec = org.securitySettings || {};
     setGoogleAuthEnabled(sec.googleAuthEnabled !== false);
     setGoogleClientId(sec.googleClientId || '');
-    setGoogleClientSecret(sec.googleClientSecret || '');
+    setGoogleClientSecret('');
     setMicrosoftAuthEnabled(sec.microsoftAuthEnabled !== false);
     setMicrosoftClientId(sec.microsoftClientId || '');
-    setMicrosoftClientSecret(sec.microsoftClientSecret || '');
+    setMicrosoftClientSecret('');
     setEntraTenantId(sec.entraTenantId || '');
     setEntraClientId(sec.entraClientId || sec.microsoftClientId || '');
     setEnforceSso(Boolean(sec.enforceSso));
@@ -425,9 +897,6 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
     setAllowedDomainsStr(sec.allowedDomains || 'echonote.com, google.com, microsoft.com');
     setBlockedDomainsStr(sec.blockedDomains || 'malicious.com, spammer.org');
 
-    if (sec.apiKeys && Array.isArray(sec.apiKeys)) {
-      setApiKeys(sec.apiKeys);
-    }
     if (sec.securityEvents && Array.isArray(sec.securityEvents)) {
       setSecurityEvents(sec.securityEvents);
     }
@@ -436,50 +905,121 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
     }
   };
 
-  // Real-time Subcollection Listeners
-  const setupSubcollectionListeners = (orgId: string) => {
-    // 1. Departments Listener
-    const qDepts = query(collection(db, 'departments'), where('orgId', '==', orgId));
-    const unsubDepts = onSnapshot(qDepts, (snap) => {
-      setDepartments(snap.docs.map(d => ({ id: d.id, ...d.data() } as Department)));
-    });
+  // Real-time Subcollection Listeners (strictly gated to collections authorized by firestore.rules)
+  const setupSubcollectionListeners = (
+    orgId: string,
+    access: OrgSubcollectionAccess,
+    isDisposedFn: () => boolean = () => false
+  ) => {
+    const attachGuardedListener = <T,>(
+      label: string,
+      allowed: boolean,
+      q: any,
+      onData: (snap: any) => void,
+      onClear: () => void
+    ): (() => void) => {
+      if (!allowed) {
+        onClear();
+        return () => {};
+      }
+      let unsub: (() => void) | null = null;
+      let stopped = false;
+      unsub = onSnapshot(
+        q,
+        (snap: any) => {
+          if (stopped || isDisposedFn()) return;
+          onData(snap);
+        },
+        (err: any) => {
+          if (stopped || isDisposedFn()) return;
+          if (err?.code === 'permission-denied') {
+            stopped = true;
+            onClear();
+            if (unsub) {
+              try {
+                unsub();
+              } catch {
+                // ignore cleanup errors
+              }
+              unsub = null;
+            }
+          }
+          console.warn(`⚠️ ${label} listener notice:`, err);
+        }
+      );
+      return () => {
+        stopped = true;
+        if (unsub) {
+          unsub();
+          unsub = null;
+        }
+      };
+    };
 
-    // 2. Members Listener
-    const qMembers = query(collection(db, 'orgMembers'), where('orgId', '==', orgId));
-    const unsubMembers = onSnapshot(qMembers, (snap) => {
-      setOrgMembers(snap.docs.map(d => ({ id: d.id, ...d.data() } as OrgMember)));
-    });
+    // 1. Departments Listener (requires verified platform admin, orgId claim, or verified org owner)
+    const unsubDepts = attachGuardedListener(
+      'Departments',
+      access.canListDepartments,
+      query(collection(db, 'departments'), where('orgId', '==', orgId)),
+      (snap) => setDepartments(snap.docs.map((d: any) => ({ id: d.id, ...d.data() } as Department))),
+      () => setDepartments([])
+    );
 
-    // 3. Invitations Listener
-    const qInvites = query(collection(db, 'orgInvitations'), where('orgId', '==', orgId));
-    const unsubInvites = onSnapshot(qInvites, (snap) => {
-      setInvitations(snap.docs.map(d => ({ id: d.id, ...d.data() } as OrgInvitation)));
-    });
+    // 2. Members Listener (requires verified platform admin or orgId claim)
+    const unsubMembers = attachGuardedListener(
+      'Members',
+      access.canListOrgMembers,
+      query(collection(db, 'orgMembers'), where('orgId', '==', orgId)),
+      (snap) => setOrgMembers(snap.docs.map((d: any) => ({ id: d.id, ...d.data() } as OrgMember))),
+      () => setOrgMembers([])
+    );
 
-    // 4. Monthly Trends Listener
-    const qTrends = query(collection(db, 'organizations', orgId, 'monthlyTrends'));
-    const unsubTrends = onSnapshot(qTrends, (snap) => {
-      setMonthlyTrends(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    });
+    // 3. Invitations Listener (requires verified platform admin or orgId claim)
+    const unsubInvites = attachGuardedListener(
+      'Invitations',
+      access.canListOrgInvitations,
+      query(collection(db, 'orgInvitations'), where('orgId', '==', orgId)),
+      (snap) => setInvitations(snap.docs.map((d: any) => ({ id: d.id, ...d.data() } as OrgInvitation))),
+      () => setInvitations([])
+    );
 
-    // 5. Audit Logs Listener
-    const qAuditLogs = query(collection(db, 'organizations', orgId, 'auditLogs'));
-    const unsubAuditLogs = onSnapshot(qAuditLogs, (snap) => {
-      const logs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      logs.sort((a: any, b: any) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-      setSubcollectionAuditLogs(logs);
-    });
+    // 4. Monthly Trends Listener (requires isOrgAdmin)
+    const unsubTrends = attachGuardedListener(
+      'Monthly trends',
+      access.canReadMonthlyTrends,
+      query(collection(db, 'organizations', orgId, 'monthlyTrends')),
+      (snap) => setMonthlyTrends(snap.docs.map((d: any) => ({ id: d.id, ...d.data() }))),
+      () => setMonthlyTrends([])
+    );
 
-    // 6. Identity Mappings Listener (Phase 1.7)
-    const qMappings = query(collection(db, 'orgIdentityMappings'), where('orgId', '==', orgId));
-    const unsubMappings = onSnapshot(qMappings, (snap) => {
-      const maps = snap.docs.map(d => ({ id: d.id, ...d.data() } as OrgIdentityMapping));
-      maps.sort((a, b) => {
-        if ((b.priority ?? 10) !== (a.priority ?? 10)) return (b.priority ?? 10) - (a.priority ?? 10);
-        return (a.createdAt || '').localeCompare(b.createdAt || '');
-      });
-      setIdentityMappings(maps);
-    });
+    // 5. Audit Logs Listener (requires isOrgAdmin)
+    const unsubAuditLogs = attachGuardedListener(
+      'Audit logs',
+      access.canReadAuditLogs,
+      query(collection(db, 'organizations', orgId, 'auditLogs')),
+      (snap) => {
+        const logs = snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
+        logs.sort((a: any, b: any) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+        setSubcollectionAuditLogs(logs);
+      },
+      () => setSubcollectionAuditLogs([])
+    );
+
+    // 6. Identity Mappings Listener (requires isOrgAdmin or isOrgOwner)
+    const unsubMappings = attachGuardedListener(
+      'Identity mappings',
+      access.canReadIdentityMappings,
+      query(collection(db, 'orgIdentityMappings'), where('orgId', '==', orgId)),
+      (snap) => {
+        const maps = snap.docs.map((d: any) => ({ id: d.id, ...d.data() } as OrgIdentityMapping));
+        maps.sort((a, b) => {
+          if ((b.priority ?? 10) !== (a.priority ?? 10)) return (b.priority ?? 10) - (a.priority ?? 10);
+          return (a.createdAt || '').localeCompare(b.createdAt || '');
+        });
+        setIdentityMappings(maps);
+      },
+      () => setIdentityMappings([])
+    );
 
     return () => {
       unsubDepts();
@@ -489,6 +1029,24 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
       unsubAuditLogs();
       unsubMappings();
     };
+  };
+
+  const refreshOrganizationAuthClaims = async (): Promise<void> => {
+    const currentUser = auth.currentUser;
+    if (!currentUser || typeof currentUser.getIdToken !== 'function') {
+      throw new Error(
+        'Organization was created, but your authenticated session is unavailable to refresh organization permissions. Please refresh the page before continuing.'
+      );
+    }
+    try {
+      await currentUser.getIdToken(true);
+    } catch (refreshErr: any) {
+      throw new Error(
+        refreshErr?.message
+          ? `Organization was created, but refreshing your session permissions failed: ${refreshErr.message}`
+          : 'Organization was created, but refreshing your session permissions failed. Please refresh the page before continuing.'
+      );
+    }
   };
 
   // Provision a real Firestore organization for the user
@@ -521,6 +1079,10 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
       const createData = await createRes.json();
       const orgId = createData.organization?.id || ('org_' + Math.random().toString(36).substring(2, 9));
 
+      // 1b. Force-refresh Firebase ID token so newly issued orgId/orgRole custom claims are active
+      // before any subsequent organization-scoped operations occur.
+      await refreshOrganizationAuthClaims();
+
       // 2. Create primary General department
       const dId = 'dept_' + Math.random().toString(36).substring(2, 9);
       await setDoc(doc(db, 'departments', dId), {
@@ -536,21 +1098,14 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
         createdAt: new Date().toISOString()
       });
 
-      // 3. Update Project records with canonical organizationId in Firestore
-      for (const p of projects) {
-        await updateDoc(doc(db, 'projects', p.id), {
-          organizationId: orgId,
-          status: 'active'
+      // 3. Link Project records with canonical organizationId via authoritative backend endpoint
+      if (projects.length > 0) {
+        const linkRes = await apiFetch(`/api/organizations/${encodeURIComponent(orgId)}/projects/link`, {
+          method: 'POST',
+          body: JSON.stringify({ projectIds: projects.map(p => p.id) })
         });
+        await safeApiJson(linkRes);
       }
-
-      // 5. Initial audit log
-      await logAction(orgId, {
-        action: 'Organization Created',
-        actor: userProfile.email,
-        details: `Provisioned ${companyName} organization space.`,
-        organizationName: companyName
-      });
 
       toast.success("Enterprise Organization successfully initialized!", { id: toastId });
       addNotification({
@@ -933,39 +1488,11 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
         })
       });
 
-      if (!res.ok) {
-        // Fallback to client write if API is unavailable
-        await updateDoc(doc(db, 'organizations', organization.id), {
-          name: settingsName.trim(),
-          logoUrl: settingsLogo.trim(),
-          industry: settingsIndustry.trim(),
-          timezone: settingsTimezone,
-          country: settingsCountry,
-          language: settingsLanguage,
-          defaultWorkspace: settingsDefaultWorkspace,
-          brandColor: settingsBrandColor,
-          'settings.enforceMfa': settingsEnforceMfa,
-          'settings.sessionTimeoutMinutes': settingsSessionTimeout,
-          'settings.logoUrl': settingsLogo.trim(),
-          'settings.industry': settingsIndustry.trim(),
-          'settings.timezone': settingsTimezone,
-          'settings.country': settingsCountry,
-          'settings.language': settingsLanguage,
-          'settings.defaultWorkspace': settingsDefaultWorkspace,
-          'settings.brandColor': settingsBrandColor
-        });
-      }
-
-      await logAction(organization.id, {
-        action: 'Organization Settings Updated',
-        actor: userProfile?.email || 'Admin',
-        details: `Updated general settings for organization "${settingsName.trim()}".`,
-        organizationName: settingsName.trim()
-      });
+      await safeApiJson(res);
 
       toast.success("Organization settings saved successfully.");
     } catch (err: any) {
-      toast.error("Failed to update organization settings: " + err.message);
+      toast.error("Failed to update organization settings: " + (err?.message || "Unknown error"));
     }
   };
 
@@ -979,13 +1506,13 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
     }
 
     try {
-      const updatedSec = {
+      const payload = {
         googleAuthEnabled,
         googleClientId: googleClientId.trim(),
-        googleClientSecret: googleClientSecret.trim(),
+        ...(googleClientSecret.trim() ? { googleClientSecret: googleClientSecret.trim() } : {}),
         microsoftAuthEnabled,
         microsoftClientId: microsoftClientId.trim(),
-        microsoftClientSecret: microsoftClientSecret.trim(),
+        ...(microsoftClientSecret.trim() ? { microsoftClientSecret: microsoftClientSecret.trim() } : {}),
         entraTenantId: entraTenantId.trim(),
         entraClientId: entraClientId.trim() || microsoftClientId.trim(),
         enforceSso,
@@ -1013,36 +1540,23 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
         twoFactorStatus,
         sessionTimeout,
         allowedDomains: allowedDomainsStr.trim(),
-        blockedDomains: blockedDomainsStr.trim(),
-        apiKeys,
-        securityEvents,
-        auditLogs: [
-          {
-            id: 'l_' + Date.now(),
-            action: 'Update Security Configuration',
-            actor: userProfile?.email || 'Admin',
-            ip: '192.168.1.1',
-            details: 'Saved updated security policies in Enterprise Security Center.',
-            timestamp: new Date().toISOString()
-          },
-          ...auditLogs
-        ].slice(0, 50)
+        blockedDomains: blockedDomainsStr.trim()
       };
 
-      await updateDoc(doc(db, 'organizations', organization.id), {
-        securitySettings: updatedSec
-      });
+      const res = await apiFetch(
+        `/api/organizations/${encodeURIComponent(organization.id)}/security-settings`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(payload)
+        }
+      );
+      await safeApiJson(res);
+      setGoogleClientSecret('');
+      setMicrosoftClientSecret('');
 
-      await logAction(organization.id, {
-        action: 'Organization Settings Updated',
-        actor: userProfile?.email || 'Admin',
-        details: 'Saved updated security policies in Enterprise Security Center.',
-        organizationName: organization.name
-      });
-
-      toast.success("Enterprise Security Center policies saved successfully in Firestore!");
+      toast.success("Enterprise Security Center policies saved successfully!");
     } catch (err: any) {
-      toast.error("Failed to save security settings: " + err.message);
+      toast.error("Failed to save security settings: " + (err?.message || "Unknown error"));
     }
   };
 
@@ -1167,7 +1681,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
     }
   };
 
-  // Create API Key
+  // Create API Key via authenticated backend endpoint (secret stored server-side only)
   const handleCreateApiKey = async () => {
     if (!newKeyLabel.trim()) {
       toast.error("Please enter a label for the API Key.");
@@ -1179,49 +1693,31 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
       return;
     }
 
-    const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-    let randomStr = '';
-    for (let i = 0; i < 24; i++) {
-      randomStr += characters.charAt(Math.floor(Math.random() * characters.length));
-    }
-    const generatedKey = `en_live_${newKeyRole.toLowerCase()}_${randomStr}`;
-
-    const newKey = {
-      id: 'k_' + Date.now(),
-      label: newKeyLabel.trim(),
-      key: generatedKey,
-      role: newKeyRole,
-      status: 'active' as const,
-      createdAt: new Date().toISOString()
-    };
-
-    const updatedKeys = [newKey, ...apiKeys];
-
+    const label = newKeyLabel.trim();
     try {
-      await updateDoc(doc(db, 'organizations', organization.id), {
-        'securitySettings.apiKeys': updatedKeys,
-        'securitySettings.auditLogs': [
-          {
-            id: 'l_' + Date.now(),
-            action: 'Generate API Key',
-            actor: userProfile?.email || 'Admin',
-            ip: '192.168.1.1',
-            details: `Generated new API key: "${newKeyLabel.trim()}" with role "${newKeyRole}".`,
-            timestamp: new Date().toISOString()
-          },
-          ...auditLogs
-        ].slice(0, 50)
+      const res = await apiFetch(`/api/organizations/${encodeURIComponent(organization.id)}/api-keys`, {
+        method: 'POST',
+        body: JSON.stringify({
+          label,
+          role: newKeyRole
+        })
       });
+      const data = await safeApiJson<{
+        success: boolean;
+        apiKey: { id: string; label: string; last4?: string; keyPreview?: string; role: string; status: 'active' | 'revoked'; createdAt: string };
+        plaintextKey: string;
+      }>(res);
 
+      setApiKeys(prev => [data.apiKey, ...prev]);
       setNewKeyLabel('');
-      setGeneratedKeyResult(generatedKey);
-      toast.success(`Successfully generated API Key: ${newKeyLabel}`);
+      setGeneratedKeyResult(data.plaintextKey);
+      toast.success(`Successfully generated API Key: ${label}`);
     } catch (err: any) {
-      toast.error("Failed to save API key: " + err.message);
+      toast.error("Failed to save API key: " + (err?.message || 'Unknown error'));
     }
   };
 
-  // Revoke API Key
+  // Revoke API Key via authenticated backend endpoint
   const handleRevokeApiKey = async (keyId: string, label: string) => {
     if (!organization) return;
     if (userOrgRole !== 'owner' && userOrgRole !== 'org_admin') {
@@ -1229,27 +1725,17 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
       return;
     }
 
-    const updatedKeys = apiKeys.map(k => k.id === keyId ? { ...k, status: 'revoked' as const } : k);
-
     try {
-      await updateDoc(doc(db, 'organizations', organization.id), {
-        'securitySettings.apiKeys': updatedKeys,
-        'securitySettings.auditLogs': [
-          {
-            id: 'l_' + Date.now(),
-            action: 'Revoke API Key',
-            actor: userProfile?.email || 'Admin',
-            ip: '192.168.1.1',
-            details: `Revoked API key: "${label}".`,
-            timestamp: new Date().toISOString()
-          },
-          ...auditLogs
-        ].slice(0, 50)
-      });
+      const res = await apiFetch(
+        `/api/organizations/${encodeURIComponent(organization.id)}/api-keys/${encodeURIComponent(keyId)}/revoke`,
+        { method: 'POST' }
+      );
+      await safeApiJson(res);
 
+      setApiKeys(prev => prev.map(k => k.id === keyId ? { ...k, status: 'revoked' as const } : k));
       toast.success(`API Key "${label}" has been revoked.`);
     } catch (err: any) {
-      toast.error("Failed to revoke API key: " + err.message);
+      toast.error("Failed to revoke API key: " + (err?.message || 'Unknown error'));
     }
   };
 
@@ -1264,24 +1750,16 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
     const updatedEvents = securityEvents.map(e => e.id === eventId ? { ...e, status: 'resolved' as const } : e);
 
     try {
-      await updateDoc(doc(db, 'organizations', organization.id), {
-        'securitySettings.securityEvents': updatedEvents,
-        'securitySettings.auditLogs': [
-          {
-            id: 'l_' + Date.now(),
-            action: 'Resolve Security Alert',
-            actor: userProfile?.email || 'Admin',
-            ip: '192.168.1.1',
-            details: `Resolved alert: "${eventName}".`,
-            timestamp: new Date().toISOString()
-          },
-          ...auditLogs
-        ].slice(0, 50)
-      });
+      const res = await apiFetch(
+        `/api/organizations/${encodeURIComponent(organization.id)}/security-events/${encodeURIComponent(eventId)}/resolve`,
+        { method: 'POST' }
+      );
+      await safeApiJson(res);
+      setSecurityEvents(updatedEvents);
 
       toast.success(`Security event "${eventName}" resolved.`);
     } catch (err: any) {
-      toast.error("Failed to resolve event: " + err.message);
+      toast.error("Failed to resolve event: " + (err?.message || "Unknown error"));
     }
   };
 
@@ -1318,6 +1796,10 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
         throw new Error(errJson.message || `Failed to create organization (HTTP ${res.status})`);
       }
 
+      // Force-refresh Firebase ID token so newly issued orgId/orgRole custom claims are active
+      // before any subsequent organization-scoped operations occur.
+      await refreshOrganizationAuthClaims();
+
       toast.success("Corporate Organization successfully created!");
     } catch (err: any) {
       toast.error("Failed to create organization: " + err.message);
@@ -1335,7 +1817,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
     return (
       <div className="p-8 max-w-7xl mx-auto space-y-6">
         <div className="h-10 w-72 bg-slate-200 animate-pulse rounded-lg"></div>
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 sm:gap-6">
           {[1, 2, 3, 4].map(i => (
             <div key={i} className="h-32 bg-slate-100 animate-pulse rounded-2xl"></div>
           ))}
@@ -1506,7 +1988,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
       <Toaster position="bottom-right" theme="light" />
 
       {/* Corporate Dashboard Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-6 pb-6 border-b border-slate-200">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 sm:gap-6 pb-4 sm:pb-5 border-b border-slate-200">
         <div className="space-y-1">
           <div className="flex items-center space-x-3">
             <span className="text-3xl filter drop-shadow-sm">{organization.logoUrl || '🏢'}</span>
@@ -1521,37 +2003,160 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
           </p>
         </div>
 
-        {/* 10-Section Tab Controller */}
-        <div className="flex flex-wrap gap-1 bg-slate-100 p-1 rounded-2xl self-start md:self-center">
-          {[
-            { id: 'overview', label: 'Overview', icon: <BarChart3 size={13} /> },
-            { id: 'analytics', label: 'Analytics', icon: <TrendingUp size={13} /> },
-            { id: 'departments', label: 'Departments', icon: <Layers size={13} /> },
-            { id: 'members', label: 'Members', icon: <Users size={13} /> },
-            { id: 'invitations', label: 'Invitations', icon: <Mail size={13} /> },
-            { id: 'projects', label: 'Projects', icon: <Briefcase size={13} /> },
-            { id: 'roles', label: 'Roles Matrix', icon: <Shield size={13} /> },
-            { id: 'security', label: 'Security Center', icon: <ShieldCheck size={13} /> },
-            { id: 'billing', label: 'Billing', icon: <CreditCard size={13} /> },
-            { id: 'integrations', label: 'Integrations', icon: <Globe size={13} /> },
-            { id: 'settings', label: 'Settings', icon: <Settings size={13} /> }
-          ].map((tab) => (
-            <button
-              key={tab.id}
-              onClick={() => {
-                setActiveTab(tab.id as any);
-                setMemberPage(1);
-              }}
-              className={`flex items-center space-x-1.5 px-3.5 py-2.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all ${
-                activeTab === tab.id
-                  ? 'bg-white text-indigo-600 shadow-sm border border-slate-200'
-                  : 'text-slate-500 hover:text-slate-900 hover:bg-slate-200/50'
-              }`}
+        {/* Two-tier Secondary Navigation (Primary Functional Groups) */}
+        <div className="flex flex-col gap-1.5 self-start md:self-end w-full md:w-auto">
+          <div className="relative">
+            <nav
+              ref={orgNavRef}
+              aria-label="Organization functional sections"
+              className="flex items-center gap-1 p-1 bg-slate-100/90 rounded-xl overflow-x-auto max-w-full scrollbar-none border border-slate-200/80 touch-pan-x overscroll-x-contain"
             >
-              {tab.icon}
-              <span>{tab.label}</span>
-            </button>
-          ))}
+              {getOrgNavigationGroups().map((group) => {
+                const isGroupActive = currentGroup === group.key;
+                const IconComponent =
+                  group.key === 'overview' ? BarChart3 :
+                  group.key === 'people' ? Users :
+                  group.key === 'work' ? Briefcase :
+                  group.key === 'governance' ? ShieldCheck :
+                  group.key === 'business' ? CreditCard : Globe;
+
+                return (
+                  <button
+                    key={group.key}
+                    id={`org-group-${group.key}`}
+                    onClick={() => handleSelectGroup(group.key)}
+                    aria-current={isGroupActive ? 'page' : undefined}
+                    className={`min-h-[40px] flex items-center space-x-2 px-3.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-1 shrink-0 touch-manipulation ${
+                      isGroupActive
+                        ? 'bg-white text-indigo-700 shadow-sm border border-slate-200/90 font-extrabold ring-1 ring-slate-200'
+                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
+                    }`}
+                  >
+                    <IconComponent size={14} className={isGroupActive ? 'text-indigo-600' : 'text-slate-500'} />
+                    <span>{group.title}</span>
+                  </button>
+                );
+              })}
+            </nav>
+
+            {/* Horizontal Overflow Affordance Indicator (Left) */}
+            {canScrollOrgNavLeft && (
+              <div 
+                aria-hidden="true"
+                data-testid="org-nav-overflow-left"
+                className="pointer-events-none absolute left-0 top-0 bottom-0 w-8 bg-gradient-to-r from-slate-100 via-slate-100/80 to-transparent rounded-l-xl z-10 flex items-center justify-start pl-1 text-slate-500 transition-opacity animate-in fade-in duration-150"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </div>
+            )}
+            {/* Horizontal Overflow Affordance Indicator (Right) */}
+            {canScrollOrgNavRight && (
+              <div 
+                aria-hidden="true"
+                data-testid="org-nav-overflow-right"
+                className="pointer-events-none absolute right-0 top-0 bottom-0 w-8 bg-gradient-to-l from-slate-100 via-slate-100/80 to-transparent rounded-r-xl z-10 flex items-center justify-end pr-1 text-slate-500 transition-opacity animate-in fade-in duration-150"
+              >
+                <ChevronRight className="w-3.5 h-3.5 animate-pulse" />
+              </div>
+            )}
+          </div>
+
+          {/* Level 2: Contextual Subtabs for Multi-Tab Groups */}
+          {(currentGroup === 'people' || currentGroup === 'governance' || currentGroup === 'business') && (
+            <div className="relative">
+              <div className="flex items-center gap-1 px-1 py-1 bg-slate-50/90 rounded-lg border border-slate-200/60 overflow-x-auto max-w-full custom-scrollbar touch-pan-x overscroll-x-contain">
+                {currentGroup === 'people' && (
+                  <>
+                    {[
+                      { id: 'members', label: 'Members', icon: <Users size={12} /> },
+                      { id: 'invitations', label: 'Invitations', icon: <Mail size={12} />, badge: invitations.length > 0 ? invitations.length : undefined },
+                      { id: 'departments', label: 'Departments', icon: <Layers size={12} />, badge: departments.length > 0 ? departments.length : undefined },
+                      { id: 'roles', label: 'Roles Matrix', icon: <Shield size={12} /> }
+                    ].map((subtab) => (
+                      <button
+                        key={subtab.id}
+                        id={`tab-org-${subtab.id}`}
+                        onClick={() => {
+                          setActiveTab(subtab.id as OrgDashboardTab);
+                          setMemberPage(1);
+                        }}
+                        aria-current={activeTab === subtab.id ? 'page' : undefined}
+                        className={`min-h-[40px] flex items-center space-x-1.5 px-3 py-2 rounded-lg text-xs font-semibold tracking-wide transition-all whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-1 shrink-0 touch-manipulation ${
+                          activeTab === subtab.id
+                            ? 'bg-indigo-600 text-white shadow-xs font-bold'
+                            : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
+                        }`}
+                      >
+                        {subtab.icon}
+                        <span>{subtab.label}</span>
+                        {subtab.badge !== undefined && (
+                          <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                            activeTab === subtab.id ? 'bg-indigo-700 text-white' : 'bg-slate-200 text-slate-700'
+                          }`}>
+                            {subtab.badge}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </>
+                )}
+
+                {currentGroup === 'governance' && (
+                  <>
+                    {[
+                      { id: 'security', label: 'Security Center', icon: <ShieldCheck size={12} /> },
+                      { id: 'settings', label: 'Settings', icon: <Settings size={12} /> }
+                    ].map((subtab) => (
+                      <button
+                        key={subtab.id}
+                        id={`tab-org-${subtab.id}`}
+                        onClick={() => {
+                          setActiveTab(subtab.id as OrgDashboardTab);
+                          setMemberPage(1);
+                        }}
+                        aria-current={activeTab === subtab.id ? 'page' : undefined}
+                        className={`min-h-[40px] flex items-center space-x-1.5 px-3 py-2 rounded-lg text-xs font-semibold tracking-wide transition-all whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-1 shrink-0 touch-manipulation ${
+                          activeTab === subtab.id
+                            ? 'bg-indigo-600 text-white shadow-xs font-bold'
+                            : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
+                        }`}
+                      >
+                        {subtab.icon}
+                        <span>{subtab.label}</span>
+                      </button>
+                    ))}
+                  </>
+                )}
+
+                {currentGroup === 'business' && (
+                  <>
+                    {[
+                      { id: 'billing', label: 'Billing', icon: <CreditCard size={12} /> },
+                      { id: 'analytics', label: 'Analytics', icon: <TrendingUp size={12} /> }
+                    ].map((subtab) => (
+                      <button
+                        key={subtab.id}
+                        id={`tab-org-${subtab.id}`}
+                        onClick={() => {
+                          setActiveTab(subtab.id as OrgDashboardTab);
+                          setMemberPage(1);
+                        }}
+                        aria-current={activeTab === subtab.id ? 'page' : undefined}
+                        className={`min-h-[40px] flex items-center space-x-1.5 px-3 py-2 rounded-lg text-xs font-semibold tracking-wide transition-all whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-1 shrink-0 touch-manipulation ${
+                          activeTab === subtab.id
+                            ? 'bg-indigo-600 text-white shadow-xs font-bold'
+                            : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
+                        }`}
+                      >
+                        {subtab.icon}
+                        <span>{subtab.label}</span>
+                      </button>
+                    ))}
+                  </>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -1567,23 +2172,23 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
           {activeTab === 'overview' && (
             <div className="space-y-8">
               {/* Stat Cards Grid */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 sm:gap-6">
                 {[
                   { title: "Owner Profile", value: organization.ownerEmail, desc: `Created on ${new Date(organization.createdAt).toLocaleDateString()}`, icon: <UserCheck className="text-blue-600" /> },
                   { title: "Active Workspace Members", value: `${activeMembersCount} Staff`, desc: "Registered and active", icon: <Users className="text-emerald-600" /> },
                   { title: "Corporate Departments", value: `${departments.length} Units`, desc: "Configured departments", icon: <Layers className="text-indigo-600" /> },
                   { title: "Total Local Storage", value: `${storageUsedGB} GB`, desc: "Of 10.0 GB Limit", icon: <Compass className="text-amber-600" /> }
                 ].map((stat, i) => (
-                  <div key={i} className="bg-white border border-slate-200 p-6 rounded-3xl shadow-sm flex flex-col justify-between hover:shadow-md transition-all">
-                    <div className="flex justify-between items-start">
-                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">{stat.title}</span>
-                      <div className="p-2 bg-slate-50 rounded-xl border border-slate-100">{stat.icon}</div>
+                  <div key={i} className="bg-white border border-slate-200 p-5 sm:p-6 rounded-2xl sm:rounded-3xl shadow-sm flex flex-col justify-between hover:shadow-md transition-all min-w-0">
+                    <div className="flex justify-between items-start gap-2">
+                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 truncate pr-1" title={stat.title}>{stat.title}</span>
+                      <div className="p-2 bg-slate-50 rounded-xl border border-slate-100 shrink-0">{stat.icon}</div>
                     </div>
-                    <div className="mt-4">
-                      <div className="text-lg font-extrabold text-slate-950 tracking-tight truncate" title={stat.value}>
+                    <div className="mt-4 min-w-0">
+                      <div className="text-xl sm:text-2xl font-extrabold text-slate-950 tracking-tight truncate" title={stat.value}>
                         {stat.value}
                       </div>
-                      <p className="text-[10px] text-slate-400 font-medium mt-0.5">{stat.desc}</p>
+                      <p className="text-[10px] text-slate-400 font-medium mt-0.5 truncate">{stat.desc}</p>
                     </div>
                   </div>
                 ))}
@@ -1759,78 +2364,78 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                 </div>
 
                 {/* 2. Key Financial Indicators (Top Row) */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 sm:gap-6">
                   {/* Monthly Revenue */}
-                  <div className="bg-white border border-slate-200 p-6 rounded-3xl shadow-sm flex flex-col justify-between hover:shadow-md transition-all">
-                    <div className="flex justify-between items-start">
-                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">Monthly Revenue</span>
-                      <div className="p-2 bg-emerald-50 text-emerald-600 rounded-xl border border-emerald-100">
+                  <div className="bg-white border border-slate-200 p-5 sm:p-6 rounded-2xl sm:rounded-3xl shadow-sm flex flex-col justify-between hover:shadow-md transition-all min-w-0">
+                    <div className="flex justify-between items-start gap-2">
+                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 truncate pr-1">Monthly Revenue</span>
+                      <div className="p-2 bg-emerald-50 text-emerald-600 rounded-xl border border-emerald-100 shrink-0">
                         <DollarSign size={16} />
                       </div>
                     </div>
-                    <div className="mt-4">
-                      <div className="text-2xl font-black text-slate-950 tracking-tight">
+                    <div className="mt-4 min-w-0">
+                      <div className="text-2xl font-black text-slate-950 tracking-tight truncate">
                         ${monthlyRevenue.toFixed(2)}
                       </div>
-                      <p className="text-[10px] text-slate-400 font-medium mt-1 flex items-center space-x-1">
-                        <span className="text-emerald-600 font-bold">100% Core Plan</span>
-                        <span>• Verified Billing</span>
+                      <p className="text-[10px] text-slate-400 font-medium mt-1 flex items-center space-x-1 truncate">
+                        <span className="text-emerald-600 font-bold shrink-0">100% Core Plan</span>
+                        <span className="truncate">• Verified Billing</span>
                       </p>
                     </div>
                   </div>
 
                   {/* Monthly AI Cost */}
-                  <div className="bg-white border border-slate-200 p-6 rounded-3xl shadow-sm flex flex-col justify-between hover:shadow-md transition-all">
-                    <div className="flex justify-between items-start">
-                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">Monthly AI Cost</span>
-                      <div className="p-2 bg-rose-50 text-rose-600 rounded-xl border border-rose-100">
+                  <div className="bg-white border border-slate-200 p-5 sm:p-6 rounded-2xl sm:rounded-3xl shadow-sm flex flex-col justify-between hover:shadow-md transition-all min-w-0">
+                    <div className="flex justify-between items-start gap-2">
+                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 truncate pr-1">Monthly AI Cost</span>
+                      <div className="p-2 bg-rose-50 text-rose-600 rounded-xl border border-rose-100 shrink-0">
                         <Activity size={16} />
                       </div>
                     </div>
-                    <div className="mt-4">
-                      <div className="text-2xl font-black text-slate-950 tracking-tight">
+                    <div className="mt-4 min-w-0">
+                      <div className="text-2xl font-black text-slate-950 tracking-tight truncate">
                         ${monthlyAiCost.toFixed(2)}
                       </div>
-                      <p className="text-[10px] text-slate-400 font-medium mt-1 flex items-center space-x-1">
-                        <span className="text-rose-600 font-bold">{((monthlyAiCost / monthlyRevenue) * 100).toFixed(1)}%</span>
-                        <span>Of Monthly Revenue</span>
+                      <p className="text-[10px] text-slate-400 font-medium mt-1 flex items-center space-x-1 truncate">
+                        <span className="text-rose-600 font-bold shrink-0">{((monthlyAiCost / monthlyRevenue) * 100).toFixed(1)}%</span>
+                        <span className="truncate">Of Monthly Revenue</span>
                       </p>
                     </div>
                   </div>
 
                   {/* API Cost */}
-                  <div className="bg-white border border-slate-200 p-6 rounded-3xl shadow-sm flex flex-col justify-between hover:shadow-md transition-all">
-                    <div className="flex justify-between items-start">
-                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">API Cost</span>
-                      <div className="p-2 bg-slate-100 text-slate-600 rounded-xl border border-slate-200">
+                  <div className="bg-white border border-slate-200 p-5 sm:p-6 rounded-2xl sm:rounded-3xl shadow-sm flex flex-col justify-between hover:shadow-md transition-all min-w-0">
+                    <div className="flex justify-between items-start gap-2">
+                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 truncate pr-1">API Cost</span>
+                      <div className="p-2 bg-slate-100 text-slate-600 rounded-xl border border-slate-200 shrink-0">
                         <Sliders size={16} />
                       </div>
                     </div>
-                    <div className="mt-4">
-                      <div className="text-2xl font-black text-slate-950 tracking-tight">
+                    <div className="mt-4 min-w-0">
+                      <div className="text-2xl font-black text-slate-950 tracking-tight truncate">
                         ${apiCost.toFixed(2)}
                       </div>
-                      <p className="text-[10px] text-slate-400 font-medium mt-1">
+                      <p className="text-[10px] text-slate-400 font-medium mt-1 truncate">
                         Infra proxy &amp; search grounding
                       </p>
                     </div>
                   </div>
 
                   {/* Net Profit */}
-                  <div className="bg-white border border-slate-200 p-6 rounded-3xl shadow-sm flex flex-col justify-between hover:shadow-md transition-all">
-                    <div className="flex justify-between items-start">
-                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">Net Profit</span>
-                      <div className="p-2 bg-indigo-50 text-indigo-600 rounded-xl border border-indigo-100">
+                  <div className="bg-white border border-slate-200 p-5 sm:p-6 rounded-2xl sm:rounded-3xl shadow-sm flex flex-col justify-between hover:shadow-md transition-all min-w-0">
+                    <div className="flex justify-between items-start gap-2">
+                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 truncate pr-1">Net Profit</span>
+                      <div className="p-2 bg-indigo-50 text-indigo-600 rounded-xl border border-indigo-100 shrink-0">
                         <Sparkles size={16} />
                       </div>
                     </div>
-                    <div className="mt-4">
-                      <div className="text-2xl font-black text-indigo-600 tracking-tight">
+                    <div className="mt-4 min-w-0">
+                      <div className="text-2xl font-black text-indigo-600 tracking-tight truncate">
                         ${netProfit.toFixed(2)}
                       </div>
-                      <p className="text-[10px] text-slate-400 font-medium mt-1 flex items-center space-x-1">
-                        <span className="text-indigo-600 font-bold">{profitMarginPercent}% Margin</span>
-                        <span>• Operations Healthy</span>
+                      <p className="text-[10px] text-slate-400 font-medium mt-1 flex items-center space-x-1 truncate">
+                        <span className="text-indigo-600 font-bold shrink-0">{profitMarginPercent}% Margin</span>
+                        <span className="truncate">• Operations Healthy</span>
                       </p>
                     </div>
                   </div>
@@ -3607,10 +4212,34 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                         departments={departments}
                         userOrgRole={userOrgRole}
                         identityMappings={identityMappings}
-                        onRefreshMappings={() => {
-                          if (organization?.id) {
-                            setupSubcollectionListeners(organization.id);
-                          }
+                        onRefreshMappings={async () => {
+                          const currentUser = auth?.currentUser;
+                          if (!organization?.id || !currentUser) return;
+                          const access = resolveOrgSubcollectionAccess({
+                            orgId: organization.id,
+                            ownerUid: userProfile?.uid || currentUser.uid,
+                            userEmail: userProfile?.email || currentUser.email || '',
+                            emailVerified: Boolean(currentUser.emailVerified),
+                            orgData: organization,
+                            effectiveOrgRole: userOrgRole,
+                            memberStatus: orgMembers.find(
+                              (m) => m.userId === (userProfile?.uid || currentUser.uid)
+                            )?.status ?? null,
+                            customClaims,
+                            profileRole: profile?.role,
+                            profileAccountStatus: (profile as any)?.accountStatus,
+                            profileDisabled: (profile as any)?.disabled,
+                          });
+                          if (!access.canReadIdentityMappings) return;
+                          const snap = await getDocs(
+                            query(collection(db, 'orgIdentityMappings'), where('orgId', '==', organization.id))
+                          );
+                          const maps = snap.docs.map(d => ({ id: d.id, ...d.data() } as OrgIdentityMapping));
+                          maps.sort((a, b) => {
+                            if ((b.priority ?? 10) !== (a.priority ?? 10)) return (b.priority ?? 10) - (a.priority ?? 10);
+                            return (a.createdAt || '').localeCompare(b.createdAt || '');
+                          });
+                          setIdentityMappings(maps);
                         }}
                       />
                     )}
@@ -3880,7 +4509,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                                       </span>
                                     </td>
                                     <td className="p-4 font-mono text-[11px] text-slate-500">
-                                      {k.status === 'active' ? '••••••••••••••••••••' + k.key.slice(-4) : 'REVENUE_KEY_REVOKED'}
+                                      {k.status === 'active' ? (k.keyPreview || `••••••••••••••••••••${k.last4 || '****'}`) : 'REVENUE_KEY_REVOKED'}
                                     </td>
                                     <td className="p-4 text-[10px] text-slate-400">
                                       {new Date(k.createdAt).toLocaleDateString()}

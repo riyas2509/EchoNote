@@ -1,8 +1,8 @@
 
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { Sparkles, GripVertical, Folder, FolderInput, FolderPlus, ArrowRight, Scissors, Layers, FileText } from 'lucide-react';
-import { AudioToTextRecord, TextToAudioRecord, TranscriptSegment, ReadStatus, CollaborationRole, PlaybackMetadata, PlaybackStatus, Bookmark, AuthStatus, UserProfile, Project, UsageStats, StrategicAnalysis, UnifiedMeetingIntelligence, ExecutionTracker, OrgRole, ProductEventName } from '../types';
-import { executeDownload, generateTranscriptBlob } from '../services/downloadService';
+import { AudioToTextRecord, TextToAudioRecord, TranscriptSegment, VersionedTranscriptSegment, ReadStatus, CollaborationRole, PlaybackMetadata, PlaybackStatus, Bookmark, AuthStatus, UserProfile, Project, UsageStats, StrategicAnalysis, UnifiedMeetingIntelligence, ExecutionTracker, OrgRole, ProductEventName, SearchHistoryEntry } from '../types';
+import { executeDownload, exportTranscriptPdf, generateTranscriptBlob } from '../services/downloadService';
 import { analyzeStrategically, processUnifiedMeetingIntelligence, generateSmartRecap } from '../services/geminiService';
 import { PLAN_FEATURES } from '../config/planConfig';
 import { db, collection, query, where, getDocs, onSnapshot } from '../firebase';
@@ -12,10 +12,19 @@ import ExecutionTrackerView from './ExecutionTrackerView';
 import SmartReminderView from './SmartReminderView';
 import UnresolvedTopicsDetector from './UnresolvedTopicsDetector';
 import { SmartRecapModal } from './SmartRecapModal';
-import { AudioTrimmerModal } from './AudioTrimmerModal';
 import { ReportExportModal } from './ReportExportModal';
-import { getRecordingProjects, addRecordingToProject, removeRecordingFromProject } from '../lib/apiClient';
+import { getRecordingProjects, addRecordingToProject, removeRecordingFromProject, createTask, CreateTaskPayload } from '../lib/apiClient';
 import { resolveRecordingProjectAssociation } from '../lib/sharedProjectHydrationService';
+import { SpeakerIdentityEditor } from './SpeakerIdentityEditor';
+import { resolveSpeakerDisplayName } from '../lib/speakerMapping';
+import {
+  fetchTranscriptPage,
+  isChunkedVersionedRecording,
+  loadExportTranscriptSegments,
+  mergeTranscriptSegments,
+  TranscriptRequestGuard,
+} from '../lib/transcriptClient';
+import { resolveExportLanguageOptions } from '../lib/languageUtils';
 
 interface HistoryDashboardProps {
   audioHistory: AudioToTextRecord[];
@@ -38,7 +47,7 @@ interface HistoryDashboardProps {
   onBulkDeleteText: (ids: string[]) => void;
   onRenameGroup: (old: string, next: string) => void;
   onDeleteGroup: (name: string, deleteAssets: boolean) => void;
-  onAddGroup: (name: string) => void;
+  onAddGroup: (name: string) => Promise<string | null>;
   onInviteToProject: (projectName: string, email: string, role: CollaborationRole) => void;
   activePlaybackId?: string;
   activePlaybackSegIdx?: number;
@@ -48,15 +57,27 @@ interface HistoryDashboardProps {
   onStop: () => void;
   onSetFilterGroup?: (group: string | null) => void;
   selectedRecordId?: string | null;
+  selectedRecordType?: 'audio' | 'text' | null;
   onClearSelectedRecord?: () => void;
   onRecordExpand?: (id: string | null) => void;
   usageStats: UsageStats;
   searchQuery?: string;
+  onClearSearch?: () => void;
   addNotification: (notif: any) => void;
   isLoading?: boolean;
+  hasLoadedInitialArchive?: boolean;
+  archiveError?: string | null;
+  // Independent collection hydration states
+  isRecordingsLoading?: boolean;
+  hasLoadedRecordings?: boolean;
+  recordingsError?: string | null;
+  isTranscriptionsLoading?: boolean;
+  hasLoadedTranscriptions?: boolean;
+  transcriptionsError?: string | null;
   checkThinkingLimit: () => boolean;
   incrementThinkingUsage: () => Promise<void>;
   userOrgRole?: OrgRole;
+  restoredSearch?: { entry: SearchHistoryEntry; nonce: number } | null;
 }
 
 type ArchiveTab = 'live' | 'recorded' | 'synthesis' | 'bookmarks' | 'trash';
@@ -78,22 +99,175 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
   onBulkDeleteAudio, onBulkDeleteText,
   onRenameGroup, onDeleteGroup, onAddGroup, onInviteToProject,
   activePlaybackId, activePlaybackSegIdx, playbackStatus, onPlay, onPause, onStop,
-  onSetFilterGroup, selectedRecordId, onClearSelectedRecord, onRecordExpand,
-  usageStats, searchQuery, addNotification, isLoading = false,
-  checkThinkingLimit, incrementThinkingUsage, userOrgRole
+  onSetFilterGroup, selectedRecordId, selectedRecordType, onClearSelectedRecord, onRecordExpand,
+  usageStats, searchQuery, onClearSearch, addNotification, isLoading = false,
+  hasLoadedInitialArchive, archiveError = null,
+  isRecordingsLoading, hasLoadedRecordings, recordingsError,
+  isTranscriptionsLoading, hasLoadedTranscriptions, transcriptionsError,
+  checkThinkingLimit, incrementThinkingUsage, userOrgRole, restoredSearch
 }) => {
   const [activeTab, setActiveTab] = useState<ArchiveTab>('recorded');
+  const [bypassedSearchRecordId, setBypassedSearchRecordId] = useState<string | null>(null);
+
+  // Hydration state normalization with backwards compatibility fallbacks
+  const effectiveIsRecordingsLoading = isRecordingsLoading !== undefined ? isRecordingsLoading : isLoading;
+  const effectiveHasLoadedRecordings =
+    hasLoadedRecordings !== undefined
+      ? hasLoadedRecordings
+      : (hasLoadedInitialArchive !== undefined ? hasLoadedInitialArchive : !effectiveIsRecordingsLoading);
+  const effectiveRecordingsError = recordingsError !== undefined ? recordingsError : archiveError;
+
+  const effectiveIsTranscriptionsLoading = isTranscriptionsLoading !== undefined ? isTranscriptionsLoading : false;
+  const effectiveHasLoadedTranscriptions =
+    hasLoadedTranscriptions !== undefined
+      ? hasLoadedTranscriptions
+      : (isTranscriptionsLoading !== undefined ? !isTranscriptionsLoading : true);
+  const effectiveTranscriptionsError = transcriptionsError !== undefined ? transcriptionsError : null;
+
+  // Clear search bypass when search query changes (e.g. user enters a new search query afterwards)
+  useEffect(() => {
+    if (bypassedSearchRecordId) {
+      setBypassedSearchRecordId(null);
+    }
+  }, [searchQuery]);
   
   // Advanced Filter States
   const [statusFilter, setStatusFilter] = useState<ReadStatusFilter>('all');
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
   const [projectFilter, setProjectFilter] = useState<string>(filterGroup || 'all');
+
+  const lastRestoredNonceRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!restoredSearch?.entry || restoredSearch.nonce === lastRestoredNonceRef.current) return;
+    lastRestoredNonceRef.current = restoredSearch.nonce;
+    const entry = restoredSearch.entry;
+    if (entry.filters?.startDate !== undefined) {
+      setStartDate(entry.filters.startDate || '');
+    }
+    if (entry.filters?.endDate !== undefined) {
+      setEndDate(entry.filters.endDate || '');
+    }
+    if (entry.projectName) {
+      setProjectFilter(entry.projectName);
+    } else if (!entry.projectId) {
+      setProjectFilter('all');
+    }
+  }, [restoredSearch]);
   const [expandedRecordId, setExpandedRecordId] = useState<string | null>(null);
+  const transcriptRequestGuardRef = useRef(new TranscriptRequestGuard());
+  const [paginatedTranscriptState, setPaginatedTranscriptState] = useState<{
+    recordingId: string;
+    segments: VersionedTranscriptSegment[];
+    nextCursor: string | null;
+    hasMore: boolean;
+    isLoading: boolean;
+    error: string | null;
+  } | null>(null);
+
+  const loadTranscriptFirstPage = async (record: AudioToTextRecord) => {
+    const accountKey = userProfile?.id || String(authStatus);
+    const { token, key } = transcriptRequestGuardRef.current.beginRequest(record.id, accountKey);
+    setPaginatedTranscriptState({
+      recordingId: record.id,
+      segments: [],
+      nextCursor: null,
+      hasMore: false,
+      isLoading: true,
+      error: null,
+    });
+    try {
+      const page = await fetchTranscriptPage({
+        recordingId: record.id,
+        version: record.activeTranscriptVersion,
+      });
+      if (!transcriptRequestGuardRef.current.isCurrent(token, key)) return;
+      setPaginatedTranscriptState({
+        recordingId: record.id,
+        segments: page.segments,
+        nextCursor: page.nextCursor,
+        hasMore: page.hasMore,
+        isLoading: false,
+        error: null,
+      });
+    } catch (err: any) {
+      if (!transcriptRequestGuardRef.current.isCurrent(token, key)) return;
+      setPaginatedTranscriptState({
+        recordingId: record.id,
+        segments: [],
+        nextCursor: null,
+        hasMore: false,
+        isLoading: false,
+        error: err?.message || 'Failed to load transcript.',
+      });
+    }
+  };
+
+  const loadNextTranscriptPage = async (record: AudioToTextRecord) => {
+    if (
+      !paginatedTranscriptState ||
+      paginatedTranscriptState.recordingId !== record.id ||
+      paginatedTranscriptState.isLoading ||
+      !paginatedTranscriptState.hasMore ||
+      !paginatedTranscriptState.nextCursor
+    ) {
+      return;
+    }
+    const accountKey = userProfile?.id || String(authStatus);
+    const { token, key } = transcriptRequestGuardRef.current.beginRequest(record.id, accountKey);
+    setPaginatedTranscriptState((prev) =>
+      prev && prev.recordingId === record.id ? { ...prev, isLoading: true, error: null } : prev
+    );
+    try {
+      const page = await fetchTranscriptPage({
+        recordingId: record.id,
+        version: record.activeTranscriptVersion,
+        cursor: paginatedTranscriptState.nextCursor,
+      });
+      if (!transcriptRequestGuardRef.current.isCurrent(token, key)) return;
+      setPaginatedTranscriptState((prev) =>
+        prev && prev.recordingId === record.id
+          ? {
+              recordingId: record.id,
+              segments: mergeTranscriptSegments(prev.segments, page.segments),
+              nextCursor: page.nextCursor,
+              hasMore: page.hasMore,
+              isLoading: false,
+              error: null,
+            }
+          : prev
+      );
+    } catch (err: any) {
+      if (!transcriptRequestGuardRef.current.isCurrent(token, key)) return;
+      setPaginatedTranscriptState((prev) =>
+        prev && prev.recordingId === record.id
+          ? { ...prev, isLoading: false, error: err?.message || 'Failed to load next transcript page.' }
+          : prev
+      );
+    }
+  };
+
+  const loadedTranscriptRecordIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (onRecordExpand) onRecordExpand(expandedRecordId);
-  }, [expandedRecordId, onRecordExpand]);
+    transcriptRequestGuardRef.current.invalidate();
+    if (!expandedRecordId) {
+      loadedTranscriptRecordIdRef.current = null;
+      setPaginatedTranscriptState(null);
+      return;
+    }
+    const target = audioHistory.find((h) => h.id === expandedRecordId);
+    if (target && isChunkedVersionedRecording(target)) {
+      if (loadedTranscriptRecordIdRef.current !== expandedRecordId) {
+        loadedTranscriptRecordIdRef.current = expandedRecordId;
+        void loadTranscriptFirstPage(target);
+      }
+    } else {
+      loadedTranscriptRecordIdRef.current = null;
+      setPaginatedTranscriptState(null);
+    }
+  }, [expandedRecordId, audioHistory, userProfile?.id, authStatus]);
   const [expandedStrategicAnalysisIds, setExpandedStrategicAnalysisIds] = useState<Set<string>>(new Set());
   const [expandedIntelligenceIds, setExpandedIntelligenceIds] = useState<Set<string>>(new Set());
   const [expandedExecutionIds, setExpandedExecutionIds] = useState<Set<string>>(new Set());
@@ -110,8 +284,7 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
   const [isSmartRecapOpen, setIsSmartRecapOpen] = useState(false);
   const [isGeneratingRecap, setIsGeneratingRecap] = useState(false);
 
-  // Audio Trimming Modal State
-  const [trimmerRecord, setTrimmerRecord] = useState<AudioToTextRecord | null>(null);
+  const [focusedSpeakerKey, setFocusedSpeakerKey] = useState<string | null>(null);
 
   // AH.184: Report Export Modal State
   const [reportRecord, setReportRecord] = useState<AudioToTextRecord | null>(null);
@@ -242,7 +415,7 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
     const itemKey = `${record.id}_${sourceRef}`;
     setConvertingTaskId(itemKey);
     try {
-      const payload: any = {
+      const payload: CreateTaskPayload = {
         title,
         description: `Generated from meeting "${record.fileName || 'Meeting'}" (${sourceType === 'meeting_action_item' ? 'Action Item' : 'Decision'})`,
         priority: 'medium',
@@ -260,22 +433,9 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
         payload.sourceActionItem = sourceRef;
       }
 
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/projects/${project.id}/tasks`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify(payload)
-      });
+      const data = await createTask(project.id, payload);
 
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.message || data.error || 'Failed to convert item to task');
-      }
-
-      if (data.reused) {
+      if (data.isDuplicateReused === true) {
         addNotification({
           title: 'Existing Task Linked',
           message: `Reused existing task "${data.task.title}" (Status: ${data.task.status})`,
@@ -292,7 +452,7 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
       console.error('Task conversion error:', err);
       addNotification({
         title: 'Conversion Failed',
-        message: err.message || 'Unable to create project task from item.',
+        message: err?.message || 'Unable to create project task from item.',
         type: 'error'
       });
     } finally {
@@ -444,6 +604,7 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
   // Download States
   const [showGuestDownloadPrompt, setShowGuestDownloadPrompt] = useState(false);
   const [downloadingAsset, setDownloadingAsset] = useState<{ id: string; name: string; url: string; type: 'audio' | 'transcript' } | null>(null);
+  const [isDownloading, setIsDownloading] = useState(false);
   const [selectedFormat, setSelectedFormat] = useState<string>('');
   const [bulkDownloadGroup, setBulkDownloadGroup] = useState<string | null>(null);
   const [bulkFormats, setBulkFormats] = useState<string[]>([]);
@@ -456,6 +617,8 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
   const [isOverNewProjectTarget, setIsOverNewProjectTarget] = useState<boolean>(false);
   const [itemForNewProjectDrop, setItemForNewProjectDrop] = useState<AudioToTextRecord | TextToAudioRecord | null>(null);
   const [newProjectDropName, setNewProjectDropName] = useState<string>('');
+  const [newProjectDropError, setNewProjectDropError] = useState<string | null>(null);
+  const [isCreatingProjectDrop, setIsCreatingProjectDrop] = useState<boolean>(false);
 
   // Filtering Logic
   const [editingFileName, setEditingFileName] = useState<{ id: string, name: string } | null>(null);
@@ -472,21 +635,287 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
     }
   }, [activePlaybackId, activePlaybackSegIdx]);
 
+  // Track active navigation attempt to avoid stale execution or race conditions
+  const activeNavigationIdRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (selectedRecordId) {
-      setExpandedRecordId(selectedRecordId);
-      // Determine correct tab
-      const audioRecord = audioHistory.find(h => h.id === selectedRecordId);
-      if (audioRecord) {
-        setActiveTab(audioRecord.sourceType === 'live' ? 'live' : 'recorded');
-      } else {
-        const textRecord = textHistory.find(h => h.id === selectedRecordId);
-        if (textRecord) setActiveTab('synthesis');
-      }
-      // Clear after handling
-      if (onClearSelectedRecord) onClearSelectedRecord();
+    if (!selectedRecordId) {
+      activeNavigationIdRef.current = null;
+      return;
     }
-  }, [selectedRecordId, audioHistory, textHistory, onClearSelectedRecord]);
+
+    activeNavigationIdRef.current = selectedRecordId;
+
+    // 1. Look for the recording in existing in-memory history
+    const audioRecord = audioHistory.find((h) => h.id === selectedRecordId);
+    const textRecord = textHistory.find((h) => h.id === selectedRecordId);
+
+    let targetRecord: AudioToTextRecord | TextToAudioRecord | undefined;
+    if (selectedRecordType === 'audio') {
+      targetRecord = audioRecord;
+    } else if (selectedRecordType === 'text') {
+      targetRecord = textRecord;
+    } else {
+      targetRecord = audioRecord || textRecord;
+    }
+
+    if (targetRecord) {
+      // Set the appropriate tab based on record type and deleted status
+      if (targetRecord === audioRecord && audioRecord) {
+        if (audioRecord.deletedAt) {
+          setActiveTab('trash');
+        } else {
+          setActiveTab(audioRecord.sourceType === 'live' ? 'live' : 'recorded');
+        }
+      } else if (textRecord) {
+        if (textRecord.deletedAt) {
+          setActiveTab('trash');
+        } else {
+          setActiveTab('synthesis');
+        }
+      }
+
+      // Expand the recording
+      setExpandedRecordId(selectedRecordId);
+
+      // Handle active filters that would hide the selected recording
+      const isFilteredOut =
+        statusFilter !== 'all' ||
+        startDate !== '' ||
+        endDate !== '' ||
+        projectFilter !== 'all' ||
+        Boolean(searchQuery);
+
+      if (isFilteredOut) {
+        setStatusFilter('all');
+        setStartDate('');
+        setEndDate('');
+        setProjectFilter('all');
+        if (onClearFilter) {
+          onClearFilter();
+        }
+        if (searchQuery && onClearSearch) {
+          onClearSearch();
+        }
+      }
+
+      // Bypass search filter for this record so it is immediately visible in filteredData
+      // even if searchQuery prop has not updated yet or caller lacks onClearSearch
+      setBypassedSearchRecordId(selectedRecordId);
+
+      // Successfully resolved: clear selectedRecordId in parent
+      activeNavigationIdRef.current = null;
+      if (onClearSelectedRecord) {
+        onClearSelectedRecord();
+      }
+      return;
+    }
+
+    // 2. Target record is not yet in memory.
+    // Determine the expected target record type
+    let inferredType: 'audio' | 'text' | null = selectedRecordType || null;
+    if (!inferredType) {
+      if (selectedRecordId.startsWith('rec-') || selectedRecordId.startsWith('audio-')) {
+        inferredType = 'audio';
+      } else if (selectedRecordId.startsWith('text-') || selectedRecordId.startsWith('synth-') || selectedRecordId.startsWith('trn-')) {
+        inferredType = 'text';
+      }
+    }
+
+    // A. Explicit audio target
+    if (inferredType === 'audio') {
+      const isAudioPending = effectiveIsRecordingsLoading || effectiveHasLoadedRecordings === false;
+      if (isAudioPending) {
+        setExpandedRecordId(selectedRecordId);
+        return;
+      }
+
+      if (effectiveRecordingsError) {
+        activeNavigationIdRef.current = null;
+        setExpandedRecordId(null);
+        if (addNotification) {
+          addNotification({
+            title: 'Unable to Load History',
+            message: effectiveRecordingsError,
+            type: 'error',
+          });
+        }
+        if (onClearSelectedRecord) {
+          onClearSelectedRecord();
+        }
+        return;
+      }
+
+      if (effectiveHasLoadedRecordings === true) {
+        activeNavigationIdRef.current = null;
+        setExpandedRecordId(null);
+        if (addNotification) {
+          addNotification({
+            title: 'Recording Not Found',
+            message: 'The requested recording could not be found or has been deleted.',
+            type: 'warning',
+          });
+        }
+        if (onClearSelectedRecord) {
+          onClearSelectedRecord();
+        }
+        return;
+      }
+    }
+
+    // B. Explicit text target
+    if (inferredType === 'text') {
+      const isTextPending = effectiveIsTranscriptionsLoading || effectiveHasLoadedTranscriptions === false;
+      if (isTextPending) {
+        setExpandedRecordId(selectedRecordId);
+        return;
+      }
+
+      if (effectiveTranscriptionsError) {
+        activeNavigationIdRef.current = null;
+        setExpandedRecordId(null);
+        if (addNotification) {
+          addNotification({
+            title: 'Unable to Load History',
+            message: effectiveTranscriptionsError,
+            type: 'error',
+          });
+        }
+        if (onClearSelectedRecord) {
+          onClearSelectedRecord();
+        }
+        return;
+      }
+
+      if (effectiveHasLoadedTranscriptions === true) {
+        activeNavigationIdRef.current = null;
+        setExpandedRecordId(null);
+        if (addNotification) {
+          addNotification({
+            title: 'Recording Not Found',
+            message: 'The requested recording could not be found or has been deleted.',
+            type: 'warning',
+          });
+        }
+        if (onClearSelectedRecord) {
+          onClearSelectedRecord();
+        }
+        return;
+      }
+    }
+
+    // C. Unknown target type (inferrence was not strictly audio or text)
+    if (!inferredType) {
+      const isAudioPending = effectiveIsRecordingsLoading || effectiveHasLoadedRecordings === false;
+      const isTextPending = effectiveIsTranscriptionsLoading || effectiveHasLoadedTranscriptions === false;
+
+      // If either collection is still loading, wait
+      if (isAudioPending || isTextPending) {
+        setExpandedRecordId(selectedRecordId);
+        return;
+      }
+
+      // If both completed and there are errors
+      if (effectiveRecordingsError && effectiveTranscriptionsError) {
+        activeNavigationIdRef.current = null;
+        setExpandedRecordId(null);
+        if (addNotification) {
+          addNotification({
+            title: 'Unable to Load History',
+            message: effectiveRecordingsError || effectiveTranscriptionsError,
+            type: 'error',
+          });
+        }
+        if (onClearSelectedRecord) {
+          onClearSelectedRecord();
+        }
+        return;
+      }
+
+      // If both completed successfully and neither found the record
+      const bothLoaded = effectiveHasLoadedRecordings === true && effectiveHasLoadedTranscriptions === true;
+      if (bothLoaded && !effectiveRecordingsError && !effectiveTranscriptionsError) {
+        activeNavigationIdRef.current = null;
+        setExpandedRecordId(null);
+        if (addNotification) {
+          addNotification({
+            title: 'Recording Not Found',
+            message: 'The requested recording could not be found or has been deleted.',
+            type: 'warning',
+          });
+        }
+        if (onClearSelectedRecord) {
+          onClearSelectedRecord();
+        }
+        return;
+      }
+
+      // If one failed and the other completed with empty result
+      if (effectiveRecordingsError || effectiveTranscriptionsError) {
+        activeNavigationIdRef.current = null;
+        setExpandedRecordId(null);
+        if (addNotification) {
+          addNotification({
+            title: 'Unable to Load History',
+            message: (effectiveRecordingsError || effectiveTranscriptionsError)!,
+            type: 'error',
+          });
+        }
+        if (onClearSelectedRecord) {
+          onClearSelectedRecord();
+        }
+        return;
+      }
+    }
+
+    // D. Fallback only if completion flags are completely omitted (undefined)
+    const timer = setTimeout(() => {
+      // Re-verify after timeout in case data arrived
+      if (activeNavigationIdRef.current !== selectedRecordId) return;
+
+      const lateAudio = audioHistory.find((h) => h.id === selectedRecordId);
+      const lateText = textHistory.find((h) => h.id === selectedRecordId);
+      if (lateAudio || lateText) return;
+
+      // Definitively not found: notify user and clear selection safely
+      activeNavigationIdRef.current = null;
+      setExpandedRecordId(null);
+      if (addNotification) {
+        addNotification({
+          title: 'Recording Not Found',
+          message: 'The requested recording could not be found or has been deleted.',
+          type: 'warning',
+        });
+      }
+      if (onClearSelectedRecord) {
+        onClearSelectedRecord();
+      }
+    }, 300);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [
+    selectedRecordId,
+    selectedRecordType,
+    audioHistory,
+    textHistory,
+    effectiveIsRecordingsLoading,
+    effectiveHasLoadedRecordings,
+    effectiveRecordingsError,
+    effectiveIsTranscriptionsLoading,
+    effectiveHasLoadedTranscriptions,
+    effectiveTranscriptionsError,
+    statusFilter,
+    startDate,
+    endDate,
+    projectFilter,
+    searchQuery,
+    onClearSelectedRecord,
+    onClearFilter,
+    onClearSearch,
+    addNotification,
+  ]);
 
   const filteredData = useMemo(() => {
     const isWithinDateRange = (itemDateStr: string) => {
@@ -541,6 +970,11 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
     };
 
     const matchesSearch = (item: any) => {
+      // Narrowly scoped navigation bypass: if this item is the target of external navigation,
+      // it remains visible even if a previous search query does not match it.
+      if (bypassedSearchRecordId && item.id === bypassedSearchRecordId) {
+        return true;
+      }
       if (!searchQuery) return true;
       const query = searchQuery.toLowerCase();
       
@@ -599,7 +1033,7 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
         matchesSearch(h)
       );
     }
-  }, [activeTab, audioHistory, textHistory, startDate, endDate, statusFilter, projectFilter, searchQuery]);
+  }, [activeTab, audioHistory, textHistory, startDate, endDate, statusFilter, projectFilter, searchQuery, bypassedSearchRecordId]);
 
   const toggleSelect = (id: string) => {
     setSelectedIds(prev => {
@@ -792,35 +1226,58 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
   };
 
   const handleDownloadConfirm = async () => {
-    if (!downloadingAsset || !selectedFormat) return;
+    if (!downloadingAsset || !selectedFormat || isDownloading) return;
 
+    setIsDownloading(true);
     let contentUrl = downloadingAsset.url;
     const format = selectedFormat.toLowerCase();
 
-    if (downloadingAsset.type === 'transcript') {
-      const record = audioHistory.find(h => h.id === downloadingAsset.id);
-      if (record) {
-        const segments = record.transcript.map((s, idx) => ({
-          speaker: record.speakerMap[s.speaker] || s.speaker,
-          text: s.text,
-          isBookmarked: record.bookmarks.some(b => b.segmentIndex === idx)
-        }));
-        contentUrl = generateTranscriptBlob(segments, format);
-      }
-    }
-
     try {
+      if (downloadingAsset.type === 'transcript') {
+        const record = audioHistory.find(h => h.id === downloadingAsset.id);
+        if (record) {
+          if (format === 'pdf') {
+            if (authStatus !== AuthStatus.LOGGED_IN) {
+              addNotification({
+                title: 'Sign In Required',
+                message: 'Sign in is required to export transcripts as PDF.',
+                type: 'error'
+              });
+              setDownloadingAsset(null);
+              setSelectedFormat('');
+              return;
+            }
+            await exportTranscriptPdf({
+              fileName: downloadingAsset.name,
+              recordingId: record.id,
+              version: record.activeTranscriptVersion,
+              isPersisted: true,
+              isAuthenticated: true,
+            });
+            setDownloadingAsset(null);
+            setSelectedFormat('');
+            return;
+          }
+
+          // Speaker mapping & timestamp contract: resolveSpeakerDisplayName(record.speakerMap, s.speaker); startTime: s.startTime
+          const segments = await loadExportTranscriptSegments({ record });
+          const exportOptions = (segments as any)?.exportOptions || resolveExportLanguageOptions(record);
+          contentUrl = generateTranscriptBlob(segments, format, exportOptions);
+        }
+      }
+
       await executeDownload(downloadingAsset.name, contentUrl, selectedFormat);
-    } catch (err) {
+      setDownloadingAsset(null);
+      setSelectedFormat('');
+    } catch (err: any) {
       addNotification({
         title: 'Download Error',
-        message: 'Download failed. Please check browser permissions.',
+        message: err?.message || 'Download failed. Please check browser permissions.',
         type: 'error'
       });
+    } finally {
+      setIsDownloading(false);
     }
-    
-    setDownloadingAsset(null);
-    setSelectedFormat('');
   };
 
   const startBulkDownload = async () => {
@@ -845,13 +1302,36 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
         for (const record of projectAudio) {
           const currentDelay = delay;
           setTimeout(async () => {
-            const segments = record.transcript.map((s, idx) => ({
-              speaker: record.speakerMap[s.speaker] || s.speaker,
-              text: s.text,
-              isBookmarked: record.bookmarks.some(b => b.segmentIndex === idx)
-            }));
-            const contentUrl = generateTranscriptBlob(segments, format);
-            await executeDownload(`${record.fileName}_transcript`, contentUrl, format);
+            try {
+              if (fmt === 'pdf') {
+                if (authStatus !== AuthStatus.LOGGED_IN) {
+                  addNotification({
+                    title: 'Sign In Required',
+                    message: 'Sign in is required to export transcripts as PDF.',
+                    type: 'error'
+                  });
+                  return;
+                }
+                await exportTranscriptPdf({
+                  fileName: `${record.fileName}_transcript`,
+                  recordingId: record.id,
+                  version: record.activeTranscriptVersion,
+                  isPersisted: true,
+                  isAuthenticated: true,
+                });
+              } else {
+                const segments = await loadExportTranscriptSegments({ record });
+                const exportOptions = (segments as any)?.exportOptions || resolveExportLanguageOptions(record);
+                const contentUrl = generateTranscriptBlob(segments, format, exportOptions);
+                await executeDownload(`${record.fileName}_transcript`, contentUrl, format);
+              }
+            } catch (err: any) {
+              addNotification({
+                title: 'Download Error',
+                message: err?.message || `Failed to export ${record.fileName} as ${format.toUpperCase()}.`,
+                type: 'error'
+              });
+            }
           }, currentDelay);
           delay += delayStep;
         }
@@ -896,7 +1376,7 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
       const newBookmark: Bookmark = {
         id: Math.random().toString(36).substr(2, 9),
         segmentIndex: segIdx,
-        speaker: record.speakerMap[seg.speaker] || seg.speaker,
+        speaker: resolveSpeakerDisplayName(record.speakerMap, seg.speaker),
         text: seg.text,
         timestamp: Date.now(),
         userName: userProfile?.displayName || userProfile?.name || 'Guest'
@@ -1033,39 +1513,50 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
     setIsOverNewProjectTarget(false);
   };
 
-  const handleConfirmNewProjectMove = () => {
-    if (!itemForNewProjectDrop || !newProjectDropName.trim()) return;
+  const handleConfirmNewProjectMove = async () => {
+    if (!itemForNewProjectDrop || !newProjectDropName.trim() || isCreatingProjectDrop) return;
     const projName = newProjectDropName.trim();
-    
-    // Create the project via onAddGroup
-    onAddGroup(projName);
+    setNewProjectDropError(null);
+    setIsCreatingProjectDrop(true);
 
-    // Reassign the recording
-    if ('fileName' in itemForNewProjectDrop) {
-      onUpdateAudio({
-        ...itemForNewProjectDrop,
-        group: projName
-      });
-      addNotification({
-        title: 'Project Created & Recording Reassigned',
-        message: `Created project "${projName}" and moved "${itemForNewProjectDrop.fileName}".`,
-        type: 'success'
-      });
-    } else {
-      onUpdateText({
-        ...itemForNewProjectDrop,
-        group: projName
-      });
-      addNotification({
-        title: 'Project Created & Synthesis Reassigned',
-        message: `Created project "${projName}" and moved synthesis.`,
-        type: 'success'
-      });
+    try {
+      const createdId = await onAddGroup(projName);
+      if (typeof createdId !== 'string' || !createdId.trim()) {
+        return;
+      }
+
+      // Reassign the recording only after project creation succeeds
+      if ('fileName' in itemForNewProjectDrop) {
+        onUpdateAudio({
+          ...itemForNewProjectDrop,
+          group: projName
+        });
+        addNotification({
+          title: 'Project Created & Recording Reassigned',
+          message: `Created project "${projName}" and moved "${itemForNewProjectDrop.fileName}".`,
+          type: 'success'
+        });
+      } else {
+        onUpdateText({
+          ...itemForNewProjectDrop,
+          group: projName
+        });
+        addNotification({
+          title: 'Project Created & Synthesis Reassigned',
+          message: `Created project "${projName}" and moved synthesis.`,
+          type: 'success'
+        });
+      }
+
+      setItemForNewProjectDrop(null);
+      setNewProjectDropName('');
+      setNewProjectDropError(null);
+      handleDragEnd();
+    } catch (err: any) {
+      setNewProjectDropError(err?.message || 'Failed to create project.');
+    } finally {
+      setIsCreatingProjectDrop(false);
     }
-
-    setItemForNewProjectDrop(null);
-    setNewProjectDropName('');
-    handleDragEnd();
   };
 
   const handleDropOnProject = (targetGroupName: string) => {
@@ -1248,7 +1739,7 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
     setIsAnalyzing(record.id);
     try {
       const plan = userProfile?.plan || 'guest';
-      const fullTranscript = record.transcript.map(t => `${record.speakerMap[t.speaker] || t.speaker}: ${t.text}`).join('\n');
+      const fullTranscript = record.transcript.map(t => `${resolveSpeakerDisplayName(record.speakerMap, t.speaker)}: ${t.text}`).join('\n');
       const intelligence = await processUnifiedMeetingIntelligence(fullTranscript, plan);
       
       if (intelligence) {
@@ -1301,7 +1792,7 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
 
     setIsAnalyzing(record.id);
     try {
-      const fullTranscript = record.transcript.map(s => `${record.speakerMap[s.speaker] || s.speaker}: ${s.text}`).join('\n');
+      const fullTranscript = record.transcript.map(s => `${resolveSpeakerDisplayName(record.speakerMap, s.speaker)}: ${s.text}`).join('\n');
       const intelligence = await processUnifiedMeetingIntelligence(fullTranscript, userProfile?.plan || 'guest');
       
       await incrementThinkingUsage();
@@ -1410,11 +1901,16 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
 
       {/* Invite Members Modal */}
       {projectToManage && (
-        <div className="fixed inset-0 bg-brand-primary/60 backdrop-blur-sm z-[250] flex items-center justify-center p-6 sm:p-0">
-          <div className="bg-white rounded-2xl p-7 max-w-[320px] w-full space-y-7 shadow-2xl animate-in zoom-in-95 border border-brand-divider/20">
-            <div className="flex items-start justify-between">
+        <div className="fixed inset-0 bg-brand-primary/60 backdrop-blur-sm z-[250] flex items-center justify-center p-4 sm:p-6">
+          <div 
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="history-collab-modal-title"
+            className="bg-white rounded-2xl p-6 sm:p-7 max-w-md w-full max-h-[85vh] flex flex-col shadow-2xl animate-in zoom-in-95 border border-brand-divider/20"
+          >
+            <div className="flex items-start justify-between shrink-0 pb-4 border-b border-slate-100">
               <div className="space-y-1">
-                <h2 className="text-[22px] font-black text-brand-primary tracking-tight leading-tight uppercase">Project <br/>Collaboration</h2>
+                <h2 id="history-collab-modal-title" className="text-xl sm:text-[22px] font-black text-brand-primary tracking-tight leading-tight uppercase">Project Collaboration</h2>
                 <p className="text-slate-500 text-[12px] font-bold leading-tight">
                   Manage access for <span className="text-brand-primary font-black uppercase">{projectToManage.name}</span>
                 </p>
@@ -1422,19 +1918,20 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
               <button 
                 onClick={() => setProjectToManage(null)} 
                 className="text-slate-400 hover:text-brand-primary transition-colors p-1"
+                aria-label="Close collaboration modal"
               >
                 <i className="fa-solid fa-xmark text-xl"></i>
               </button>
             </div>
 
-            <div className="space-y-6">
+            <div className="space-y-6 overflow-y-auto custom-scrollbar flex-1 py-4 pr-1">
                {/* Team Members List */}
-               <div className="space-y-3">
+               <div className="space-y-3 text-left">
                 <label className="text-[10px] font-black text-slate-400 uppercase tracking-[0.15em]">Team members</label>
-                <div className="space-y-2 max-h-48 overflow-y-auto custom-scrollbar pr-1">
+                <div className="space-y-2 max-h-56 overflow-y-auto custom-scrollbar pr-1">
                   <div className="flex items-center justify-between p-3 bg-slate-50 rounded-xl border border-slate-100 text-left">
-                    <div className="flex items-center space-x-3">
-                      <div className="w-9 h-9 bg-brand-primary text-white rounded-xl flex items-center justify-center text-[12px] font-black shadow-lg shadow-brand-primary/20 overflow-hidden">
+                    <div className="flex items-center space-x-3 min-w-0">
+                      <div className="w-9 h-9 bg-brand-primary text-slate-900 rounded-xl flex items-center justify-center text-[12px] font-black shadow-lg shadow-brand-primary/20 overflow-hidden shrink-0">
                         {projectToManage.ownerEmail === userProfile?.email && (userProfile?.photoURL || userProfile?.avatarUrl) ? (
                           <img 
                             src={userProfile.photoURL || userProfile.avatarUrl} 
@@ -1459,8 +1956,8 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
                     </div>
                   ) : projectMembers.map((member, i) => (
                     <div key={i} className="flex items-center justify-between p-3 bg-white rounded-xl border border-slate-100 text-left">
-                      <div className="flex items-center space-x-3">
-                        <div className="w-9 h-9 bg-slate-100 text-slate-400 rounded-xl flex items-center justify-center text-[11px] font-black border border-slate-200 uppercase overflow-hidden">
+                      <div className="flex items-center space-x-3 min-w-0">
+                        <div className="w-9 h-9 bg-slate-100 text-slate-400 rounded-xl flex items-center justify-center text-[11px] font-black border border-slate-200 uppercase overflow-hidden shrink-0">
                           {member.photoURL || member.avatarUrl ? (
                             <img 
                               src={member.photoURL || member.avatarUrl} 
@@ -1495,7 +1992,7 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
                 return (
                   <div className="space-y-3 text-left">
                     <label className="text-[10px] font-black text-slate-400 uppercase tracking-[0.15em]">Invite new member</label>
-                    <div className="space-y-2">
+                    <div className="space-y-2.5">
                       <input 
                         type="email"
                         placeholder="colleague@company.com"
@@ -1503,7 +2000,7 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
                         value={inviteEmail}
                         onChange={(e) => setInviteEmail(e.target.value)}
                       />
-                      <div className="flex gap-2">
+                      <div className="flex flex-col sm:flex-row gap-2">
                         <div className="relative flex-1">
                           <select 
                             className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 text-[12px] font-black text-brand-primary outline-none focus:ring-2 focus:ring-brand-primary/30 transition-all appearance-none cursor-pointer uppercase tracking-widest"
@@ -1531,7 +2028,7 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
                               }
                             }
                           }}
-                          className="bg-brand-primary text-white px-5 py-3 rounded-xl text-[11px] font-black uppercase tracking-[0.1em] hover:shadow-lg active:scale-95 transition-all shadow-md shadow-brand-primary/20 disabled:opacity-50"
+                          className="bg-brand-primary text-slate-900 px-5 py-3 rounded-xl text-[11px] font-black uppercase tracking-[0.1em] hover:bg-blue-400 active:scale-95 transition-all shadow-md shadow-brand-primary/20 disabled:opacity-50 shrink-0"
                         >
                           {isInviting ? '...' : 'INVITE'}
                         </button>
@@ -1542,10 +2039,10 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
               })()}
             </div>
 
-            <div className="pt-2">
+            <div className="pt-4 border-t border-slate-100 shrink-0">
               <button 
                 onClick={() => setProjectToManage(null)}
-                className="w-full py-4.5 bg-brand-primary text-white rounded-xl font-black tracking-[0.2em] text-[12px] shadow-2xl shadow-brand-primary/30 active:scale-[0.98] transition-all uppercase"
+                className="w-full py-3.5 bg-brand-primary text-slate-900 rounded-xl font-black tracking-[0.2em] text-[12px] shadow-2xl shadow-brand-primary/30 hover:bg-blue-400 active:scale-[0.98] transition-all uppercase"
               >
                 DONE
               </button>
@@ -1555,29 +2052,64 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
       )}
 
       {downloadingAsset && (
-        <div className="fixed inset-0 bg-brand-primary/60 backdrop-blur-sm z-[200] flex items-center justify-center p-6 text-left">
-          <div className="bg-white rounded-lg p-10 max-w-sm w-full space-y-8 shadow-2xl animate-in zoom-in-95">
-            <div className="text-center space-y-2">
-              <h2 className="text-brand-primary">Download intelligence</h2>
-              <p className="text-slate-500 text-sm">Target: {downloadingAsset?.name}</p>
+        <div className="fixed inset-0 bg-brand-primary/60 backdrop-blur-sm z-[200] flex items-center justify-center p-4 sm:p-6 text-left">
+          <div 
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="download-modal-title"
+            className="bg-white rounded-2xl p-6 sm:p-8 max-w-md w-full max-h-[85vh] flex flex-col space-y-6 shadow-2xl animate-in zoom-in-95 border border-brand-divider/20"
+          >
+            <div className="text-center space-y-1.5 shrink-0">
+              <h2 id="download-modal-title" className="text-brand-primary text-xl sm:text-2xl font-bold">Download Intelligence</h2>
+              <p className="text-slate-500 text-xs sm:text-sm truncate max-w-xs mx-auto">Target: {downloadingAsset?.name}</p>
             </div>
-            <div className="space-y-4">
-              <label className="text-[13px] font-medium text-slate-400 tracking-widest">Select output format</label>
-              <div className="grid grid-cols-2 gap-3">
+            
+            <div className="space-y-3.5 flex-1 overflow-y-auto custom-scrollbar py-1">
+              <label className="text-[12px] font-bold uppercase tracking-wider text-slate-500 block">Select output format</label>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 {downloadingAsset?.type === 'transcript' ? (
                   ['TXT', 'DOCX', 'PDF'].map(fmt => (
-                    <button key={fmt} onClick={() => setSelectedFormat(fmt)} className={`py-3 rounded-lg text-[13px] font-medium border-2 transition-all ${selectedFormat === fmt ? 'bg-brand-primary text-white border-brand-primary' : 'bg-brand-background text-slate-400 border-brand-divider/20 hover:border-brand-primary'}`}>{fmt}</button>
+                    <button 
+                      key={fmt} 
+                      type="button"
+                      onClick={() => setSelectedFormat(fmt)} 
+                      className={`py-3 px-2 rounded-xl text-xs font-bold border-2 transition-all flex items-center justify-center ${selectedFormat === fmt ? 'bg-brand-primary text-slate-900 border-brand-primary shadow-sm scale-[1.02]' : 'bg-slate-50 text-slate-600 border-slate-200 hover:border-brand-primary/40 hover:bg-white'}`}
+                    >
+                      {fmt}
+                    </button>
                   ))
                 ) : (
                   ['WAV', 'MP3'].map(fmt => (
-                    <button key={fmt} onClick={() => setSelectedFormat(fmt)} className={`py-3 rounded-lg text-[13px] font-medium border-2 transition-all ${selectedFormat === fmt ? 'bg-brand-primary text-white border-brand-primary' : 'bg-brand-background text-slate-400 border-brand-divider/20 hover:border-brand-primary'}`}>{fmt}</button>
+                    <button 
+                      key={fmt} 
+                      type="button"
+                      onClick={() => setSelectedFormat(fmt)} 
+                      className={`py-3 px-2 rounded-xl text-xs font-bold border-2 transition-all flex items-center justify-center ${selectedFormat === fmt ? 'bg-brand-primary text-slate-900 border-brand-primary shadow-sm scale-[1.02]' : 'bg-slate-50 text-slate-600 border-slate-200 hover:border-brand-primary/40 hover:bg-white'}`}
+                    >
+                      {fmt}
+                    </button>
                   ))
                 )}
               </div>
             </div>
-            <div className="flex flex-col space-y-3">
-              <button onClick={handleDownloadConfirm} disabled={!selectedFormat} className="w-full py-4 bg-brand-primary text-white rounded-lg font-medium tracking-widest text-[13px] disabled:opacity-50 transition-all shadow-lg">Confirm & initialize download</button>
-              <button onClick={() => setDownloadingAsset(null)} className="text-[13px] font-medium text-slate-400 text-center hover:text-brand-primary transition-colors">Cancel request</button>
+
+            <div className="flex flex-col space-y-2.5 pt-2 border-t border-slate-100 shrink-0">
+              <button 
+                type="button"
+                onClick={handleDownloadConfirm} 
+                disabled={!selectedFormat || isDownloading} 
+                className="w-full py-3.5 bg-brand-primary text-slate-900 rounded-xl font-bold tracking-wider text-xs uppercase disabled:opacity-50 transition-all shadow-md hover:bg-blue-400 active:scale-[0.98]"
+              >
+                {isDownloading ? 'Exporting...' : 'Confirm & Initialize Download'}
+              </button>
+              <button 
+                type="button"
+                onClick={() => setDownloadingAsset(null)} 
+                disabled={isDownloading} 
+                className="text-xs font-semibold text-slate-400 text-center hover:text-slate-600 transition-colors py-1 disabled:opacity-50"
+              >
+                Cancel Request
+              </button>
             </div>
           </div>
         </div>
@@ -1695,7 +2227,10 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
                 autoFocus
                 placeholder="e.g. Product Strategy, Marketing 2026, Q3 Reviews"
                 value={newProjectDropName}
-                onChange={(e) => setNewProjectDropName(e.target.value)}
+                onChange={(e) => {
+                  setNewProjectDropName(e.target.value);
+                  if (newProjectDropError) setNewProjectDropError(null);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && newProjectDropName.trim()) {
                     handleConfirmNewProjectMove();
@@ -1703,27 +2238,34 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
                 }}
                 className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 text-sm font-semibold text-brand-primary outline-none focus:ring-2 focus:ring-brand-primary focus:border-brand-primary transition-all"
               />
+              {newProjectDropError && (
+                <p role="alert" data-testid="history-create-project-error" className="text-xs font-medium text-rose-600">
+                  {newProjectDropError}
+                </p>
+              )}
             </div>
 
             <div className="flex items-center justify-end gap-3 pt-2">
               <button
                 type="button"
+                disabled={isCreatingProjectDrop}
                 onClick={() => {
                   setItemForNewProjectDrop(null);
                   setNewProjectDropName('');
+                  setNewProjectDropError(null);
                 }}
-                className="px-5 py-2.5 text-xs font-bold text-slate-500 hover:text-slate-800 transition-colors"
+                className="px-5 py-2.5 text-xs font-bold text-slate-500 hover:text-slate-800 transition-colors disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                disabled={!newProjectDropName.trim()}
+                disabled={!newProjectDropName.trim() || isCreatingProjectDrop}
                 onClick={handleConfirmNewProjectMove}
                 className="px-6 py-2.5 bg-brand-primary hover:bg-brand-primary/90 text-white rounded-xl text-xs font-bold shadow-lg disabled:opacity-40 transition-all flex items-center gap-2"
               >
                 <FolderPlus className="w-4 h-4" />
-                <span>Create & Move Recording</span>
+                <span>{isCreatingProjectDrop ? 'Creating...' : 'Create & Move Recording'}</span>
               </button>
             </div>
           </div>
@@ -2300,7 +2842,11 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
                 <div className="flex justify-between items-start">
                   <div className="space-y-1">
                     <span className="text-[11px] font-medium text-brand-primary uppercase tracking-widest">{b.recordName}</span>
-                    <h4 className="text-[13px] font-medium text-slate-400 uppercase tracking-widest">{b.speaker}</h4>
+                    <h4 className="text-[13px] font-medium text-slate-400 uppercase tracking-widest">
+                      {b.fullRecord?.transcript?.[b.segmentIndex]?.speaker
+                        ? resolveSpeakerDisplayName(b.fullRecord.speakerMap, b.fullRecord.transcript[b.segmentIndex].speaker)
+                        : (b.speaker || 'Speaker')}
+                    </h4>
                   </div>
                   <button 
                     onClick={() => {
@@ -2639,26 +3185,6 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
                                       <span>Report</span>
                                     </button>
 
-                                    {/* Audio Trim Button */}
-                                    <button 
-                                      onClick={() => {
-                                        if (usageStats.mode === 'guest') {
-                                          addNotification({
-                                            title: 'Feature Restricted',
-                                            message: 'Audio trimming requires an authenticated account. Please sign in.',
-                                            type: 'error'
-                                          });
-                                          return;
-                                        }
-                                        setTrimmerRecord(item);
-                                      }}
-                                      className="px-3.5 py-3.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-indigo-700 font-black text-[9px] uppercase tracking-wider flex items-center gap-1.5 shadow-sm transition-all active:scale-95 border border-slate-200"
-                                      title="Trim Audio: Create derived clip with aligned transcripts"
-                                    >
-                                      <Scissors className="w-3 h-3 text-indigo-600" />
-                                      <span>Trim</span>
-                                    </button>
-
                                     <button 
                                       onClick={() => {
                                         if (usageStats.mode === 'guest') {
@@ -2710,7 +3236,7 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
                                className={`p-4 bg-white rounded-lg border shadow-sm transition-all hover:border-brand-primary/30 ${activePlaybackId === item.id && activePlaybackSegIdx === sIdx && playbackStatus === 'playing' ? 'border-brand-secondary ring-1 ring-brand-secondary scale-[1.01]' : 'border-brand-divider/10'}`}
                              >
                                 <div className="flex justify-between items-start mb-1.5">
-                                   <span className="text-[11px] font-medium text-slate-400 uppercase tracking-widest block font-mono">{item.speakerMap[seg.speaker] || seg.speaker}</span>
+                                   <span className="text-[11px] font-medium text-slate-400 uppercase tracking-widest block font-mono">{resolveSpeakerDisplayName(item.speakerMap, seg.speaker)}</span>
                                    <div className="flex space-x-2">
                                       <button onClick={() => handlePlaySegment(item, seg, sIdx)} className="text-brand-primary hover:text-brand-secondary transition-colors">
                                          <i className={`fa-solid ${activePlaybackId === item.id && activePlaybackSegIdx === sIdx && playbackStatus === 'playing' ? 'fa-pause' : 'fa-play'} text-[11px]`}></i>
@@ -3120,8 +3646,14 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
 
                               {expandedIntelligenceIds.has(item.id) && (
                                 <div className="p-8 border-t border-brand-primary/10 bg-white/50 space-y-10 animate-in slide-in-from-top-2 duration-300">
-                                  {item.meetingIntelligence && !isThinkingLimitReached ? (
-                                    <MeetingIntelligenceView intelligence={item.meetingIntelligence} />
+                                  {(item.meetingIntelligence || item.keywordIntelligence || item.keywordAnalysisStatus) && !isThinkingLimitReached ? (
+                                    <MeetingIntelligenceView
+                                      intelligence={item.meetingIntelligence}
+                                      keywordIntelligence={item.keywordIntelligence}
+                                      keywordAnalysisStatus={item.keywordAnalysisStatus}
+                                      activeTranscriptVersion={item.activeTranscriptVersion}
+                                      contentHash={item.contentHash}
+                                    />
                                   ) : isThinkingLimitReached ? (
                                     renderThinkingLimitMessage()
                                   ) : (
@@ -3160,6 +3692,9 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
                                   {item.executionTracker && !isThinkingLimitReached ? (
                                     <ExecutionTrackerView 
                                       tracker={item.executionTracker} 
+                                      projectId={item.projectId || (item.projectIds && item.projectIds[0]) || projects.find(p => p.name === item.group)?.id}
+                                      recordingId={item.id}
+                                      projects={projects}
                                       onChangeTracker={(updatedTracker) => {
                                         onUpdateAudio({
                                           ...item,
@@ -3307,6 +3842,22 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
                             </div>
                           )}
 
+                          {/* Meeting-local Speaker Identities */}
+                          <SpeakerIdentityEditor
+                            recordingId={item.id}
+                            transcript={item.transcript}
+                            speakers={item.speakers}
+                            speakerMap={item.speakerMap}
+                            canEdit={checkPermission(item, 'edit')}
+                            isGuest={authStatus === AuthStatus.GUEST}
+                            isPersisted={authStatus === AuthStatus.LOGGED_IN}
+                            onSpeakerMapUpdated={(nextSpeakerMap) => {
+                              onUpdateAudio({ ...item, speakerMap: nextSpeakerMap });
+                            }}
+                            focusedSpeakerKey={focusedSpeakerKey}
+                            onFocusedSpeakerCleared={() => setFocusedSpeakerKey(null)}
+                          />
+
                           {/* Full Transcript with Bookmarking */}
                           <div className="space-y-6">
                             <div className="flex items-center justify-between ml-1">
@@ -3324,21 +3875,71 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
                               ref={activePlaybackId === item.id ? transcriptContainerRef : null}
                               className={`grid gap-4 transition-all duration-500 ${isConversationMode ? 'grid-cols-1 max-w-3xl mx-auto' : 'grid-cols-1 md:grid-cols-2'}`}
                             >
-                              {(item.transcript || []).map((seg, sIdx) => {
+                              {(() => {
+                                const isChunked = isChunkedVersionedRecording(item);
+                                const activePageState =
+                                  isChunked && paginatedTranscriptState?.recordingId === item.id
+                                    ? paginatedTranscriptState
+                                    : null;
+                                const displayedSegments = activePageState
+                                  ? activePageState.segments
+                                  : (item.transcript || []);
+
+                                if (activePageState?.isLoading && displayedSegments.length === 0) {
+                                  return (
+                                    <div className="col-span-full py-8 text-center text-xs font-mono text-slate-400">
+                                      Loading transcript segments...
+                                    </div>
+                                  );
+                                }
+                                if (activePageState?.error && displayedSegments.length === 0) {
+                                  return (
+                                    <div className="col-span-full py-6 px-4 bg-red-50 border border-red-200 rounded-lg text-center space-y-2">
+                                      <p className="text-xs font-medium text-red-700">{activePageState.error}</p>
+                                      <button
+                                        type="button"
+                                        onClick={() => void loadTranscriptFirstPage(item)}
+                                        className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider bg-white border border-red-300 text-red-700 rounded-md hover:bg-red-50"
+                                      >
+                                        Retry
+                                      </button>
+                                    </div>
+                                  );
+                                }
+                                if (displayedSegments.length === 0) {
+                                  return (
+                                    <div className="col-span-full py-8 text-center text-xs font-mono text-slate-400">
+                                      No transcript segments available.
+                                    </div>
+                                  );
+                                }
+
+                                return displayedSegments.map((seg, sIdx) => {
                                 const isBookmarked = (item.bookmarks || []).some(b => b.segmentIndex === sIdx);
                                 const isActive = activePlaybackId === item.id && activePlaybackSegIdx === sIdx && playbackStatus === 'playing';
                                 
                                 return (
                                   <div 
-                                    key={sIdx} 
+                                    key={seg.segmentId || sIdx} 
                                     data-segment-index={sIdx}
                                     className={`p-6 rounded-lg border transition-all duration-300 ${isActive ? 'bg-brand-secondary/5 border-brand-secondary shadow-lg scale-[1.02] z-10' : 'bg-white border-brand-divider/10 shadow-sm'} ${isConversationMode ? 'relative' : ''}`}
                                   >
                                     <div className="flex justify-between items-start mb-3">
                                       <div className="flex items-center space-x-2">
-                                        <span className={`text-[11px] font-bold uppercase tracking-widest font-mono ${isActive ? 'text-brand-secondary' : 'text-slate-400'}`}>
-                                          {item.speakerMap[seg.speaker] || seg.speaker}
-                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() => setFocusedSpeakerKey(seg.speaker)}
+                                          disabled={!checkPermission(item, 'edit') || authStatus === AuthStatus.GUEST}
+                                          className={`inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-widest font-mono rounded px-1.5 py-0.5 transition-colors disabled:cursor-default text-left ${
+                                            isActive ? 'text-brand-secondary' : 'text-slate-500 hover:text-brand-primary hover:bg-slate-100'
+                                          } group`}
+                                          title={checkPermission(item, 'edit') && authStatus !== AuthStatus.GUEST ? `Edit speaker identity for ${resolveSpeakerDisplayName(item.speakerMap, seg.speaker)}` : undefined}
+                                        >
+                                          <span>{resolveSpeakerDisplayName(item.speakerMap, seg.speaker)}</span>
+                                          {checkPermission(item, 'edit') && authStatus !== AuthStatus.GUEST && (
+                                            <i className="fa-solid fa-pen text-[9px] opacity-0 group-hover:opacity-100 text-slate-400 transition-opacity"></i>
+                                          )}
+                                        </button>
                                         {isActive && (
                                           <span className="flex space-x-0.5">
                                             <span className="w-1 h-3 bg-brand-secondary rounded-full animate-pulse"></span>
@@ -3368,8 +3969,30 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
                                     </p>
                                   </div>
                                 );
-                              })}
+                              });
+                              })()}
                             </div>
+                            {isChunkedVersionedRecording(item) && paginatedTranscriptState?.recordingId === item.id && paginatedTranscriptState.segments.length > 0 && (
+                              <div className="mt-4 flex flex-col items-center gap-2">
+                                {paginatedTranscriptState.error && (
+                                  <p className="text-xs text-red-600">{paginatedTranscriptState.error}</p>
+                                )}
+                                {paginatedTranscriptState.hasMore ? (
+                                  <button
+                                    type="button"
+                                    disabled={paginatedTranscriptState.isLoading}
+                                    onClick={() => void loadNextTranscriptPage(item)}
+                                    className="px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider bg-brand-primary text-[#0F172A] hover:opacity-90 disabled:opacity-50"
+                                  >
+                                    {paginatedTranscriptState.isLoading ? 'Loading More...' : 'Load More Segments'}
+                                  </button>
+                                ) : (
+                                  <span className="text-[11px] font-mono uppercase tracking-widest text-slate-400">
+                                    End of transcript ({paginatedTranscriptState.segments.length} segments)
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </div>
                         </div>
                       )}
@@ -3526,49 +4149,6 @@ const HistoryDashboard: React.FC<HistoryDashboardProps> = ({
         isGenerating={isGeneratingRecap}
         onRegenerate={handleRegenerateRecap}
       />
-
-      {/* Audio Trimmer Modal */}
-      {trimmerRecord && (
-        <AudioTrimmerModal
-          isOpen={!!trimmerRecord}
-          onClose={() => setTrimmerRecord(null)}
-          recordingId={trimmerRecord.id}
-          recordingTitle={trimmerRecord.fileName}
-          audioUrl={trimmerRecord.originalAudioUrl}
-          projectId={trimmerRecord.projectId}
-          getIdToken={() => userProfile?.getIdToken?.() || Promise.resolve(undefined)}
-          onTrimSuccess={(derived) => {
-            if (derived) {
-              const newRecord: AudioToTextRecord = {
-                id: derived.id,
-                userId: userProfile?.uid || 'user',
-                date: new Date().toISOString(),
-                fileName: derived.fileName,
-                sourceType: 'recorded',
-                originalAudioUrl: derived.storagePath ? `/api/recordings/${encodeURIComponent(derived.id)}/audio` : undefined,
-                transcript: [],
-                status: 'completed',
-                readStatus: 'not-read',
-                bookmarks: [],
-                ownerEmail: userProfile?.email || '',
-                speakerMap: {},
-                collaborators: [],
-                group: trimmerRecord.group || 'General',
-                projectId: derived.projectId || trimmerRecord.projectId,
-                storagePath: derived.storagePath,
-                meetingSessionId: derived.meetingSessionId || trimmerRecord.meetingSessionId,
-                externalMeetingId: trimmerRecord.externalMeetingId,
-                provider: trimmerRecord.provider,
-                provenanceManifestId: trimmerRecord.provenanceManifestId,
-                isTrimmedVersion: true,
-                parentRecordingId: trimmerRecord.id,
-                trimRange: derived.trimRange
-              };
-              onUpdateAudio(newRecord);
-            }
-          }}
-        />
-      )}
 
       {/* AH.184 Executive Report Export Modal */}
       <ReportExportModal

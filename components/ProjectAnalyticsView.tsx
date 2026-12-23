@@ -10,6 +10,12 @@ import {
 } from 'lucide-react';
 import { Project, ProjectTask, ProjectMember, AudioToTextRecord } from '../types';
 import { ProjectTimelinesView } from './ProjectTimelinesView';
+import {
+  computeExecutionMetrics,
+  isActiveTask,
+  isFulfilledCompleted,
+  isTerminalResolution
+} from '../lib/executionMetrics';
 
 interface ProjectAnalyticsViewProps {
   project: Project;
@@ -18,6 +24,7 @@ interface ProjectAnalyticsViewProps {
   recordings: AudioToTextRecord[];
   decisionHistory: any[];
   initialTab?: 'trends' | 'timelines';
+  loadingTasks?: boolean;
 }
 
 export const ProjectAnalyticsView: React.FC<ProjectAnalyticsViewProps> = ({
@@ -26,7 +33,8 @@ export const ProjectAnalyticsView: React.FC<ProjectAnalyticsViewProps> = ({
   members,
   recordings,
   decisionHistory,
-  initialTab = 'trends'
+  initialTab = 'trends',
+  loadingTasks = false
 }) => {
   const [activeAnalyticsTab, setActiveAnalyticsTab] = useState<'trends' | 'timelines'>(initialTab);
   const [timeRange, setTimeRange] = useState<'7d' | '30d' | '90d' | 'all'>('30d');
@@ -38,15 +46,16 @@ export const ProjectAnalyticsView: React.FC<ProjectAnalyticsViewProps> = ({
     return tasks.filter(t => t.assigneeEmail === selectedMember || t.assigneeName === selectedMember);
   }, [tasks, selectedMember]);
 
-  // Overall Task Metrics
+  // Overall Task Metrics (aligned with canonical Option B execution metrics)
   const taskMetrics = useMemo(() => {
-    const total = filteredTasks.length;
-    const completed = filteredTasks.filter(t => t.status === 'completed').length;
-    const inProgress = filteredTasks.filter(t => t.status === 'in_progress').length;
-    const pending = filteredTasks.filter(t => t.status === 'pending').length;
-    const completionRate = total > 0 ? Math.round((completed / total) * 100) : 0;
-
-    return { total, completed, inProgress, pending, completionRate };
+    const metrics = computeExecutionMetrics(filteredTasks);
+    return {
+      total: metrics.activeOrFulfilledTasks,
+      completed: metrics.fulfilledCompletedTasks,
+      inProgress: metrics.inProgressTasks,
+      pending: metrics.pendingTasks,
+      completionRate: metrics.completionRate
+    };
   }, [filteredTasks]);
 
   // Decision Metrics (from decisionHistory + recording intelligence decisions)
@@ -106,10 +115,14 @@ export const ProjectAnalyticsView: React.FC<ProjectAnalyticsViewProps> = ({
         day: 'numeric' 
       });
 
-      // Filter tasks up to this timestamp
+      // Filter non-terminal-cancelled tasks up to this timestamp
       const timestamp = bucketDate.getTime();
-      const createdUpTo = filteredTasks.filter(t => new Date(t.createdAt || now).getTime() <= timestamp);
-      const completedUpTo = createdUpTo.filter(t => t.status === 'completed' && new Date(t.updatedAt || t.createdAt || now).getTime() <= timestamp);
+      const createdUpTo = filteredTasks.filter(
+        t => (isActiveTask(t) || isFulfilledCompleted(t)) && new Date(t.createdAt || now).getTime() <= timestamp
+      );
+      const completedUpTo = createdUpTo.filter(
+        t => isFulfilledCompleted(t) && new Date(t.updatedAt || t.createdAt || now).getTime() <= timestamp
+      );
 
       const createdCount = createdUpTo.length;
       const completedCount = completedUpTo.length;
@@ -117,8 +130,8 @@ export const ProjectAnalyticsView: React.FC<ProjectAnalyticsViewProps> = ({
 
       // Also compute delta in this interval
       const intervalStart = timestamp - intervalDays * 24 * 60 * 60 * 1000;
-      const newlyCompleted = filteredTasks.filter(t => 
-        t.status === 'completed' && 
+      const newlyCompleted = filteredTasks.filter(t =>
+        isFulfilledCompleted(t) &&
         new Date(t.updatedAt || t.createdAt || now).getTime() > intervalStart &&
         new Date(t.updatedAt || t.createdAt || now).getTime() <= timestamp
       ).length;
@@ -187,6 +200,9 @@ export const ProjectAnalyticsView: React.FC<ProjectAnalyticsViewProps> = ({
     });
 
     tasks.forEach(t => {
+      if (isTerminalResolution(t) || (!isFulfilledCompleted(t) && !isActiveTask(t))) {
+        return;
+      }
       const key = t.assigneeEmail || t.assigneeName || 'Unassigned';
       if (!memberMap[key]) {
         memberMap[key] = {
@@ -198,7 +214,7 @@ export const ProjectAnalyticsView: React.FC<ProjectAnalyticsViewProps> = ({
         };
       }
       memberMap[key].total += 1;
-      if (t.status === 'completed') {
+      if (isFulfilledCompleted(t)) {
         memberMap[key].completed += 1;
       } else {
         memberMap[key].pending += 1;
@@ -221,10 +237,13 @@ export const ProjectAnalyticsView: React.FC<ProjectAnalyticsViewProps> = ({
     const completedCounts = { urgent: 0, high: 0, medium: 0, low: 0 };
 
     filteredTasks.forEach(t => {
+      if (isTerminalResolution(t) || (!isFulfilledCompleted(t) && !isActiveTask(t))) {
+        return;
+      }
       const pri = (t.priority || 'medium') as keyof typeof counts;
       if (counts[pri] !== undefined) {
         counts[pri]++;
-        if (t.status === 'completed') completedCounts[pri]++;
+        if (isFulfilledCompleted(t)) completedCounts[pri]++;
       }
     });
 
@@ -335,6 +354,7 @@ export const ProjectAnalyticsView: React.FC<ProjectAnalyticsViewProps> = ({
           project={project}
           tasks={tasks}
           members={members}
+          loading={loadingTasks}
         />
       ) : (
         <>

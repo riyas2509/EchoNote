@@ -1,4 +1,13 @@
 import { RecurringScheduleManager } from './RecurringScheduleManager';
+import {
+  computeExecutionMetrics,
+  isActiveTask,
+  isFulfilledCompleted,
+  isTaskOverdue,
+  isTerminalResolution,
+  isTerminalTask,
+  normalizeTaskStatus,
+} from '../lib/executionMetrics';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { 
   ResponsiveContainer, 
@@ -26,6 +35,7 @@ import {
   ChevronDown, 
   ChevronUp,
   ChevronRight,
+  ChevronLeft,
   Folder, 
   Mail, 
   Calendar, 
@@ -83,6 +93,7 @@ import {
   TaskActivity,
   SmartRecap,
   normalizeProjectRole,
+  getProjectRolePermissions,
   TaskTemplate,
   TaskTemplateItem,
   TaskException,
@@ -95,8 +106,18 @@ import {
   FollowUpParticipant,
   TaskRiskIndicator,
   ProjectTrackingMetrics,
-  TrackingMonitoringJob
+  TrackingMonitoringJob,
+  FollowUpRecommendationRecord,
+  FollowUpRecommendationApplyAction,
+  FollowUpRecommendationStatus,
+  StructuredFollowUpAgenda,
+  FollowUpManualAgendaItem,
+  NotificationRoutingOutcome,
+  DeterministicExecutionRisk,
+  DeterministicExecutionRiskSummary,
+  SearchHistoryEntry
 } from '../types';
+import { resolveSpeakerDisplayName } from '../lib/speakerMapping';
 import { Toaster, toast } from 'sonner';
 import { SummaryStatsWidget } from './SummaryStatsWidget';
 import { ProjectAnalyticsView } from './ProjectAnalyticsView';
@@ -111,15 +132,589 @@ import { ProjectTemplateModal } from './ProjectTemplateModal';
 import { useDemoWorkspace, isDemoIdentifier, assertNotDemoWrite } from '../lib/demoStateManager';
 import { WorkspaceTourGuide } from './WorkspaceTourGuide';
 import { DEMO_TOUR_STEPS } from '../lib/demoTourConfig';
+import { getTourStepNavigationState } from '../lib/onboardingUtils';
 import { DeadlinePropagationModal } from './DeadlinePropagationModal';
 import { ReasoningMeetingCompletionModal } from './ReasoningMeetingCompletionModal';
-import { previewDeadlinePropagation, executeDeadlinePropagation } from '../lib/apiClient';
+import {
+  apiFetch,
+  getProjectTasks,
+  createTask,
+  updateTask,
+  deleteTask,
+  cancelTask,
+  supersedeTask,
+  reopenTask,
+  logProjectActivity,
+  updateProject,
+  listProjectTaskTemplates,
+  createProjectTaskTemplate,
+  applyTaskTemplate,
+  listProjectTaskExceptions,
+  createTaskException,
+  updateTaskException,
+  resolveTaskException,
+  dismissTaskException,
+  reopenTaskException,
+  previewDeadlinePropagation,
+  executeDeadlinePropagation,
+  listProjectRecommendations,
+  generateProjectRecommendations,
+  approveRecommendation,
+  dismissRecommendation,
+  snoozeRecommendation,
+  applyRecommendation,
+  previewFollowUpAgenda,
+  generateOrSaveFollowUpAgenda,
+  getProjectNotificationOutcomes,
+  listProjectFollowUps,
+  listFollowUpRecommendations,
+  createFollowUpMeeting,
+  confirmFollowUpMeeting,
+  rescheduleFollowUpMeeting,
+  cancelFollowUpMeeting,
+  completeFollowUpMeeting
+} from '../lib/apiClient';
+import { deriveTrackingInsightsUiState } from '../lib/trackingInsightsService';
 import { PropagationPreviewResult } from '../lib/taskScheduling';
+import {
+  validateProjectScheduleDates,
+  evaluateTaskProjectBoundary,
+  TaskProjectBoundaryStatus
+} from '../lib/projectScheduling';
 
-interface CollaborationDashboardProps {
+export function mapFirestoreTaskDoc(docId: string, data: Record<string, any>): ProjectTask {
+  return {
+    id: docId,
+    projectId: data.projectId,
+    title: data.title || 'Untitled Task',
+    description: data.description || '',
+    assigneeEmail: data.assigneeEmail || '',
+    assigneeName: data.assigneeName || data.assigneeEmail?.split('@')[0] || 'Unassigned',
+    assigneeId: data.assigneeId || '',
+    status: data.status || 'pending',
+    priority: data.priority || 'medium',
+    dueDate: data.dueDate || '',
+    startDate: data.startDate || '',
+    sourceType: data.sourceType,
+    sourceDecisionId: data.sourceDecisionId,
+    sourceActionItem: data.sourceActionItem,
+    sourceMeetingSessionId: data.sourceMeetingSessionId,
+    sourceRecordingId: data.sourceRecordingId,
+    prerequisiteTaskIds: Array.isArray(data.prerequisiteTaskIds) ? data.prerequisiteTaskIds : [],
+    subTasks: Array.isArray(data.subTasks) ? data.subTasks : [],
+    activityHistory: Array.isArray(data.activityHistory) ? data.activityHistory : [],
+    activeExceptions: Array.isArray(data.activeExceptions) ? data.activeExceptions : undefined,
+    revisitedMeetingIds: Array.isArray(data.revisitedMeetingIds) ? data.revisitedMeetingIds : undefined,
+    resolution: data.resolution || undefined,
+    createdBy: data.createdBy || '',
+    creatorEmail: data.creatorEmail || '',
+    createdAt: data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : (data.createdAt || new Date().toISOString()),
+    updatedAt: data.updatedAt?.toDate ? data.updatedAt.toDate().toISOString() : (data.updatedAt || undefined),
+    completedAt: data.completedAt?.toDate ? data.completedAt.toDate().toISOString() : (data.completedAt || undefined),
+    completedBy: data.completedBy || undefined
+  };
+}
+
+export function validateSupersedeSelection(params: {
+  sourceTask: ProjectTask;
+  replacementTaskId: string;
+  projectTasks: ProjectTask[];
+  activeProjectId: string;
+  reason: string;
+  isDemoProject: boolean;
+  canEditContent: boolean;
+}): { valid: boolean; error?: string; replacementTask?: ProjectTask } {
+  if (params.isDemoProject) {
+    return { valid: false, error: 'Task superseding is disabled in Demo mode.' };
+  }
+  if (!params.canEditContent) {
+    return { valid: false, error: 'You do not have permission to supersede tasks in this project.' };
+  }
+  const cleanId = (params.replacementTaskId || '').trim();
+  if (!cleanId) {
+    return { valid: false, error: 'Please select a replacement task.' };
+  }
+  if (cleanId === params.sourceTask.id) {
+    return { valid: false, error: 'A task cannot supersede itself.' };
+  }
+  const replacement = params.projectTasks.find((t) => t.id === cleanId);
+  if (!replacement) {
+    return { valid: false, error: 'Selected replacement task does not exist in this project.' };
+  }
+  if (replacement.projectId && params.activeProjectId && replacement.projectId !== params.activeProjectId) {
+    return { valid: false, error: 'Cross-project replacement tasks are not allowed.' };
+  }
+  const cleanReason = (params.reason || '').trim();
+  if (!cleanReason) {
+    return { valid: false, error: 'A reason is required to supersede a task.' };
+  }
+  return { valid: true, replacementTask: replacement };
+}
+
+export async function executeSupersedeWorkflow(params: {
+  sourceTask: ProjectTask;
+  replacementTaskId: string;
+  reason: string;
+  projectId: string;
+  supersedeFn: (taskId: string, supersededByTaskId: string, reason: string) => Promise<any>;
+  refreshFn: (projectId: string) => Promise<{ tasks?: ProjectTask[] } | any>;
+  logActivityFn?: (actionType: string, description: string) => Promise<any>;
+}): Promise<{ refreshedTasks: ProjectTask[] | null }> {
+  await params.supersedeFn(params.sourceTask.id, params.replacementTaskId, params.reason);
+  if (params.logActivityFn) {
+    await params.logActivityFn(
+      'update_task',
+      `Superseded task "${params.sourceTask.title}" with task ${params.replacementTaskId}: ${params.reason}`
+    );
+  }
+  const refreshed = await params.refreshFn(params.projectId);
+  return {
+    refreshedTasks: Array.isArray(refreshed?.tasks) ? refreshed.tasks : null,
+  };
+}
+
+export async function executeDashboardTaskToggle(params: {
+  task: ProjectTask;
+  getLatestTasks?: () => ProjectTask[];
+  isDemoProject?: boolean;
+  updateDemoStatus?: (taskId: string, status: 'pending' | 'completed') => void;
+  updateTaskFn?: (taskId: string, updates: { status: 'pending' | 'completed' }) => Promise<any>;
+  logActivityFn?: (action: string, details: string) => Promise<any>;
+  toastInfo?: (msg: string) => void;
+  toastSuccess?: (msg: string) => void;
+  toastError?: (msg: string) => void;
+}): Promise<{ blocked?: boolean; nextStatus?: 'pending' | 'completed'; ok: boolean; activityLogFailed?: boolean }> {
+  const {
+    task,
+    getLatestTasks,
+    isDemoProject = false,
+    updateDemoStatus,
+    updateTaskFn = updateTask,
+    logActivityFn,
+    toastInfo = (m) => toast.info(m),
+    toastSuccess = (m) => toast.success(m),
+    toastError = (m) => toast.error(m),
+  } = params;
+
+  const resolvedTask = getLatestTasks ? getLatestTasks().find((item) => item.id === task.id) : task;
+  if (!resolvedTask) {
+    toastError('Unable to verify target task state. Please refresh and try again.');
+    return { blocked: true, ok: false };
+  }
+
+  if (isTerminalResolution(resolvedTask)) {
+    toastInfo(`This task is ${resolvedTask.resolution?.outcome || normalizeTaskStatus(resolvedTask.status)} and cannot be reopened.`);
+    return { blocked: true, ok: false };
+  }
+
+  const nextStatus = isFulfilledCompleted(resolvedTask) ? 'pending' : 'completed';
+
+  if (isDemoProject && updateDemoStatus) {
+    updateDemoStatus(resolvedTask.id, nextStatus);
+    toastSuccess(nextStatus === 'completed' ? 'Task marked as completed! (Demo)' : 'Task reopened! (Demo)');
+    return { nextStatus, ok: true };
+  }
+
+  try {
+    await updateTaskFn(resolvedTask.id, { status: nextStatus });
+  } catch (error: any) {
+    console.error("Failed to update task status:", error);
+    toastError(error?.message || "Failed to update task status.");
+    return { nextStatus, ok: false };
+  }
+
+  let activityLogFailed = false;
+  if (logActivityFn) {
+    try {
+      await logActivityFn(nextStatus === 'completed' ? 'complete_task' : 'update_task', `${nextStatus === 'completed' ? 'Completed' : 'Reopened'} task "${resolvedTask.title}"`);
+    } catch (logError: any) {
+      activityLogFailed = true;
+      console.warn("Task status updated, but activity logging failed:", logError);
+    }
+  }
+
+  toastSuccess(nextStatus === 'completed' ? 'Task marked as completed!' : 'Task reopened!');
+  return { nextStatus, ok: true, ...(activityLogFailed ? { activityLogFailed: true } : {}) };
+}
+
+export async function executeDashboardTaskStatusSelect(params: {
+  taskId: string;
+  newStatus: 'pending' | 'in_progress' | 'completed';
+  task?: ProjectTask | null;
+  getLatestTasks?: () => ProjectTask[];
+  isDemoProject?: boolean;
+  updateDemoStatus?: (taskId: string, status: 'pending' | 'in_progress' | 'completed') => void;
+  updateTaskFn?: (taskId: string, updates: { status: 'pending' | 'in_progress' | 'completed' }) => Promise<any>;
+  logActivityFn?: (action: string, details: string) => Promise<any>;
+  toastInfo?: (msg: string) => void;
+  toastSuccess?: (msg: string) => void;
+  toastError?: (msg: string) => void;
+}): Promise<{ blocked?: boolean; ok: boolean; activityLogFailed?: boolean }> {
+  const {
+    taskId,
+    newStatus,
+    task,
+    getLatestTasks,
+    isDemoProject = false,
+    updateDemoStatus,
+    updateTaskFn = updateTask,
+    logActivityFn,
+    toastInfo = (m) => toast.info(m),
+    toastSuccess = (m) => toast.success(m),
+    toastError = (m) => toast.error(m),
+  } = params;
+
+  const resolvedTask = getLatestTasks ? getLatestTasks().find((item) => item.id === taskId) : task;
+  if (!resolvedTask) {
+    toastError('Unable to verify target task state. Please refresh and try again.');
+    return { blocked: true, ok: false };
+  }
+
+  if (isTerminalResolution(resolvedTask)) {
+    toastInfo(`This task is ${resolvedTask.resolution?.outcome || normalizeTaskStatus(resolvedTask.status)} and cannot be reopened or changed.`);
+    return { blocked: true, ok: false };
+  }
+
+  if (isDemoProject && updateDemoStatus) {
+    updateDemoStatus(taskId, newStatus);
+    toastSuccess(`Status updated to ${newStatus.replace('_', ' ')} (Demo)`);
+    return { ok: true };
+  }
+
+  try {
+    await updateTaskFn(taskId, { status: newStatus });
+  } catch (error: any) {
+    console.error("Failed to update status:", error);
+    toastError(error?.message || "Failed to update status.");
+    return { ok: false };
+  }
+
+  let activityLogFailed = false;
+  if (logActivityFn) {
+    try {
+      await logActivityFn(newStatus === 'completed' ? 'complete_task' : 'update_task', `Set task "${resolvedTask.title || 'task'}" status to ${newStatus.replace('_', ' ')}`);
+    } catch (logError: any) {
+      activityLogFailed = true;
+      console.warn("Task status updated, but activity logging failed:", logError);
+    }
+  }
+
+  toastSuccess(`Status updated to ${newStatus.replace('_', ' ')}`);
+  return { ok: true, ...(activityLogFailed ? { activityLogFailed: true } : {}) };
+}
+
+export function getBoundaryAdvisoryLabel(
+  status: TaskProjectBoundaryStatus,
+  project?: { startDate?: string; endDate?: string } | null
+): { shortLabel: string; detail: string } | null {
+  switch (status) {
+    case 'starts_before_project':
+      return {
+        shortLabel: 'Starts before project',
+        detail: `Task starts before the project start date (${project?.startDate || ''}).`
+      };
+    case 'ends_after_project':
+      return {
+        shortLabel: 'Ends after project',
+        detail: `Task ends after the project end date (${project?.endDate || ''}).`
+      };
+    case 'outside_both':
+      return {
+        shortLabel: 'Outside project dates',
+        detail: `Task dates fall outside the project schedule (${project?.startDate || ''} to ${project?.endDate || ''}).`
+      };
+    default:
+      return null;
+  }
+}
+
+export const TaskBoundaryWarningBadge: React.FC<{
+  task: { startDate?: string | null; dueDate?: string | null };
+  project?: { startDate?: string | null; endDate?: string | null } | null;
+}> = ({ task, project }) => {
+  const status = evaluateTaskProjectBoundary(task, project);
+  const advisory = getBoundaryAdvisoryLabel(status, {
+    startDate: project?.startDate || undefined,
+    endDate: project?.endDate || undefined
+  });
+  if (!advisory) return null;
+
+  return (
+    <span
+      role="status"
+      data-testid={`task-boundary-warning-${status}`}
+      aria-label={advisory.detail}
+      title={advisory.detail}
+      className="px-2 py-0.5 bg-amber-50 text-amber-800 border border-amber-300 text-[9px] font-black uppercase rounded tracking-wider inline-flex items-center gap-1"
+    >
+      <AlertTriangle className="w-2.5 h-2.5 text-amber-600" />
+      <span>{advisory.shortLabel}</span>
+    </span>
+  );
+};
+
+export const TaskCreationBoundaryAdvisory: React.FC<{
+  startDate?: string | null;
+  dueDate?: string | null;
+  project?: { startDate?: string | null; endDate?: string | null } | null;
+}> = ({ startDate, dueDate, project }) => {
+  const status = evaluateTaskProjectBoundary({ startDate: startDate || null, dueDate: dueDate || null }, project);
+  const advisory = getBoundaryAdvisoryLabel(status, {
+    startDate: project?.startDate || undefined,
+    endDate: project?.endDate || undefined
+  });
+  if (!advisory) return null;
+
+  return (
+    <div
+      role="status"
+      data-testid="task-create-boundary-advisory"
+      className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs font-semibold text-amber-800 flex items-center gap-2"
+    >
+      <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+      <span>Advisory: {advisory.detail} You can still create this task.</span>
+    </div>
+  );
+};
+
+export const ProjectScheduleHeaderControls: React.FC<{
+  project: Project;
+  canEditContent: boolean;
+  isDemoProject: boolean;
+  onUpdateProject?: typeof updateProject;
+}> = ({ project, canEditContent, isDemoProject, onUpdateProject }) => {
+  const [isEditing, setIsEditing] = useState(false);
+  const [draftStartDate, setDraftStartDate] = useState(project.startDate || '');
+  const [draftEndDate, setDraftEndDate] = useState(project.endDate || '');
+  const [isSaving, setIsSaving] = useState(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
+
+  const activeProjectIdRef = useRef<string>(project.id);
+  const draftProjectIdRef = useRef<string | null>(null);
+  const saveRequestSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    activeProjectIdRef.current = project.id;
+    draftProjectIdRef.current = null;
+    saveRequestSeqRef.current += 1;
+    setIsEditing(false);
+    setValidationError(null);
+    setDraftStartDate(project.startDate || '');
+    setDraftEndDate(project.endDate || '');
+    setIsSaving(false);
+  }, [project.id]);
+
+  const canModify = canEditContent && !isDemoProject;
+
+  const handleOpenEditor = () => {
+    if (!canModify) return;
+    draftProjectIdRef.current = project.id;
+    setDraftStartDate(project.startDate || '');
+    setDraftEndDate(project.endDate || '');
+    setValidationError(null);
+    setIsEditing(true);
+  };
+
+  const handleSaveSchedule = async () => {
+    if (!canModify || isSaving) return;
+    if (draftProjectIdRef.current !== project.id) return;
+
+    const targetProjectId = project.id;
+    const currentStart = project.startDate || '';
+    const currentEnd = project.endDate || '';
+    const startChanged = draftStartDate !== currentStart;
+    const endChanged = draftEndDate !== currentEnd;
+
+    if (!startChanged && !endChanged) {
+      setValidationError(null);
+      draftProjectIdRef.current = null;
+      setIsEditing(false);
+      return;
+    }
+
+    const startPayload = startChanged ? (draftStartDate ? draftStartDate : null) : undefined;
+    const endPayload = endChanged ? (draftEndDate ? draftEndDate : null) : undefined;
+
+    const rangeCheck = validateProjectScheduleDates({
+      startDate: startPayload,
+      endDate: endPayload,
+      existingStartDate: project.startDate || null,
+      existingEndDate: project.endDate || null
+    });
+
+    if (!rangeCheck.valid) {
+      const msg = rangeCheck.error || 'Invalid project schedule dates.';
+      setValidationError(msg);
+      toast.error(msg);
+      return;
+    }
+
+    const reqSeq = ++saveRequestSeqRef.current;
+    setValidationError(null);
+    setIsSaving(true);
+    try {
+      const updateFn = onUpdateProject || updateProject;
+      const updates: { startDate?: string | null; endDate?: string | null } = {};
+      if (startPayload !== undefined) updates.startDate = startPayload;
+      if (endPayload !== undefined) updates.endDate = endPayload;
+
+      await updateFn(targetProjectId, updates);
+      if (activeProjectIdRef.current !== targetProjectId || saveRequestSeqRef.current !== reqSeq) {
+        return;
+      }
+      toast.success('Project schedule updated.');
+      draftProjectIdRef.current = null;
+      setIsEditing(false);
+    } catch (err: any) {
+      if (activeProjectIdRef.current !== targetProjectId || saveRequestSeqRef.current !== reqSeq) {
+        return;
+      }
+      const msg = err?.message || 'Failed to update project schedule.';
+      setValidationError(msg);
+      toast.error(msg);
+    } finally {
+      if (activeProjectIdRef.current === targetProjectId && saveRequestSeqRef.current === reqSeq) {
+        setIsSaving(false);
+      }
+    }
+  };
+
+  return (
+    <div
+      data-testid="project-schedule-controls"
+      className="flex flex-wrap items-center gap-2 pt-1 text-xs"
+    >
+      {!isEditing ? (
+        <>
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-slate-100 text-slate-700 border border-slate-200 rounded-lg font-medium">
+            <Calendar className="w-3.5 h-3.5 text-indigo-500" />
+            <span>
+              Schedule:{' '}
+              {project.startDate || project.endDate
+                ? `${project.startDate || 'Unset'} → ${project.endDate || 'Unset'}`
+                : 'No dates set'}
+            </span>
+          </span>
+          {canModify && (
+            <button
+              type="button"
+              data-testid="btn-edit-project-schedule"
+              onClick={handleOpenEditor}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition-colors"
+            >
+              <Edit2 className="w-3 h-3" />
+              <span>{project.startDate || project.endDate ? 'Edit Schedule' : 'Set Schedule'}</span>
+            </button>
+          )}
+        </>
+      ) : (
+        <div
+          data-testid="project-schedule-editor"
+          className="flex flex-wrap items-center gap-2 bg-white border border-slate-200 rounded-xl px-3 py-2 shadow-xs"
+        >
+          <div className="flex items-center gap-1.5">
+            <label htmlFor={`proj-start-${project.id}`} className="text-[11px] font-bold text-slate-600">
+              Start
+            </label>
+            <input
+              id={`proj-start-${project.id}`}
+              aria-label="Project Start Date"
+              type="date"
+              value={draftStartDate}
+              onChange={(e) => {
+                setDraftStartDate(e.target.value);
+                setValidationError(null);
+              }}
+              disabled={isSaving}
+              className="text-xs border border-slate-200 rounded px-2 py-1 text-slate-800 bg-slate-50 focus:bg-white outline-none focus:border-indigo-500"
+            />
+            {draftStartDate && (
+              <button
+                type="button"
+                aria-label="Clear Project Start Date"
+                onClick={() => {
+                  setDraftStartDate('');
+                  setValidationError(null);
+                }}
+                disabled={isSaving}
+                className="text-[11px] font-bold text-rose-600 hover:text-rose-700 px-1"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <label htmlFor={`proj-end-${project.id}`} className="text-[11px] font-bold text-slate-600">
+              End
+            </label>
+            <input
+              id={`proj-end-${project.id}`}
+              aria-label="Project End Date"
+              type="date"
+              value={draftEndDate}
+              onChange={(e) => {
+                setDraftEndDate(e.target.value);
+                setValidationError(null);
+              }}
+              disabled={isSaving}
+              className="text-xs border border-slate-200 rounded px-2 py-1 text-slate-800 bg-slate-50 focus:bg-white outline-none focus:border-indigo-500"
+            />
+            {draftEndDate && (
+              <button
+                type="button"
+                aria-label="Clear Project End Date"
+                onClick={() => {
+                  setDraftEndDate('');
+                  setValidationError(null);
+                }}
+                disabled={isSaving}
+                className="text-[11px] font-bold text-rose-600 hover:text-rose-700 px-1"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            data-testid="btn-save-project-schedule"
+            onClick={handleSaveSchedule}
+            disabled={isSaving}
+            className="px-2.5 py-1 text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg disabled:opacity-50"
+          >
+            {isSaving ? 'Saving...' : 'Save'}
+          </button>
+          <button
+            type="button"
+            data-testid="btn-cancel-project-schedule"
+            onClick={() => {
+              setValidationError(null);
+              setIsEditing(false);
+            }}
+            disabled={isSaving}
+            className="px-2 py-1 text-xs font-bold text-slate-600 hover:text-slate-800"
+          >
+            Cancel
+          </button>
+
+          {validationError && (
+            <span role="alert" data-testid="project-schedule-error" className="w-full text-[11px] font-semibold text-rose-600">
+              {validationError}
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export interface CollaborationDashboardProps {
   projects: Project[];
   selectedProjectName: string | null;
+  selectedProjectId?: string | null;
   onSelectProjectName: (name: string | null) => void;
+  onSelectProject?: (projectId: string | null, projectName: string | null) => void;
   userProfile: UserProfile | undefined;
   audioHistory: AudioToTextRecord[];
   textHistory: TextToAudioRecord[];
@@ -130,6 +725,156 @@ interface CollaborationDashboardProps {
   onUpdateAudio?: (record: AudioToTextRecord) => Promise<void> | void;
   targetTaskId?: string | null;
   onClearTargetTaskId?: () => void;
+  restoredProjectSearch?: { entry: SearchHistoryEntry; nonce: number } | null;
+}
+
+export type CollabSecondarySection = 'overview' | 'work' | 'intelligence' | 'performance' | 'recurring';
+
+export interface CollabNavigationItem {
+  id: 'projects' | 'workspace' | 'meetings' | 'search' | 'analytics' | 'timelines' | 'exceptions' | 'followups' | 'tracking' | 'recurring';
+  label: string;
+  icon: string;
+  ariaLabel: string;
+  dataTour?: string;
+  badge?: string | number;
+}
+
+export interface CollabSectionConfig {
+  key: CollabSecondarySection;
+  title: string;
+  icon: string;
+  defaultTab: 'projects' | 'workspace' | 'exceptions' | 'tracking' | 'recurring';
+  subtabs: CollabNavigationItem[];
+}
+
+export function getCollabSectionFromTab(tab: string): CollabSecondarySection {
+  switch (tab) {
+    case 'projects':
+      return 'overview';
+    case 'workspace':
+    case 'meetings':
+      return 'work';
+    case 'search':
+    case 'exceptions':
+    case 'followups':
+      return 'intelligence';
+    case 'tracking':
+    case 'analytics':
+    case 'timelines':
+      return 'performance';
+    case 'recurring':
+      return 'recurring';
+    default:
+      return 'work';
+  }
+}
+
+export function getCollabNavigationSections(): CollabSectionConfig[] {
+  return [
+    {
+      key: 'overview',
+      title: 'Overview',
+      icon: 'Folder',
+      defaultTab: 'projects',
+      subtabs: [
+        {
+          id: 'projects',
+          label: 'Project Directory',
+          icon: 'Folder',
+          ariaLabel: 'View All Projects Directory'
+        }
+      ]
+    },
+    {
+      key: 'work',
+      title: 'Work',
+      icon: 'ListTodo',
+      defaultTab: 'workspace',
+      subtabs: [
+        {
+          id: 'workspace',
+          label: 'Tasks',
+          icon: 'ListTodo',
+          ariaLabel: 'View Project Tasks and Execution',
+          dataTour: 'tab-tasks'
+        },
+        {
+          id: 'meetings',
+          label: 'Meetings',
+          icon: 'Video',
+          ariaLabel: 'View Project Meetings and Recordings',
+          dataTour: 'tab-meetings',
+          badge: 'Zoom'
+        }
+      ]
+    },
+    {
+      key: 'intelligence',
+      title: 'Intelligence',
+      icon: 'Brain',
+      defaultTab: 'exceptions',
+      subtabs: [
+        {
+          id: 'search',
+          label: 'Search & Knowledge',
+          icon: 'Search',
+          ariaLabel: 'Search Project Intelligence Archive'
+        },
+        {
+          id: 'exceptions',
+          label: 'Exceptions',
+          icon: 'AlertTriangle',
+          ariaLabel: 'View Execution Exceptions & Obstacles'
+        },
+        {
+          id: 'followups',
+          label: 'Follow-ups',
+          icon: 'CalendarClock',
+          ariaLabel: 'Manage Meeting Follow-up Agendas'
+        }
+      ]
+    },
+    {
+      key: 'performance',
+      title: 'Performance',
+      icon: 'Activity',
+      defaultTab: 'tracking',
+      subtabs: [
+        {
+          id: 'tracking',
+          label: 'Execution Tracking',
+          icon: 'Activity',
+          ariaLabel: 'Inspect Execution Tracking & Deadlines'
+        },
+        {
+          id: 'analytics',
+          label: 'Velocity & Trends',
+          icon: 'BarChart3',
+          ariaLabel: 'Inspect Velocity and Burndown Trends'
+        },
+        {
+          id: 'timelines',
+          label: 'Timelines & Gantt',
+          icon: 'GitMerge',
+          ariaLabel: 'Inspect Timelines and Dependency Graph'
+        }
+      ]
+    },
+    {
+      key: 'recurring',
+      title: 'Recurring',
+      icon: 'CalendarClock',
+      defaultTab: 'recurring',
+      subtabs: [
+        {
+          id: 'recurring',
+          label: 'Recurring Reports',
+          icon: 'CalendarClock',
+          ariaLabel: 'Manage Recurring Synthesis Schedules'
+        }
+      ]
+    }
+  ];
 }
 
 const CustomMemberTaskTooltip = ({ active, payload }: any) => {
@@ -235,7 +980,9 @@ export async function updateProjectMemberLastActive(
 export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
   projects,
   selectedProjectName,
+  selectedProjectId,
   onSelectProjectName,
+  onSelectProject,
   userProfile,
   audioHistory,
   textHistory,
@@ -245,13 +992,106 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
   userOrgRole,
   onUpdateAudio,
   targetTaskId,
-  onClearTargetTaskId
+  onClearTargetTaskId,
+  restoredProjectSearch
 }) => {
   const effectiveTranscriptions = transcriptions || textHistory || [];
   const [chartMode, setChartMode] = useState<'grouped' | 'stacked'>('grouped');
-  const [activeProjectTab, setActiveProjectTab] = useState<'projects' | 'workspace' | 'meetings' | 'search' | 'analytics' | 'timelines' | 'exceptions' | 'followups' | 'tracking' | 'recurring'>('workspace');
+  const [activeProjectTab, setActiveProjectTab] = useState<'projects' | 'workspace' | 'meetings' | 'search' | 'analytics' | 'timelines' | 'exceptions' | 'followups' | 'tracking' | 'recurring'>((selectedProjectId || selectedProjectName) ? 'workspace' : 'projects');
   const [projectSearch, setProjectSearch] = useState('');
   const [isAutomatedTaggingOpen, setIsAutomatedTaggingOpen] = useState(false);
+
+  // Track last active subtabs within consolidated functional hubs
+  const [lastWorkTab, setLastWorkTab] = useState<'workspace' | 'meetings'>('workspace');
+  const [lastIntelligenceTab, setLastIntelligenceTab] = useState<'search' | 'exceptions' | 'followups'>('exceptions');
+  const [lastPerformanceTab, setLastPerformanceTab] = useState<'tracking' | 'analytics' | 'timelines'>('tracking');
+
+  useEffect(() => {
+    if (activeProjectTab === 'workspace' || activeProjectTab === 'meetings') {
+      setLastWorkTab(activeProjectTab);
+    } else if (activeProjectTab === 'search' || activeProjectTab === 'exceptions' || activeProjectTab === 'followups') {
+      setLastIntelligenceTab(activeProjectTab);
+    } else if (activeProjectTab === 'tracking' || activeProjectTab === 'analytics' || activeProjectTab === 'timelines') {
+      setLastPerformanceTab(activeProjectTab);
+    }
+  }, [activeProjectTab]);
+
+  useEffect(() => {
+    if (restoredProjectSearch?.entry) {
+      setActiveProjectTab('search');
+    }
+  }, [restoredProjectSearch]);
+
+  const currentSection = getCollabSectionFromTab(activeProjectTab);
+
+  const handleSelectSection = (sectionKey: CollabSecondarySection) => {
+    switch (sectionKey) {
+      case 'overview':
+        setActiveProjectTab('projects');
+        break;
+      case 'work':
+        setActiveProjectTab(lastWorkTab);
+        break;
+      case 'intelligence':
+        setActiveProjectTab(lastIntelligenceTab);
+        break;
+      case 'performance':
+        setActiveProjectTab(lastPerformanceTab);
+        break;
+      case 'recurring':
+        setActiveProjectTab('recurring');
+        break;
+    }
+  };
+
+  // Horizontal Overflow Affordance Detection for Collaboration Navigation
+  const collabNavRef = useRef<HTMLElement | null>(null);
+  const [canScrollCollabNavLeft, setCanScrollCollabNavLeft] = useState(false);
+  const [canScrollCollabNavRight, setCanScrollCollabNavRight] = useState(false);
+
+  const updateCollabNavOverflow = () => {
+    const el = collabNavRef.current;
+    if (!el) return;
+    const hasOverflow = el.scrollWidth > el.clientWidth + 2;
+    const atLeft = el.scrollLeft <= 2;
+    const atRight = el.scrollLeft >= el.scrollWidth - el.clientWidth - 2;
+    setCanScrollCollabNavLeft(hasOverflow && !atLeft);
+    setCanScrollCollabNavRight(hasOverflow && !atRight);
+  };
+
+  useEffect(() => {
+    updateCollabNavOverflow();
+    const el = collabNavRef.current;
+    if (!el) return;
+
+    el.addEventListener('scroll', updateCollabNavOverflow, { passive: true });
+    window.addEventListener('resize', updateCollabNavOverflow);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => updateCollabNavOverflow());
+      ro.observe(el);
+    }
+
+    return () => {
+      el.removeEventListener('scroll', updateCollabNavOverflow);
+      window.removeEventListener('resize', updateCollabNavOverflow);
+      if (ro) ro.disconnect();
+    };
+  }, []);
+
+  useEffect(() => {
+    updateCollabNavOverflow();
+  }, [currentSection, projects.length]);
+
+  // Sync active tab when selected project identity changes
+  useEffect(() => {
+    if (!selectedProjectId && !selectedProjectName) {
+      setActiveProjectTab('projects');
+    } else if (activeProjectTab === 'projects') {
+      setActiveProjectTab('workspace');
+    }
+  }, [selectedProjectId, selectedProjectName]);
 
   // AI Smart Recap State
   const [isSmartRecapOpen, setIsSmartRecapOpen] = useState(false);
@@ -270,17 +1110,63 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
     (selectedProjectName && projects.some(p => p.name === selectedProjectName && isDemoIdentifier(p.id)))
   );
 
-  // Active Project Selection
-  const activeProject: Project = isDemoProject && demoContext
-    ? demoContext.demoProject
-    : (projects.find(p => p.name === selectedProjectName) || projects[0] || {
-        id: 'general',
-        name: 'General',
-        userId: userProfile?.uid || 'system',
-        ownerEmail: userProfile?.email || 'System',
-        createdAt: new Date().toISOString(),
-        members: []
-      });
+  const displayedProjects: Project[] = isDemoProject && demoContext ? [demoContext.demoProject] : projects;
+
+  // Canonical Project Selection (Step B.3)
+  const isExplicitlyRequested = Boolean(selectedProjectId || selectedProjectName);
+  
+  let resolvedProject: Project | null = null;
+  let isProjectUnavailable = false;
+
+  if (isDemoProject && demoContext) {
+    resolvedProject = demoContext.demoProject;
+  } else if (isExplicitlyRequested) {
+    if (selectedProjectId) {
+      if (selectedProjectId === 'general') {
+        resolvedProject = displayedProjects.find(p => p.isDefault || p.id === 'general' || p.name === 'General') || {
+          id: 'general',
+          name: 'General',
+          userId: userProfile?.uid || 'system',
+          ownerEmail: userProfile?.email || 'System',
+          createdAt: new Date().toISOString(),
+          members: [],
+          isDefault: true
+        };
+      } else {
+        resolvedProject = displayedProjects.find(p => p.id === selectedProjectId) || null;
+      }
+    } else if (selectedProjectName) {
+      if (selectedProjectName === 'General') {
+        resolvedProject = displayedProjects.find(p => p.isDefault || p.id === 'general' || p.name === 'General') || {
+          id: 'general',
+          name: 'General',
+          userId: userProfile?.uid || 'system',
+          ownerEmail: userProfile?.email || 'System',
+          createdAt: new Date().toISOString(),
+          members: [],
+          isDefault: true
+        };
+      } else {
+        resolvedProject = displayedProjects.find(p => p.name === selectedProjectName) || null;
+      }
+    }
+
+    if (!resolvedProject) {
+      // Step B.3 Requirement 9: Fail safely without silent fallback to projects[0]
+      isProjectUnavailable = true;
+    }
+  }
+
+  // Active Project Reference
+  const activeProject: Project = resolvedProject || {
+    id: 'general',
+    name: 'General',
+    userId: userProfile?.uid || 'system',
+    ownerEmail: userProfile?.email || 'System',
+    createdAt: new Date().toISOString(),
+    members: [],
+    isDefault: true
+  };
 
   const [members, setMembers] = useState<ProjectMember[]>([]);
   const [loadingMembers, setLoadingMembers] = useState(false);
@@ -291,7 +1177,12 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
 
   // Real-time Tasks State
   const [tasks, setTasks] = useState<ProjectTask[]>([]);
+  const tasksRef = useRef<ProjectTask[]>(tasks);
+  tasksRef.current = tasks;
   const [loadingTasks, setLoadingTasks] = useState(false);
+  const [tasksError, setTasksError] = useState<string | null>(null);
+  const [followUpsError, setFollowUpsError] = useState<string | null>(null);
+  const [followUpRecsError, setFollowUpRecsError] = useState<string | null>(null);
   const [taskFilter, setTaskFilter] = useState<'all' | 'my' | 'pending' | 'in_progress' | 'completed' | 'overdue' | 'due_soon' | 'starting_soon' | 'unscheduled'>('all');
   const [taskPriorityFilter, setTaskPriorityFilter] = useState<string>('all');
   const [taskDateSort, setTaskDateSort] = useState<'none' | 'dueDate_asc' | 'dueDate_desc' | 'startDate_asc' | 'startDate_desc'>('none');
@@ -306,7 +1197,14 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
   const [editingStartDateTaskId, setEditingStartDateTaskId] = useState<string | null>(null);
   const [editingDescriptionTaskId, setEditingDescriptionTaskId] = useState<string | null>(null);
   const [tempDescriptions, setTempDescriptions] = useState<Record<string, string>>({});
+  const [editingTitleTaskId, setEditingTitleTaskId] = useState<string | null>(null);
+  const [tempTitles, setTempTitles] = useState<Record<string, string>>({});
   const [newSubTaskTitles, setNewSubTaskTitles] = useState<Record<string, string>>({});
+  const [supersedeModalTask, setSupersedeModalTask] = useState<ProjectTask | null>(null);
+  const [supersedeReplacementId, setSupersedeReplacementId] = useState<string>('');
+  const [supersedeReason, setSupersedeReason] = useState<string>('');
+  const [isSuperseding, setIsSuperseding] = useState<boolean>(false);
+  const [supersedeError, setSupersedeError] = useState<string | null>(null);
 
   // Notification & assignment tracking refs
   const previousTasksMapRef = useRef<Map<string, string>>(new Map());
@@ -334,6 +1232,8 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
   // Task Templates state (Step 3.4)
   const [taskTemplates, setTaskTemplates] = useState<TaskTemplate[]>([]);
   const [loadingTemplates, setLoadingTemplates] = useState(false);
+  const activeTemplateProjectIdRef = useRef<string | undefined>(undefined);
+  const templateFetchSeqRef = useRef<number>(0);
   const [showTemplatesModal, setShowTemplatesModal] = useState(false);
   const [showCreateTemplateModal, setShowCreateTemplateModal] = useState(false);
   const [selectedTemplateForPreview, setSelectedTemplateForPreview] = useState<TaskTemplate | null>(null);
@@ -354,6 +1254,8 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
   const [exceptions, setExceptions] = useState<TaskException[]>([]);
   const [loadingExceptions, setLoadingExceptions] = useState(false);
   const [exceptionMetrics, setExceptionMetrics] = useState<any>({ total: 0, activeTotal: 0, critical: 0, high: 0 });
+  const activeExceptionProjectIdRef = useRef<string | undefined>(undefined);
+  const exceptionFetchSeqRef = useRef<number>(0);
   const [exceptionFilterStatus, setExceptionFilterStatus] = useState<string>('active');
   const [exceptionFilterSeverity, setExceptionFilterSeverity] = useState<string>('all');
   const [exceptionFilterType, setExceptionFilterType] = useState<string>('all');
@@ -377,6 +1279,46 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
   const [loadingFollowUps, setLoadingFollowUps] = useState(false);
   const [followUpRecommendations, setFollowUpRecommendations] = useState<any[]>([]);
   const [loadingFollowUpRecs, setLoadingFollowUpRecs] = useState(false);
+
+  // Step 3.3D Persistent Follow-Up Recommendations & Approval Lifecycle state
+  const [persistentRecs, setPersistentRecs] = useState<FollowUpRecommendationRecord[]>([]);
+  const [persistentRecSummary, setPersistentRecSummary] = useState<{
+    pending: number;
+    approved: number;
+    dismissed: number;
+    snoozed: number;
+    applied: number;
+  }>({ pending: 0, approved: 0, dismissed: 0, snoozed: 0, applied: 0 });
+  const [loadingPersistentRecs, setLoadingPersistentRecs] = useState(false);
+  const [generatingPersistentRecs, setGeneratingPersistentRecs] = useState(false);
+  const [persistentRecError, setPersistentRecError] = useState<string | null>(null);
+  const [persistentRecSuccess, setPersistentRecSuccess] = useState<string | null>(null);
+  const [persistentRecStatusFilter, setPersistentRecStatusFilter] = useState<'all' | FollowUpRecommendationStatus>('all');
+  const [busyPersistentRecId, setBusyPersistentRecId] = useState<string | null>(null);
+  const [applyPanelRecId, setApplyPanelRecId] = useState<string | null>(null);
+  const [applyActionType, setApplyActionType] = useState<FollowUpRecommendationApplyAction>('create_follow_up_draft');
+  const [applyRecAssigneeEmail, setApplyRecAssigneeEmail] = useState('');
+  const [applyDueDate, setApplyDueDate] = useState('');
+  const [applyPriority, setApplyPriority] = useState<'low' | 'medium' | 'high' | 'urgent'>('high');
+  const [applyTaskStatus, setApplyTaskStatus] = useState<'in_progress' | 'completed'>('in_progress');
+  const [snoozeHoursByRec, setSnoozeHoursByRec] = useState<Record<string, number>>({});
+
+  // Step 3.3E Continuity-Aware Follow-Up Agenda state
+  const [agendaPreview, setAgendaPreview] = useState<StructuredFollowUpAgenda | null>(null);
+  const [loadingAgendaPreview, setLoadingAgendaPreview] = useState(false);
+  const [savingAgendaDraft, setSavingAgendaDraft] = useState(false);
+  const [agendaError, setAgendaError] = useState<string | null>(null);
+  const [agendaSuccess, setAgendaSuccess] = useState<string | null>(null);
+  const [agendaRefDateInput, setAgendaRefDateInput] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [manualAgendaDraftItems, setManualAgendaDraftItems] = useState<FollowUpManualAgendaItem[]>([]);
+  const [newManualItemTitle, setNewManualItemTitle] = useState('');
+  const [newManualItemNotes, setNewManualItemNotes] = useState('');
+  const [userAuthoredHeaderText, setUserAuthoredHeaderText] = useState('');
+
+  // Step 3.3F Notification Routing & Escalation Outcomes state
+  const [notificationOutcomes, setNotificationOutcomes] = useState<NotificationRoutingOutcome[]>([]);
+  const [loadingNotificationOutcomes, setLoadingNotificationOutcomes] = useState(false);
+  const [notificationOutcomesError, setNotificationOutcomesError] = useState<string | null>(null);
   const [followUpFilterStatus, setFollowUpFilterStatus] = useState<string>('all');
   const [selectedFollowUpDetail, setSelectedFollowUpDetail] = useState<FollowUpMeeting | null>(null);
   const [isSchedulingFollowUpModal, setIsSchedulingFollowUpModal] = useState(false);
@@ -403,6 +1345,10 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
   // Dependency & Deadline Tracking State (Step 3.7)
   const [trackingMetrics, setTrackingMetrics] = useState<ProjectTrackingMetrics | null>(null);
   const [trackingRisks, setTrackingRisks] = useState<TaskRiskIndicator[]>([]);
+  const [deterministicRisks, setDeterministicRisks] = useState<DeterministicExecutionRisk[]>([]);
+  const [deterministicRiskSummary, setDeterministicRiskSummary] = useState<DeterministicExecutionRiskSummary | null>(null);
+  const [historicalDataLimitations, setHistoricalDataLimitations] = useState<string[]>([]);
+  const [trackingError, setTrackingError] = useState<string | null>(null);
   const [loadingTracking, setLoadingTracking] = useState(false);
   const [isQueueingJob, setIsQueueingJob] = useState(false);
   const [trackingRiskFilter, setTrackingRiskFilter] = useState<string>('all');
@@ -495,29 +1441,9 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
     );
 
     const unsubscribe = onSnapshot(qTasks, (snapshot) => {
-      const taskList: ProjectTask[] = snapshot.docs.map(docSnap => {
-        const data = docSnap.data();
-        return {
-          id: docSnap.id,
-          projectId: data.projectId,
-          title: data.title || 'Untitled Task',
-          description: data.description || '',
-          assigneeEmail: data.assigneeEmail || '',
-          assigneeName: data.assigneeName || data.assigneeEmail?.split('@')[0] || 'Unassigned',
-          assigneeId: data.assigneeId || '',
-          status: data.status || 'pending',
-          priority: data.priority || 'medium',
-          dueDate: data.dueDate || '',
-          startDate: data.startDate || '',
-          prerequisiteTaskIds: Array.isArray(data.prerequisiteTaskIds) ? data.prerequisiteTaskIds : [],
-          subTasks: Array.isArray(data.subTasks) ? data.subTasks : [],
-          activityHistory: Array.isArray(data.activityHistory) ? data.activityHistory : [],
-          createdBy: data.createdBy || '',
-          creatorEmail: data.creatorEmail || '',
-          createdAt: data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : (data.createdAt || new Date().toISOString()),
-          updatedAt: data.updatedAt?.toDate ? data.updatedAt.toDate().toISOString() : (data.updatedAt || undefined)
-        };
-      });
+      const taskList: ProjectTask[] = snapshot.docs.map(docSnap =>
+        mapFirestoreTaskDoc(docSnap.id, docSnap.data())
+      );
 
       // Compute dependency states & downstream dependents dynamically
       const tasksMap = new Map<string, ProjectTask>();
@@ -536,7 +1462,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
         const blockingPrereqs: Array<{ id: string; title: string; status: string }> = [];
         (t.prerequisiteTaskIds || []).forEach(pid => {
           const prereqTask = tasksMap.get(pid);
-          if (prereqTask && prereqTask.status !== 'completed') {
+          if (prereqTask && !isFulfilledCompleted(prereqTask)) {
             blockingPrereqs.push({
               id: pid,
               title: prereqTask.title,
@@ -545,9 +1471,9 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
           }
         });
 
-        if (t.status === 'completed') {
+        if (isFulfilledCompleted(t)) {
           t.dependencyStatus = 'completed';
-        } else if (blockingPrereqs.length > 0) {
+        } else if (blockingPrereqs.length > 0 && !isTerminalResolution(t)) {
           t.dependencyStatus = 'blocked';
         } else {
           t.dependencyStatus = 'ready';
@@ -584,18 +1510,22 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
 
       const priorityWeights: Record<string, number> = { urgent: 4, high: 3, medium: 2, low: 1 };
       taskList.sort((a, b) => {
-        if (a.status === 'completed' && b.status !== 'completed') return 1;
-        if (a.status !== 'completed' && b.status === 'completed') return -1;
+        const aTerm = isTerminalTask(a);
+        const bTerm = isTerminalTask(b);
+        if (aTerm && !bTerm) return 1;
+        if (!aTerm && bTerm) return -1;
         const pDiff = (priorityWeights[b.priority] || 0) - (priorityWeights[a.priority] || 0);
         if (pDiff !== 0) return pDiff;
         return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
       });
 
       setTasks(taskList);
+      setTasksError(null);
       setLoadingTasks(false);
     }, (error) => {
       console.error("Error loading project tasks:", error);
       handleFirestoreError(error, OperationType.LIST, 'tasks', false);
+      setTasksError(error?.message || "Failed to load project tasks.");
       setLoadingTasks(false);
     });
 
@@ -649,6 +1579,34 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       clearTimeout(clearTimer);
     };
   }, [targetTaskId, loadingTasks, tasks, activeProjectTab, onClearTargetTaskId]);
+
+  // Synchronize project tab, filter reset, and SmartRecapModal visibility during Interactive Demo Tour
+  useEffect(() => {
+    if (!isDemoProject || !demoContext?.tourActive) return;
+    const navState = getTourStepNavigationState(demoContext.tourStepIndex);
+    if (navState.requiredTab && activeProjectTab !== navState.requiredTab) {
+      setActiveProjectTab(navState.requiredTab);
+    }
+    if (navState.shouldSmartRecapBeOpen) {
+      if (!isSmartRecapOpen) {
+        const kickoffRecord = activeRecordings[0];
+        if (kickoffRecord?.smartRecap) {
+          setSmartRecapRecord(kickoffRecord);
+          setSmartRecapTitle(kickoffRecord.fileName || kickoffRecord.id);
+          setSmartRecapData(kickoffRecord.smartRecap);
+          setIsSmartRecapOpen(true);
+        }
+      }
+    } else if (isSmartRecapOpen) {
+      setIsSmartRecapOpen(false);
+    }
+    if (demoContext.tourStepIndex === 6) {
+      setTaskFilter('all');
+      setTaskSearchQuery('');
+      setMemberFilter(null);
+      setTaskPriorityFilter('all');
+    }
+  }, [isDemoProject, demoContext?.tourActive, demoContext?.tourStepIndex]);
 
   // Real-time listener for Invites
   useEffect(() => {
@@ -731,20 +1689,12 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
     return () => unsubscribe();
   }, [activeProject?.id, isDemoProject]);
 
-  // Helper to log dynamic activities locally and to Firebase
+  // Helper to log dynamic activities via authenticated backend endpoint
   const logActivity = async (actionType: any, description: string) => {
     if (isDemoProject) return; // In-memory only in demo mode
     if (!userProfile || !activeProject?.id) return;
     try {
-      await addDoc(collection(db, 'projectActivities'), {
-        projectId: activeProject.id,
-        userId: userProfile.uid,
-        userEmail: userProfile.email,
-        userName: userProfile.displayName || userProfile.email.split('@')[0],
-        actionType,
-        description,
-        createdAt: serverTimestamp()
-      });
+      await logProjectActivity(activeProject.id, String(actionType), description);
     } catch (err) {
       console.error("Failed to log activity:", err);
     }
@@ -800,27 +1750,29 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
     r => r.status === 'processing' || r.status === 'pending' || r.status === 'draft' || r.status === 'uploading'
   ).length;
 
-  // Real-time task derivations and filtering
-  const myAssignedTasks = tasks.filter(t => t.assigneeEmail?.toLowerCase() === userProfile?.email?.toLowerCase());
-  const pendingTasks = tasks.filter(t => t.status === 'pending');
-  const inProgressTasks = tasks.filter(t => t.status === 'in_progress');
-  const completedTasks = tasks.filter(t => t.status === 'completed');
+  // Real-time task derivations and filtering (aligned with canonical Option B execution metrics)
+  const myAssignedTasks = tasks.filter(
+    t => isActiveTask(t) && t.assigneeEmail?.toLowerCase() === userProfile?.email?.toLowerCase()
+  );
+  const pendingTasks = tasks.filter(t => isActiveTask(t) && normalizeTaskStatus(t.status) === 'pending');
+  const inProgressTasks = tasks.filter(t => isActiveTask(t) && normalizeTaskStatus(t.status) === 'in_progress');
+  const completedTasks = tasks.filter(isFulfilledCompleted);
 
   const todayStartMs = new Date().setHours(0,0,0,0);
   const threeDaysAheadMs = todayStartMs + (3 * 24 * 60 * 60 * 1000);
 
-  const overdueTasks = tasks.filter(t => t.dueDate && new Date(t.dueDate).getTime() < todayStartMs && t.status !== 'completed');
+  const overdueTasks = tasks.filter(t => isTaskOverdue(t, todayStartMs));
   const dueSoonTasks = tasks.filter(t => {
-    if (t.status === 'completed' || !t.dueDate) return false;
+    if (!isActiveTask(t) || !t.dueDate) return false;
     const dueTime = new Date(t.dueDate).getTime();
     return dueTime >= todayStartMs && dueTime <= threeDaysAheadMs;
   });
   const startingSoonTasks = tasks.filter(t => {
-    if (t.status === 'completed' || !t.startDate) return false;
+    if (!isActiveTask(t) || !t.startDate) return false;
     const startTime = new Date(t.startDate).getTime();
     return startTime >= todayStartMs && startTime <= threeDaysAheadMs;
   });
-  const unscheduledTasks = tasks.filter(t => t.status !== 'completed' && !t.startDate && !t.dueDate);
+  const unscheduledTasks = tasks.filter(t => isActiveTask(t) && !t.startDate && !t.dueDate);
 
   const filteredTasks = tasks.filter(t => {
     if (memberFilter && t.assigneeEmail?.toLowerCase() !== memberFilter.toLowerCase()) {
@@ -838,28 +1790,28 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       if (!match) return false;
     }
     if (taskFilter === 'my') {
-      return t.assigneeEmail?.toLowerCase() === userProfile?.email?.toLowerCase();
+      return isActiveTask(t) && t.assigneeEmail?.toLowerCase() === userProfile?.email?.toLowerCase();
     }
     if (taskFilter === 'pending') {
-      return t.status === 'pending';
+      return isActiveTask(t) && normalizeTaskStatus(t.status) === 'pending';
     }
     if (taskFilter === 'in_progress') {
-      return t.status === 'in_progress';
+      return isActiveTask(t) && normalizeTaskStatus(t.status) === 'in_progress';
     }
     if (taskFilter === 'completed') {
-      return t.status === 'completed';
+      return isFulfilledCompleted(t);
     }
     if (taskFilter === 'overdue') {
-      return t.dueDate && new Date(t.dueDate).getTime() < todayStartMs && t.status !== 'completed';
+      return isTaskOverdue(t, todayStartMs);
     }
     if (taskFilter === 'due_soon') {
-      return t.dueDate && new Date(t.dueDate).getTime() >= todayStartMs && new Date(t.dueDate).getTime() <= threeDaysAheadMs && t.status !== 'completed';
+      return isActiveTask(t) && t.dueDate && new Date(t.dueDate).getTime() >= todayStartMs && new Date(t.dueDate).getTime() <= threeDaysAheadMs;
     }
     if (taskFilter === 'starting_soon') {
-      return t.startDate && new Date(t.startDate).getTime() >= todayStartMs && new Date(t.startDate).getTime() <= threeDaysAheadMs && t.status !== 'completed';
+      return isActiveTask(t) && t.startDate && new Date(t.startDate).getTime() >= todayStartMs && new Date(t.startDate).getTime() <= threeDaysAheadMs;
     }
     if (taskFilter === 'unscheduled') {
-      return t.status !== 'completed' && !t.startDate && !t.dueDate;
+      return isActiveTask(t) && !t.startDate && !t.dueDate;
     }
     return true;
   }).sort((a, b) => {
@@ -958,9 +1910,9 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       }
 
       const stat = statsMap.get(assigneeEmail)!;
-      if (t.status === 'completed') {
+      if (isFulfilledCompleted(t)) {
         stat.completed += 1;
-      } else {
+      } else if (isActiveTask(t)) {
         stat.pending += 1;
       }
       stat.total = stat.pending + stat.completed;
@@ -1062,33 +2014,17 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       );
 
       const unsub = onSnapshot(q, (snapshot) => {
-        const taskList: ProjectTask[] = snapshot.docs.map(docSnap => {
-          const data = docSnap.data();
-          return {
-            id: docSnap.id,
-            projectId: data.projectId,
-            title: data.title || 'Untitled Task',
-            description: data.description || '',
-            assigneeEmail: data.assigneeEmail || '',
-            assigneeName: data.assigneeName || data.assigneeEmail?.split('@')[0] || 'Unassigned',
-            assigneeId: data.assigneeId || '',
-            status: data.status || 'pending',
-            priority: data.priority || 'medium',
-            dueDate: data.dueDate || '',
-            subTasks: Array.isArray(data.subTasks) ? data.subTasks : [],
-            activityHistory: Array.isArray(data.activityHistory) ? data.activityHistory : [],
-            createdBy: data.createdBy || '',
-            creatorEmail: data.creatorEmail || '',
-            createdAt: data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : (data.createdAt || new Date().toISOString()),
-            updatedAt: data.updatedAt?.toDate ? data.updatedAt.toDate().toISOString() : (data.updatedAt || undefined)
-          };
-        });
+        const taskList: ProjectTask[] = snapshot.docs.map(docSnap =>
+          mapFirestoreTaskDoc(docSnap.id, docSnap.data())
+        );
 
         setAllProjectsTasks(prev => ({
           ...prev,
           [proj.id]: taskList
         }));
-      }, () => {});
+      }, (error) => {
+        console.error('[CollaborationDashboard] Project tasks listener error:', proj.id, error);
+      });
 
       unsubs.push(unsub);
     });
@@ -1172,12 +2108,11 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
     };
   }, [projects]);
 
-  // Visual indicator calculation: completed tasks versus total tasks for any project card
+  // Visual indicator calculation: completed tasks versus active-or-fulfilled tasks for any project card
   const getProjectTaskCounts = (proj: Project) => {
     const pTasks = allProjectsTasks[proj.id] || (proj.id === activeProject.id ? tasks : []);
-    const total = pTasks.length;
-    const completed = pTasks.filter(t => t.status === 'completed').length;
-    return { completed, total };
+    const metrics = computeExecutionMetrics(pTasks);
+    return { completed: metrics.fulfilledCompletedTasks, total: metrics.activeOrFulfilledTasks };
   };
 
   // Recent Activity feed: last 3 actions performed within a specific project (such as Uploads or Decisions)
@@ -1246,7 +2181,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
     // 4. Tasks: Completed or created tasks
     const pTasks = allProjectsTasks[proj.id] || (proj.id === activeProject.id ? tasks : []);
     pTasks.forEach(t => {
-      if (t.status === 'completed') {
+      if (isFulfilledCompleted(t)) {
         actions.push({
           id: `task_comp_${t.id}`,
           type: 'Task',
@@ -1325,7 +2260,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
         transcriptToSynthesize = recordingsWithTranscript.map((r, i) => 
           `--- MEETING RECORDING ${i + 1}: ${r.fileName || 'Session'} (${r.date}) ---\n` +
           ((Array.isArray(r.transcript) && r.transcript.length > 0)
-            ? r.transcript.map(s => `${s.speaker || 'Speaker'}: ${s.text}`).join('\n')
+            ? r.transcript.map(s => `${resolveSpeakerDisplayName(r.speakerMap, s.speaker)}: ${s.text}`).join('\n')
             : (r.transcriptText || ''))
         ).join('\n\n');
       }
@@ -1528,33 +2463,6 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
 
     setIsSubmittingTask(true);
     try {
-      const initialActivity: TaskActivity = {
-        id: Math.random().toString(36).substring(2, 9),
-        action: 'task_created',
-        performedBy: userProfile.displayName || userProfile.email.split('@')[0],
-        timestamp: new Date().toISOString(),
-        details: `Task created and assigned to ${assigneeName}`
-      };
-
-      const newTaskData = {
-        projectId: activeProject.id,
-        title: taskTitle.trim(),
-        description: taskDescription.trim(),
-        assigneeEmail,
-        assigneeName,
-        assigneeId: matchedMember?.uid || (assigneeEmail === userProfile.email ? userProfile.uid : ''),
-        status: 'pending',
-        priority: taskPriority,
-        startDate: taskStartDate || '',
-        dueDate: taskDueDate || '',
-        subTasks: [],
-        activityHistory: [initialActivity],
-        createdBy: userProfile.uid,
-        creatorEmail: userProfile.email,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      };
-
       if (isDemoProject && demoContext) {
         demoContext.createTask({
           title: taskTitle.trim(),
@@ -1581,10 +2489,16 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
         return;
       }
 
-      const docRef = await addDoc(collection(db, 'tasks'), newTaskData);
-      await logActivity('create_task', `Created task "${taskTitle.trim()}" assigned to ${assigneeName}`);
-      
-      // Automatic In-App Notification Trigger via existing notification system
+      await createTask(activeProject.id, {
+        title: taskTitle.trim(),
+        description: taskDescription.trim(),
+        assigneeEmail,
+        priority: taskPriority,
+        startDate: taskStartDate || '',
+        dueDate: taskDueDate || ''
+      });
+
+      // Local in-memory UI notification banner (persistent backend notifications are server-managed)
       addNotification({
         title: 'Task Assigned',
         message: assigneeEmail.toLowerCase() === userProfile.email.toLowerCase()
@@ -1592,23 +2506,6 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
           : `Task "${taskTitle.trim()}" has been assigned to ${assigneeName} in project "${activeProject.name}".`,
         type: 'info'
       });
-
-      // Record in-app notification document in Firestore for the assignee
-      try {
-        await addDoc(collection(db, 'notifications'), {
-          userId: newTaskData.assigneeId || '',
-          userEmail: assigneeEmail.toLowerCase(),
-          title: 'Task Assigned',
-          message: `${userProfile?.displayName || userProfile?.email?.split('@')[0] || 'Team member'} assigned you task "${taskTitle.trim()}" in ${activeProject.name}.`,
-          projectId: activeProject.id,
-          taskId: docRef.id,
-          type: 'info',
-          isRead: false,
-          createdAt: serverTimestamp()
-        });
-      } catch (err) {
-        console.warn("Could not save persistent notification to Firestore:", err);
-      }
 
       toast.success(`Task assigned to ${assigneeName}!`);
       setTaskTitle('');
@@ -1619,10 +2516,9 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       setTaskDateConflictError(null);
       setTaskPriority('medium');
       setShowAddTask(false);
-    } catch (error) {
+    } catch (error: any) {
       console.error("Failed to create task:", error);
-      handleFirestoreError(error, OperationType.CREATE, 'tasks', false);
-      toast.error("Failed to create task. Please check permissions.");
+      toast.error(error?.message || "Failed to create task. Please check permissions.");
     } finally {
       setIsSubmittingTask(false);
     }
@@ -1640,127 +2536,190 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       ? (userProfile?.displayName || 'You') 
       : (matchedMember?.displayName || (isOwnerSelected ? `${activeProject.ownerEmail.split('@')[0]} (Owner)` : newAssigneeEmail.split('@')[0]));
 
-    const userName = userProfile?.displayName || userProfile?.email?.split('@')[0] || 'User';
-    const newActivity: TaskActivity = {
-      id: Math.random().toString(36).substring(2, 9),
-      action: 'reassign_task',
-      performedBy: userName,
-      timestamp: new Date().toISOString(),
-      details: `Reassigned from ${task.assigneeName || task.assigneeEmail.split('@')[0]} to ${newAssigneeName}`
-    };
-
-    const updatedHistory = [...(task.activityHistory || []), newActivity];
-
     try {
-      await updateDoc(doc(db, 'tasks', taskId), {
-        assigneeEmail: newAssigneeEmail,
-        assigneeName: newAssigneeName,
-        assigneeId: matchedMember?.uid || (isSelf ? userProfile.uid : ''),
-        activityHistory: updatedHistory,
-        updatedAt: new Date().toISOString()
+      await updateTask(taskId, {
+        assigneeEmail: newAssigneeEmail
       });
 
-      // Automatic In-App Notification Trigger via existing notification system
-      addNotification({
-        title: 'Task Reassigned',
-        message: isSelf
-          ? `You reassigned task "${task.title}" to yourself in project "${activeProject.name}".`
-          : `Task "${task.title}" was reassigned to ${newAssigneeName} in project "${activeProject.name}".`,
-        type: 'info'
-      });
-
-      // Record persistent notification in Firestore for the new assignee
-      try {
-        await addDoc(collection(db, 'notifications'), {
-          userId: matchedMember?.uid || (isSelf ? userProfile.uid : ''),
-          userEmail: newAssigneeEmail.toLowerCase(),
-          title: 'Task Assigned to You',
-          message: `${userName} assigned you task "${task.title}" in project "${activeProject.name}".`,
-          projectId: activeProject.id,
-          taskId: task.id,
-          type: 'info',
-          isRead: false,
-          createdAt: serverTimestamp()
+      if (!isSelf) {
+        addNotification({
+          title: 'Task Reassigned',
+          message: `Task "${task.title}" was reassigned to ${newAssigneeName} in project "${activeProject.name}".`,
+          type: 'info'
         });
-      } catch (err) {
-        console.warn("Could not save persistent notification to Firestore:", err);
       }
 
       await logActivity('update_task', `Reassigned task "${task.title}" to ${newAssigneeName}`);
       toast.success(`Task reassigned to ${newAssigneeName}!`);
-    } catch (error) {
+    } catch (error: any) {
       console.error("Failed to reassign task:", error);
-      handleFirestoreError(error, OperationType.UPDATE, `tasks/${taskId}`, false);
-      toast.error("Failed to reassign task.");
+      toast.error(error?.message || "Failed to reassign task.");
+    }
+  };
+
+  const handleCancelTask = async (taskId: string, title: string) => {
+    if (isDemoProject) {
+      toast.error("Task cancellation is disabled in Demo mode.");
+      return;
+    }
+    const reason = window.prompt(`Cancel task "${title}"?\nPlease provide a cancellation reason:`, 'Scope dropped');
+    if (reason === null) return;
+    const cleanReason = reason.trim();
+    if (!cleanReason) {
+      toast.error("Cancellation reason is required.");
+      return;
+    }
+    try {
+      await cancelTask(taskId, cleanReason);
+      await logActivity('update_task', `Cancelled task "${title}": ${cleanReason}`);
+      toast.success(`Task "${title}" cancelled.`);
+    } catch (error: any) {
+      console.error("Failed to cancel task:", error);
+      toast.error(error?.message || "Failed to cancel task.");
+    }
+  };
+
+  const handleOpenSupersedeModal = (task: ProjectTask) => {
+    if (isDemoProject) {
+      toast.error("Task superseding is disabled in Demo mode.");
+      return;
+    }
+    if (!getProjectRolePermissions(userRole).canEditContent) {
+      toast.error("You do not have permission to supersede tasks in this project.");
+      return;
+    }
+    setSupersedeModalTask(task);
+    setSupersedeReplacementId('');
+    setSupersedeReason('');
+    setSupersedeError(null);
+  };
+
+  const handleCloseSupersedeModal = () => {
+    if (isSuperseding) return;
+    setSupersedeModalTask(null);
+    setSupersedeReplacementId('');
+    setSupersedeReason('');
+    setSupersedeError(null);
+  };
+
+  const handleConfirmSupersede = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!supersedeModalTask || !activeProject?.id) return;
+    const check = validateSupersedeSelection({
+      sourceTask: supersedeModalTask,
+      replacementTaskId: supersedeReplacementId,
+      projectTasks: tasks,
+      activeProjectId: activeProject.id,
+      reason: supersedeReason,
+      isDemoProject,
+      canEditContent: getProjectRolePermissions(userRole).canEditContent,
+    });
+    if (!check.valid) {
+      setSupersedeError(check.error || 'Invalid supersede request.');
+      toast.error(check.error || 'Invalid supersede request.');
+      return;
+    }
+
+    setIsSuperseding(true);
+    setSupersedeError(null);
+    try {
+      const result = await executeSupersedeWorkflow({
+        sourceTask: supersedeModalTask,
+        replacementTaskId: supersedeReplacementId,
+        reason: supersedeReason.trim(),
+        projectId: activeProject.id,
+        supersedeFn: supersedeTask,
+        refreshFn: getProjectTasks,
+        logActivityFn: logActivity,
+      });
+      if (result.refreshedTasks) {
+        const sorted = [...result.refreshedTasks].sort((a, b) => {
+          const priorityWeights: Record<string, number> = { urgent: 4, high: 3, medium: 2, low: 1 };
+          const aTerm = isTerminalTask(a);
+          const bTerm = isTerminalTask(b);
+          if (aTerm && !bTerm) return 1;
+          if (!aTerm && bTerm) return -1;
+          const pDiff = (priorityWeights[b.priority] || 0) - (priorityWeights[a.priority] || 0);
+          if (pDiff !== 0) return pDiff;
+          return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+        });
+        setTasks(sorted);
+      }
+      toast.success(`Task "${supersedeModalTask.title}" superseded.`);
+      setSupersedeModalTask(null);
+      setSupersedeReplacementId('');
+      setSupersedeReason('');
+    } catch (error: any) {
+      const msg = error?.message || "Failed to supersede task.";
+      console.error("Failed to supersede task:", error);
+      setSupersedeError(msg);
+      toast.error(msg);
+    } finally {
+      setIsSuperseding(false);
+    }
+  };
+
+  const handleReopenTask = async (taskId: string, title: string, targetStatus: 'pending' | 'in_progress' = 'pending') => {
+    if (isDemoProject) {
+      toast.error("Task reopening is disabled in Demo mode.");
+      return;
+    }
+    if (!window.confirm(`Reopen completed task "${title}" to ${targetStatus.replace('_', ' ')}?`)) return;
+    try {
+      await reopenTask(taskId, targetStatus, 'Reopened from task workspace');
+      await logActivity('update_task', `Reopened task "${title}"`);
+      toast.success(`Task "${title}" reopened.`);
+    } catch (error: any) {
+      console.error("Failed to reopen task:", error);
+      toast.error(error?.message || "Failed to reopen task.");
+    }
+  };
+
+  const handleUpdateTaskTitle = async (taskId: string, newTitle: string) => {
+    const cleanTitle = newTitle.trim();
+    if (!cleanTitle) {
+      toast.error("Task title cannot be empty.");
+      return;
+    }
+    try {
+      await updateTask(taskId, { title: cleanTitle });
+      setEditingTitleTaskId(null);
+      toast.success("Task title updated.");
+    } catch (error: any) {
+      console.error("Failed to update task title:", error);
+      toast.error(error?.message || "Failed to update task title.");
+    }
+  };
+
+  const handleUpdateTaskPriority = async (taskId: string, priority: 'low' | 'medium' | 'high' | 'urgent') => {
+    try {
+      await updateTask(taskId, { priority });
+      toast.success(`Task priority updated to ${priority}.`);
+    } catch (error: any) {
+      console.error("Failed to update task priority:", error);
+      toast.error(error?.message || "Failed to update task priority.");
     }
   };
 
   const handleToggleTaskStatus = async (task: ProjectTask) => {
-    const nextStatus = task.status === 'completed' ? 'pending' : 'completed';
-    const userName = userProfile?.displayName || userProfile?.email?.split('@')[0] || 'User';
-
-    if (isDemoProject && demoContext) {
-      demoContext.updateTaskStatus(task.id, nextStatus);
-      toast.success(nextStatus === 'completed' ? 'Task marked as completed! (Demo)' : 'Task reopened! (Demo)');
-      return;
-    }
-
-    const newActivity: TaskActivity = {
-      id: Math.random().toString(36).substring(2, 9),
-      action: nextStatus === 'completed' ? 'status_completed' : 'status_reopened',
-      performedBy: userName,
-      timestamp: new Date().toISOString(),
-      details: nextStatus === 'completed' ? 'Marked task as completed' : 'Reopened task'
-    };
-    const updatedHistory = [...(task.activityHistory || []), newActivity];
-
-    try {
-      await updateDoc(doc(db, 'tasks', task.id), {
-        status: nextStatus,
-        activityHistory: updatedHistory,
-        updatedAt: new Date().toISOString()
-      });
-      await logActivity(nextStatus === 'completed' ? 'complete_task' : 'update_task', `${nextStatus === 'completed' ? 'Completed' : 'Reopened'} task "${task.title}"`);
-      toast.success(nextStatus === 'completed' ? 'Task marked as completed!' : 'Task reopened!');
-    } catch (error) {
-      console.error("Failed to update task status:", error);
-      handleFirestoreError(error, OperationType.UPDATE, `tasks/${task.id}`, false);
-      toast.error("Failed to update task status.");
-    }
+    await executeDashboardTaskToggle({
+      task,
+      getLatestTasks: () => tasksRef.current,
+      isDemoProject,
+      updateDemoStatus: demoContext?.updateTaskStatus,
+      logActivityFn: (action, details) => logActivity(action, details),
+    });
   };
 
   const handleUpdateTaskStatusSelect = async (taskId: string, newStatus: 'pending' | 'in_progress' | 'completed') => {
-    const task = tasks.find(item => item.id === taskId);
-    const userName = userProfile?.displayName || userProfile?.email?.split('@')[0] || 'User';
-
-    if (isDemoProject && demoContext) {
-      demoContext.updateTaskStatus(taskId, newStatus);
-      toast.success(`Status updated to ${newStatus.replace('_', ' ')} (Demo)`);
-      return;
-    }
-
-    const newActivity: TaskActivity = {
-      id: Math.random().toString(36).substring(2, 9),
-      action: `status_${newStatus}`,
-      performedBy: userName,
-      timestamp: new Date().toISOString(),
-      details: `Updated status to ${newStatus.replace('_', ' ')}`
-    };
-    const updatedHistory = [...(task?.activityHistory || []), newActivity];
-
-    try {
-      await updateDoc(doc(db, 'tasks', taskId), {
-        status: newStatus,
-        activityHistory: updatedHistory,
-        updatedAt: new Date().toISOString()
-      });
-      await logActivity(newStatus === 'completed' ? 'complete_task' : 'update_task', `Set task "${task?.title || 'task'}" status to ${newStatus.replace('_', ' ')}`);
-      toast.success(`Status updated to ${newStatus.replace('_', ' ')}`);
-    } catch (error) {
-      console.error("Failed to update status:", error);
-      handleFirestoreError(error, OperationType.UPDATE, `tasks/${taskId}`, false);
-      toast.error("Failed to update status.");
-    }
+    await executeDashboardTaskStatusSelect({
+      taskId,
+      newStatus,
+      getLatestTasks: () => tasksRef.current,
+      isDemoProject,
+      updateDemoStatus: demoContext?.updateTaskStatus,
+      logActivityFn: (action, details) => logActivity(action, details),
+    });
   };
 
   // Deadline Propagation Handlers (AH.181)
@@ -1885,29 +2844,16 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       return;
     }
 
-    const userName = userProfile?.displayName || userProfile?.email?.split('@')[0] || 'User';
-    const newActivity: TaskActivity = {
-      id: Math.random().toString(36).substring(2, 9),
-      action: newStartDate ? 'start_date_set' : 'start_date_cleared',
-      performedBy: userName,
-      timestamp: new Date().toISOString(),
-      details: newStartDate ? `Changed start date to ${newStartDate}` : 'Removed start date'
-    };
-    const updatedHistory = [...(task.activityHistory || []), newActivity];
-
     try {
-      await updateDoc(doc(db, 'tasks', taskId), {
-        startDate: newStartDate || '',
-        activityHistory: updatedHistory,
-        updatedAt: new Date().toISOString()
+      await updateTask(taskId, {
+        startDate: newStartDate || ''
       });
       await logActivity('update_task', `${newStartDate ? `Set start date to ${newStartDate}` : 'Cleared start date'} for task "${task.title}"`);
       toast.success(newStartDate ? `Start date set to ${newStartDate}` : 'Start date cleared');
       setEditingStartDateTaskId(null);
-    } catch (error) {
+    } catch (error: any) {
       console.error("Failed to update start date:", error);
-      handleFirestoreError(error, OperationType.UPDATE, `tasks/${taskId}`, false);
-      toast.error("Failed to update start date.");
+      toast.error(error?.message || "Failed to update start date.");
     }
   };
 
@@ -1929,57 +2875,32 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       return;
     }
 
-    const userName = userProfile?.displayName || userProfile?.email?.split('@')[0] || 'User';
-    const newActivity: TaskActivity = {
-      id: Math.random().toString(36).substring(2, 9),
-      action: newDueDate ? 'due_date_set' : 'due_date_cleared',
-      performedBy: userName,
-      timestamp: new Date().toISOString(),
-      details: newDueDate ? `Changed due date to ${newDueDate}` : 'Removed due date'
-    };
-    const updatedHistory = [...(task.activityHistory || []), newActivity];
-
     try {
-      await updateDoc(doc(db, 'tasks', taskId), {
-        dueDate: newDueDate || '',
-        activityHistory: updatedHistory,
-        updatedAt: new Date().toISOString()
+      await updateTask(taskId, {
+        dueDate: newDueDate || ''
       });
       await logActivity('update_task', `${newDueDate ? `Set due date to ${newDueDate}` : 'Cleared due date'} for task "${task.title}"`);
       toast.success(newDueDate ? `Due date set to ${newDueDate}` : 'Due date cleared');
       setEditingDueDateTaskId(null);
-    } catch (error) {
+    } catch (error: any) {
       console.error("Failed to update due date:", error);
-      handleFirestoreError(error, OperationType.UPDATE, `tasks/${taskId}`, false);
-      toast.error("Failed to update due date.");
+      toast.error(error?.message || "Failed to update due date.");
     }
   };
 
   const handleUpdateDescription = async (taskId: string, newDescription: string) => {
     const task = tasks.find(t => t.id === taskId);
     if (!task) return;
-    const userName = userProfile?.displayName || userProfile?.email?.split('@')[0] || 'User';
-    const newActivity: TaskActivity = {
-      id: Math.random().toString(36).substring(2, 9),
-      action: 'description_updated',
-      performedBy: userName,
-      timestamp: new Date().toISOString(),
-      details: 'Updated task description'
-    };
-    const updatedHistory = [...(task.activityHistory || []), newActivity];
 
     try {
-      await updateDoc(doc(db, 'tasks', taskId), {
-        description: newDescription.trim(),
-        activityHistory: updatedHistory,
-        updatedAt: new Date().toISOString()
+      await updateTask(taskId, {
+        description: newDescription.trim()
       });
       toast.success("Task description updated");
       setEditingDescriptionTaskId(null);
-    } catch (error) {
+    } catch (error: any) {
       console.error("Failed to update description:", error);
-      handleFirestoreError(error, OperationType.UPDATE, `tasks/${taskId}`, false);
-      toast.error("Failed to update description.");
+      toast.error(error?.message || "Failed to update description.");
     }
   };
 
@@ -1995,28 +2916,16 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       completed: false
     };
     const updatedSubTasks = [...(task.subTasks || []), newSubTask];
-    const userName = userProfile?.displayName || userProfile?.email?.split('@')[0] || 'User';
-    const newActivity: TaskActivity = {
-      id: Math.random().toString(36).substring(2, 9),
-      action: 'subtask_created',
-      performedBy: userName,
-      timestamp: new Date().toISOString(),
-      details: `Added sub-task "${title}"`
-    };
-    const updatedHistory = [...(task.activityHistory || []), newActivity];
 
     try {
-      await updateDoc(doc(db, 'tasks', taskId), {
-        subTasks: updatedSubTasks,
-        activityHistory: updatedHistory,
-        updatedAt: new Date().toISOString()
+      await updateTask(taskId, {
+        subTasks: updatedSubTasks
       });
       setNewSubTaskTitles(prev => ({ ...prev, [taskId]: '' }));
       toast.success("Sub-task added");
-    } catch (error) {
+    } catch (error: any) {
       console.error("Failed to add sub-task:", error);
-      handleFirestoreError(error, OperationType.UPDATE, `tasks/${taskId}`, false);
-      toast.error("Failed to add sub-task.");
+      toast.error(error?.message || "Failed to add sub-task.");
     }
   };
 
@@ -2024,36 +2933,20 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
     const task = tasks.find(t => t.id === taskId);
     if (!task || !task.subTasks) return;
 
-    let toggledTitle = '';
-    let willComplete = false;
     const updatedSubTasks = task.subTasks.map(st => {
       if (st.id === subTaskId) {
-        toggledTitle = st.title;
-        willComplete = !st.completed;
         return { ...st, completed: !st.completed };
       }
       return st;
     });
 
-    const userName = userProfile?.displayName || userProfile?.email?.split('@')[0] || 'User';
-    const newActivity: TaskActivity = {
-      id: Math.random().toString(36).substring(2, 9),
-      action: willComplete ? 'subtask_completed' : 'subtask_reopened',
-      performedBy: userName,
-      timestamp: new Date().toISOString(),
-      details: `${willComplete ? 'Completed' : 'Reopened'} sub-task "${toggledTitle}"`
-    };
-    const updatedHistory = [...(task.activityHistory || []), newActivity];
-
     try {
-      await updateDoc(doc(db, 'tasks', taskId), {
-        subTasks: updatedSubTasks,
-        activityHistory: updatedHistory,
-        updatedAt: new Date().toISOString()
+      await updateTask(taskId, {
+        subTasks: updatedSubTasks
       });
-    } catch (error) {
+    } catch (error: any) {
       console.error("Failed to toggle sub-task:", error);
-      handleFirestoreError(error, OperationType.UPDATE, `tasks/${taskId}`, false);
+      toast.error(error?.message || "Failed to update sub-task.");
     }
   };
 
@@ -2061,28 +2954,16 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
     const task = tasks.find(t => t.id === taskId);
     if (!task || !task.subTasks) return;
 
-    const targetSubTask = task.subTasks.find(st => st.id === subTaskId);
     const updatedSubTasks = task.subTasks.filter(st => st.id !== subTaskId);
-    const userName = userProfile?.displayName || userProfile?.email?.split('@')[0] || 'User';
-    const newActivity: TaskActivity = {
-      id: Math.random().toString(36).substring(2, 9),
-      action: 'subtask_deleted',
-      performedBy: userName,
-      timestamp: new Date().toISOString(),
-      details: `Deleted sub-task "${targetSubTask?.title || 'subtask'}"`
-    };
-    const updatedHistory = [...(task.activityHistory || []), newActivity];
 
     try {
-      await updateDoc(doc(db, 'tasks', taskId), {
-        subTasks: updatedSubTasks,
-        activityHistory: updatedHistory,
-        updatedAt: new Date().toISOString()
+      await updateTask(taskId, {
+        subTasks: updatedSubTasks
       });
       toast.success("Sub-task removed");
-    } catch (error) {
+    } catch (error: any) {
       console.error("Failed to delete sub-task:", error);
-      handleFirestoreError(error, OperationType.UPDATE, `tasks/${taskId}`, false);
+      toast.error(error?.message || "Failed to delete sub-task.");
     }
   };
 
@@ -2107,24 +2988,12 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
     if (!window.confirm(`Delete task "${title}"?`)) return;
 
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/tasks/${taskId}`, {
-        method: 'DELETE',
-        headers: {
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        }
-      });
-
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.message || data.error || "Failed to delete task.");
-      }
-
+      await deleteTask(taskId);
       await logActivity('delete_task', `Deleted task "${title}"`);
       toast.success("Task deleted.");
     } catch (error: any) {
       console.error("Failed to delete task:", error);
-      toast.error(error.message || "Failed to delete task.");
+      toast.error(error?.message || "Failed to delete task.");
     }
   };
 
@@ -2149,27 +3018,14 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
 
     const updatedPrereqs = [...existingPrereqs, prereqTaskId];
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/tasks/${taskId}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({ prerequisiteTaskIds: updatedPrereqs })
-      });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.message || data.error || "Failed to add prerequisite.");
-      }
+      await updateTask(taskId, { prerequisiteTaskIds: updatedPrereqs });
 
       const prereqTask = tasks.find(t => t.id === prereqTaskId);
       await logActivity('update_task', `Added prerequisite "${prereqTask?.title || prereqTaskId}" to task "${task.title}"`);
       toast.success(`Prerequisite "${prereqTask?.title || 'task'}" added!`);
     } catch (err: any) {
       console.error("Failed to add prerequisite:", err);
-      toast.error(err.message || "Failed to add prerequisite.");
+      toast.error(err?.message || "Failed to add prerequisite.");
     }
   };
 
@@ -2188,50 +3044,46 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
 
     const updatedPrereqs = (task.prerequisiteTaskIds || []).filter(pid => pid !== prereqTaskId);
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/tasks/${taskId}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({ prerequisiteTaskIds: updatedPrereqs })
-      });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.message || data.error || "Failed to remove prerequisite.");
-      }
+      await updateTask(taskId, { prerequisiteTaskIds: updatedPrereqs });
 
       await logActivity('update_task', `Removed prerequisite "${prereqName}" from task "${task.title}"`);
       toast.success("Prerequisite removed.");
     } catch (err: any) {
       console.error("Failed to remove prerequisite:", err);
-      toast.error(err.message || "Failed to remove prerequisite.");
+      toast.error(err?.message || "Failed to remove prerequisite.");
     }
   };
 
+  // Reset template list and invalidate in-flight template requests on project switch
+  useEffect(() => {
+    activeTemplateProjectIdRef.current = activeProject?.id;
+    templateFetchSeqRef.current += 1;
+    setTaskTemplates([]);
+    setLoadingTemplates(false);
+  }, [activeProject?.id]);
+
   // Task Template API operations (Step 3.4)
   const fetchTaskTemplates = async () => {
-    if (!activeProject?.id || activeProject.id === 'general') return;
+    const targetProjectId = activeProject?.id;
+    if (!targetProjectId || targetProjectId === 'general') return;
+    const reqSeq = ++templateFetchSeqRef.current;
     setLoadingTemplates(true);
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/projects/${activeProject.id}/task-templates`, {
-        headers: {
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        }
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && Array.isArray(data.templates)) {
-        setTaskTemplates(data.templates);
-      } else {
-        toast.error(data.message || "Failed to load task templates.");
+      const data = await listProjectTaskTemplates(targetProjectId);
+      if (activeTemplateProjectIdRef.current !== targetProjectId || templateFetchSeqRef.current !== reqSeq) {
+        return;
       }
+      setTaskTemplates(Array.isArray(data.templates) ? data.templates : []);
     } catch (err: any) {
+      if (activeTemplateProjectIdRef.current !== targetProjectId || templateFetchSeqRef.current !== reqSeq) {
+        return;
+      }
       console.error("Failed to fetch templates:", err);
+      toast.error(err?.message || "Failed to load task templates.");
     } finally {
-      setLoadingTemplates(false);
+      if (activeTemplateProjectIdRef.current === targetProjectId && templateFetchSeqRef.current === reqSeq) {
+        setLoadingTemplates(false);
+      }
     }
   };
 
@@ -2239,30 +3091,17 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
     if (!activeProject?.id) return;
     setIsApplyingTemplate(true);
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/projects/${activeProject.id}/task-templates/${templateId}/apply`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({
-          anchorDate: applyAnchorDate,
-          assigneeEmail: applyAssigneeEmail || undefined
-        })
+      const data = await applyTaskTemplate(activeProject.id, templateId, {
+        anchorDate: applyAnchorDate,
+        assigneeEmail: applyAssigneeEmail || undefined
       });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.message || data.error || "Failed to apply template.");
-      }
 
       toast.success(`Success! Created ${data.createdTasksCount} tasks from template "${data.templateName}".`);
       setShowTemplatesModal(false);
       setSelectedTemplateForPreview(null);
     } catch (err: any) {
       console.error("Failed to apply template:", err);
-      toast.error(err.message || "Failed to apply task template.");
+      toast.error(err?.message || "Failed to apply task template.");
     } finally {
       setIsApplyingTemplate(false);
     }
@@ -2282,7 +3121,6 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
 
     setIsCreatingTemplate(true);
     try {
-      const token = await userProfile?.getIdToken?.();
       const validTasks = newTemplateTasks
         .filter(t => t.title.trim())
         .map((t, idx) => ({
@@ -2292,24 +3130,12 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
           description: t.description?.trim() || ''
         }));
 
-      const res = await fetch(`/api/projects/${activeProject.id}/task-templates`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({
-          name: newTemplateName.trim(),
-          description: newTemplateDescription.trim(),
-          scope: newTemplateScope,
-          tasks: validTasks
-        })
+      await createProjectTaskTemplate(activeProject.id, {
+        name: newTemplateName.trim(),
+        description: newTemplateDescription.trim(),
+        scope: newTemplateScope,
+        tasks: validTasks
       });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.message || data.error || "Failed to create template.");
-      }
 
       toast.success(`Template "${newTemplateName.trim()}" created!`);
       setShowCreateTemplateModal(false);
@@ -2319,7 +3145,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       fetchTaskTemplates();
     } catch (err: any) {
       console.error("Failed to create template:", err);
-      toast.error(err.message || "Failed to create template.");
+      toast.error(err?.message || "Failed to create template.");
     } finally {
       setIsCreatingTemplate(false);
     }
@@ -2327,35 +3153,48 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
 
   // Task Exception API Operations (Step 3.5)
   const fetchExceptions = async () => {
-    if (!activeProject?.id) return;
+    const targetProjectId = activeProject?.id;
+    if (!targetProjectId) return;
+    const reqSeq = ++exceptionFetchSeqRef.current;
     setLoadingExceptions(true);
     if (isDemoProject) {
-      if (demoContext) {
-        setExceptions(demoContext.demoExceptions);
+      if (activeExceptionProjectIdRef.current === targetProjectId && exceptionFetchSeqRef.current === reqSeq) {
+        if (demoContext) {
+          setExceptions(demoContext.demoExceptions);
+        }
+        setLoadingExceptions(false);
       }
-      setLoadingExceptions(false);
       return;
     }
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/projects/${activeProject.id}/exceptions`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {}
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && Array.isArray(data.exceptions)) {
-        setExceptions(data.exceptions);
-        if (data.metrics) {
-          setExceptionMetrics(data.metrics);
-        }
+      const data = await listProjectTaskExceptions(targetProjectId);
+      if (activeExceptionProjectIdRef.current !== targetProjectId || exceptionFetchSeqRef.current !== reqSeq) {
+        return;
       }
-    } catch (err) {
+      setExceptions(Array.isArray(data.exceptions) ? data.exceptions : []);
+      if (data.metrics) {
+        setExceptionMetrics(data.metrics);
+      }
+    } catch (err: any) {
+      if (activeExceptionProjectIdRef.current !== targetProjectId || exceptionFetchSeqRef.current !== reqSeq) {
+        return;
+      }
       console.error("Failed to fetch task exceptions:", err);
+      toast.error(err?.message || "Failed to load task exceptions.");
     } finally {
-      setLoadingExceptions(false);
+      if (activeExceptionProjectIdRef.current === targetProjectId && exceptionFetchSeqRef.current === reqSeq) {
+        setLoadingExceptions(false);
+      }
     }
   };
 
   useEffect(() => {
+    activeExceptionProjectIdRef.current = activeProject?.id;
+    exceptionFetchSeqRef.current += 1;
+    setExceptions([]);
+    setExceptionMetrics({ total: 0, activeTotal: 0, critical: 0, high: 0 });
+    setSelectedExceptionDetail(null);
+    setLoadingExceptions(false);
     if (activeProject?.id) {
       fetchExceptions();
     }
@@ -2394,26 +3233,13 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
 
     setIsSubmittingException(true);
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/projects/${activeProject.id}/tasks/${raisingForTask.id}/exceptions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({
-          type: newExceptionType,
-          title: newExceptionTitle.trim(),
-          description: newExceptionDesc.trim(),
-          severity: newExceptionSeverity,
-          assignedToEmail: newExceptionAssignee ? newExceptionAssignee.trim() : undefined
-        })
+      await createTaskException(activeProject.id, raisingForTask.id, {
+        type: newExceptionType,
+        title: newExceptionTitle.trim(),
+        description: newExceptionDesc.trim(),
+        severity: newExceptionSeverity,
+        assignedToEmail: newExceptionAssignee ? newExceptionAssignee.trim() : undefined
       });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.message || data.error || "Failed to create task exception.");
-      }
 
       toast.success(`Exception "${newExceptionTitle.trim()}" reported!`);
       setIsRaisingException(false);
@@ -2421,7 +3247,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       fetchExceptions();
     } catch (err: any) {
       console.error("Failed to create exception:", err);
-      toast.error(err.message || "Failed to report task exception.");
+      toast.error(err?.message || "Failed to report task exception.");
     } finally {
       setIsSubmittingException(false);
     }
@@ -2433,20 +3259,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       return;
     }
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/exceptions/${exceptionId}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({ status: newStatus, notes })
-      });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.message || data.error || "Failed to update exception.");
-      }
+      const data = await updateTaskException(exceptionId, { status: newStatus, notes });
 
       toast.success(`Exception status updated to ${newStatus}.`);
       fetchExceptions();
@@ -2455,7 +3268,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       }
     } catch (err: any) {
       console.error("Failed to update exception:", err);
-      toast.error(err.message || "Failed to update status.");
+      toast.error(err?.message || "Failed to update status.");
     }
   };
 
@@ -2477,20 +3290,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
     }
 
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/exceptions/${exceptionId}/resolve`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({ resolutionSummary: resolutionSummaryText.trim() })
-      });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.message || data.error || "Failed to resolve exception.");
-      }
+      const data = await resolveTaskException(exceptionId, { resolutionSummary: resolutionSummaryText.trim() });
 
       toast.success("Exception successfully resolved!");
       setResolvingExceptionId(null);
@@ -2501,7 +3301,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       }
     } catch (err: any) {
       console.error("Failed to resolve exception:", err);
-      toast.error(err.message || "Failed to resolve exception.");
+      toast.error(err?.message || "Failed to resolve exception.");
     }
   };
 
@@ -2519,20 +3319,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
     }
 
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/exceptions/${exceptionId}/dismiss`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({ dismissalReason: dismissalReasonText.trim() })
-      });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.message || data.error || "Failed to dismiss exception.");
-      }
+      const data = await dismissTaskException(exceptionId, { dismissalReason: dismissalReasonText.trim() });
 
       toast.success("Exception dismissed.");
       setDismissingExceptionId(null);
@@ -2543,7 +3330,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       }
     } catch (err: any) {
       console.error("Failed to dismiss exception:", err);
-      toast.error(err.message || "Failed to dismiss exception.");
+      toast.error(err?.message || "Failed to dismiss exception.");
     }
   };
 
@@ -2553,20 +3340,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       return;
     }
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/exceptions/${exceptionId}/reopen`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({ reason: reason || 'Reopened by user' })
-      });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.message || data.error || "Failed to reopen exception.");
-      }
+      const data = await reopenTaskException(exceptionId, { reason: reason || 'Reopened by user' });
 
       toast.success("Exception reopened!");
       fetchExceptions();
@@ -2575,7 +3349,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       }
     } catch (err: any) {
       console.error("Failed to reopen exception:", err);
-      toast.error(err.message || "Failed to reopen exception.");
+      toast.error(err?.message || "Failed to reopen exception.");
     }
   };
 
@@ -2591,16 +3365,16 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       return;
     }
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/projects/${activeProject.id}/follow-ups`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {}
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && Array.isArray(data.followUps)) {
-        setFollowUps(data.followUps);
+      setFollowUpsError(null);
+      const data = await listProjectFollowUps(activeProject.id);
+      if (Array.isArray(data.meetings)) {
+        setFollowUps(data.meetings);
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error("Failed to fetch follow-ups:", err);
+      const msg = err?.message || "Failed to load follow-up meetings.";
+      setFollowUpsError(msg);
+      toast.error(msg);
     } finally {
       setLoadingFollowUps(false);
     }
@@ -2615,18 +3389,251 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       return;
     }
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/projects/${activeProject.id}/follow-ups/recommendations`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {}
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && Array.isArray(data.recommendations)) {
+      setFollowUpRecsError(null);
+      const data = await listFollowUpRecommendations(activeProject.id);
+      if (Array.isArray(data.recommendations)) {
         setFollowUpRecommendations(data.recommendations);
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error("Failed to fetch follow-up recommendations:", err);
+      const msg = err?.message || "Failed to load follow-up recommendations.";
+      setFollowUpRecsError(msg);
+      toast.error(msg);
     } finally {
       setLoadingFollowUpRecs(false);
+    }
+  };
+
+  const fetchPersistentRecommendations = async (statusOverride?: 'all' | FollowUpRecommendationStatus) => {
+    if (!activeProject?.id || activeProject.id === 'general') return;
+    if (isDemoProject) {
+      setPersistentRecs([]);
+      setPersistentRecSummary({ pending: 0, approved: 0, dismissed: 0, snoozed: 0, applied: 0 });
+      return;
+    }
+    setLoadingPersistentRecs(true);
+    setPersistentRecError(null);
+    try {
+      const targetStatus = statusOverride ?? persistentRecStatusFilter;
+      const data = await listProjectRecommendations(activeProject.id, {
+        status: targetStatus === 'all' ? undefined : targetStatus,
+        limit: 50
+      });
+      setPersistentRecs(data.recommendations || []);
+      if (data.summary) setPersistentRecSummary(data.summary);
+    } catch (err: any) {
+      setPersistentRecError(err?.message || 'Failed to load persistent recommendations.');
+    } finally {
+      setLoadingPersistentRecs(false);
+    }
+  };
+
+  const handleGeneratePersistentRecommendations = async () => {
+    if (!activeProject?.id || isDemoProject || userRole === 'viewer') return;
+    setGeneratingPersistentRecs(true);
+    setPersistentRecError(null);
+    setPersistentRecSuccess(null);
+    try {
+      const res = await generateProjectRecommendations(activeProject.id);
+      setPersistentRecSuccess(
+        `Scan complete: ${res.generatedCount} created, ${res.refreshedCount} refreshed, ${res.reopenedFromSnoozeCount} reopened after snooze.`
+      );
+      await fetchPersistentRecommendations();
+    } catch (err: any) {
+      setPersistentRecError(err?.message || 'Failed to generate recommendations.');
+    } finally {
+      setGeneratingPersistentRecs(false);
+    }
+  };
+
+  const handleApprovePersistentRec = async (rec: FollowUpRecommendationRecord) => {
+    if (!activeProject?.id || userRole === 'viewer') return;
+    setBusyPersistentRecId(rec.id);
+    setPersistentRecError(null);
+    setPersistentRecSuccess(null);
+    try {
+      await approveRecommendation(activeProject.id, rec.id, { expectedVersion: rec.version });
+      setPersistentRecSuccess(
+        `Recommendation "${rec.title}" approved. No task was modified yet — choose an Apply action to execute it.`
+      );
+      await fetchPersistentRecommendations();
+    } catch (err: any) {
+      setPersistentRecError(err?.message || 'Failed to approve recommendation.');
+    } finally {
+      setBusyPersistentRecId(null);
+    }
+  };
+
+  const handleDismissPersistentRec = async (rec: FollowUpRecommendationRecord) => {
+    if (!activeProject?.id || userRole === 'viewer') return;
+    setBusyPersistentRecId(rec.id);
+    setPersistentRecError(null);
+    setPersistentRecSuccess(null);
+    try {
+      await dismissRecommendation(activeProject.id, rec.id, {
+        reason: 'Dismissed by project editor in Follow-ups dashboard',
+        expectedVersion: rec.version
+      });
+      setPersistentRecSuccess(`Recommendation "${rec.title}" dismissed.`);
+      if (applyPanelRecId === rec.id) setApplyPanelRecId(null);
+      await fetchPersistentRecommendations();
+    } catch (err: any) {
+      setPersistentRecError(err?.message || 'Failed to dismiss recommendation.');
+    } finally {
+      setBusyPersistentRecId(null);
+    }
+  };
+
+  const handleSnoozePersistentRec = async (rec: FollowUpRecommendationRecord) => {
+    if (!activeProject?.id || userRole === 'viewer') return;
+    setBusyPersistentRecId(rec.id);
+    setPersistentRecError(null);
+    setPersistentRecSuccess(null);
+    try {
+      const hours = snoozeHoursByRec[rec.id] || 24;
+      const snoozedUntil = new Date(Date.now() + hours * 3600 * 1000).toISOString();
+      await snoozeRecommendation(activeProject.id, rec.id, {
+        snoozedUntil,
+        reason: `Snoozed for ${hours}h`,
+        expectedVersion: rec.version
+      });
+      setPersistentRecSuccess(`Recommendation "${rec.title}" snoozed until ${new Date(snoozedUntil).toLocaleString()}.`);
+      if (applyPanelRecId === rec.id) setApplyPanelRecId(null);
+      await fetchPersistentRecommendations();
+    } catch (err: any) {
+      setPersistentRecError(err?.message || 'Failed to snooze recommendation.');
+    } finally {
+      setBusyPersistentRecId(null);
+    }
+  };
+
+  const handleOpenApplyPanel = (rec: FollowUpRecommendationRecord) => {
+    const defaultAction = rec.suggestedActionType || rec.supportedApplyActions?.[0] || 'create_follow_up_draft';
+    setApplyPanelRecId(rec.id);
+    setApplyActionType(defaultAction);
+    setApplyRecAssigneeEmail('');
+    setApplyDueDate(rec.relevantDates?.dueDate ? rec.relevantDates.dueDate.slice(0, 10) : '');
+    setApplyPriority('high');
+    setApplyTaskStatus('in_progress');
+    setPersistentRecError(null);
+  };
+
+  const handleApplyPersistentRec = async (rec: FollowUpRecommendationRecord) => {
+    if (!activeProject?.id || userRole === 'viewer') return;
+    setBusyPersistentRecId(rec.id);
+    setPersistentRecError(null);
+    setPersistentRecSuccess(null);
+    try {
+      const res = await applyRecommendation(activeProject.id, rec.id, {
+        actionType: applyActionType,
+        expectedVersion: rec.version,
+        ...(applyActionType === 'assign_task' ? { assigneeEmail: applyRecAssigneeEmail.trim() } : {}),
+        ...(applyActionType === 'update_task_due_date' ? { dueDate: applyDueDate.trim() } : {}),
+        ...(applyActionType === 'update_task_priority' ? { priority: applyPriority } : {}),
+        ...(applyActionType === 'transition_task_status' ? { status: applyTaskStatus } : {})
+      });
+      setApplyPanelRecId(null);
+      setPersistentRecSuccess(res.message || 'Approved recommendation applied.');
+      await Promise.all([fetchPersistentRecommendations(), fetchFollowUps()]);
+    } catch (err: any) {
+      setPersistentRecError(err?.message || 'Failed to apply approved recommendation.');
+    } finally {
+      setBusyPersistentRecId(null);
+    }
+  };
+
+  const handlePreviewAgenda = async () => {
+    if (!activeProject?.id || activeProject.id === 'general' || isDemoProject) return;
+    setLoadingAgendaPreview(true);
+    setAgendaError(null);
+    setAgendaSuccess(null);
+    try {
+      const res = await previewFollowUpAgenda(activeProject.id, {
+        referenceDate: agendaRefDateInput || undefined,
+        maxItems: 25
+      });
+      setAgendaPreview(res.agenda);
+    } catch (err: any) {
+      setAgendaError(err?.message || 'Failed to generate agenda preview.');
+    } finally {
+      setLoadingAgendaPreview(false);
+    }
+  };
+
+  const handleAddManualAgendaItem = () => {
+    if (!newManualItemTitle.trim()) return;
+    setManualAgendaDraftItems((prev) => [
+      ...prev,
+      {
+        id: `ag_manual_${Date.now()}`,
+        title: newManualItemTitle.trim(),
+        notes: newManualItemNotes.trim() || null,
+        expectedOutcome: 'decision',
+        createdBy: userProfile?.uid || null,
+        createdAt: new Date().toISOString()
+      }
+    ]);
+    setNewManualItemTitle('');
+    setNewManualItemNotes('');
+  };
+
+  const handleSaveAgendaAsNewDraft = async () => {
+    if (!activeProject?.id || isDemoProject || userRole === 'viewer') return;
+    setSavingAgendaDraft(true);
+    setAgendaError(null);
+    setAgendaSuccess(null);
+    try {
+      const res = await generateOrSaveFollowUpAgenda(activeProject.id, {
+        persistDraft: true,
+        referenceDate: agendaRefDateInput || undefined,
+        manualItems: manualAgendaDraftItems,
+        userAuthoredAgenda: userAuthoredHeaderText.trim() || undefined
+      });
+      setAgendaPreview(res.agenda);
+      setAgendaSuccess(
+        `Saved continuity-aware draft "${res.meeting?.title || 'Draft'}" (${res.agenda.returnedItemCount} system items, ${res.agenda.manualItems.length} manual items). Status remains draft.`
+      );
+      await fetchFollowUps();
+    } catch (err: any) {
+      setAgendaError(err?.message || 'Failed to save draft agenda.');
+    } finally {
+      setSavingAgendaDraft(false);
+    }
+  };
+
+  const handleRefreshDraftAgenda = async (followUpId: string) => {
+    if (!activeProject?.id || isDemoProject || userRole === 'viewer') return;
+    setSavingAgendaDraft(true);
+    setAgendaError(null);
+    setAgendaSuccess(null);
+    try {
+      const res = await generateOrSaveFollowUpAgenda(activeProject.id, {
+        persistDraft: true,
+        followUpDraftId: followUpId,
+        referenceDate: agendaRefDateInput || undefined
+      });
+      setAgendaSuccess(
+        `Refreshed draft agenda for "${res.meeting?.title || followUpId}" while preserving user-authored content.`
+      );
+      await fetchFollowUps();
+    } catch (err: any) {
+      setAgendaError(err?.message || 'Failed to refresh draft agenda.');
+    } finally {
+      setSavingAgendaDraft(false);
+    }
+  };
+
+  const fetchNotificationOutcomes = async () => {
+    if (!activeProject?.id || activeProject.id === 'general' || isDemoProject) return;
+    setLoadingNotificationOutcomes(true);
+    setNotificationOutcomesError(null);
+    try {
+      const res = await getProjectNotificationOutcomes(activeProject.id);
+      setNotificationOutcomes(res.outcomes || []);
+    } catch (err: any) {
+      setNotificationOutcomesError(err?.message || 'Failed to load notification escalation outcomes.');
+    } finally {
+      setLoadingNotificationOutcomes(false);
     }
   };
 
@@ -2634,6 +3641,9 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
     if (activeProjectTab === 'followups') {
       fetchFollowUps();
       fetchFollowUpRecommendations();
+      fetchPersistentRecommendations();
+      handlePreviewAgenda();
+      fetchNotificationOutcomes();
     }
   }, [activeProjectTab, activeProject?.id]);
 
@@ -2681,42 +3691,29 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
     }
     setIsSubmittingFollowUp(true);
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/projects/${activeProject.id}/follow-ups`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({
-          title: followUpFormTitle.trim() || undefined,
-          purpose: followUpFormPurpose.trim() || undefined,
-          agenda: followUpFormAgenda.trim() || undefined,
-          proposedStartTime: followUpFormStartTime ? new Date(followUpFormStartTime).toISOString() : undefined,
-          proposedEndTime: followUpFormEndTime ? new Date(followUpFormEndTime).toISOString() : undefined,
-          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-          participantEmails: followUpFormParticipants,
-          taskIds: scheduleFollowUpTaskId ? [scheduleFollowUpTaskId] : [],
-          exceptionIds: scheduleFollowUpExceptionId ? [scheduleFollowUpExceptionId] : [],
-          allowDuplicate: followUpFormAllowDuplicate
-        })
+      await createFollowUpMeeting(activeProject.id, {
+        title: followUpFormTitle.trim() || undefined,
+        purpose: followUpFormPurpose.trim() || undefined,
+        customAgenda: followUpFormAgenda.trim() || undefined,
+        proposedStartTime: followUpFormStartTime ? new Date(followUpFormStartTime).toISOString() : undefined,
+        proposedEndTime: followUpFormEndTime ? new Date(followUpFormEndTime).toISOString() : undefined,
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        participants: followUpFormParticipants,
+        taskIds: scheduleFollowUpTaskId ? [scheduleFollowUpTaskId] : [],
+        exceptionIds: scheduleFollowUpExceptionId ? [scheduleFollowUpExceptionId] : [],
+        allowDuplicate: followUpFormAllowDuplicate
       });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        if (res.status === 409) {
-          toast.error("An active follow-up already exists for this task/exception. Check 'Allow duplicate follow-up' to schedule another.");
-          setFollowUpFormAllowDuplicate(true);
-          return;
-        }
-        throw new Error(data.message || data.error || "Failed to create follow-up");
-      }
 
       toast.success("Follow-up meeting draft created!");
       setIsSchedulingFollowUpModal(false);
       fetchFollowUps();
       fetchFollowUpRecommendations();
     } catch (err: any) {
+      if (err?.status === 409) {
+        toast.error("An active follow-up already exists for this task/exception. Check 'Allow duplicate follow-up' to schedule another.");
+        setFollowUpFormAllowDuplicate(true);
+        return;
+      }
       console.error("Failed to create follow-up:", err);
       toast.error(err.message || "Failed to create follow-up");
     } finally {
@@ -2731,20 +3728,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       return;
     }
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/follow-ups/${meetingId}/confirm`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({ userConfirmed: true })
-      });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.message || data.error || "Failed to confirm follow-up");
-      }
+      const data = await confirmFollowUpMeeting(meetingId);
 
       toast.success(data.message || "Follow-up confirmed!");
       if (data.providerStatus === 'disconnected') {
@@ -2768,24 +3752,11 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       return;
     }
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/follow-ups/${meetingId}/reschedule`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({
-          newProposedStartTime: new Date(rescheduleStartTime).toISOString(),
-          newProposedEndTime: rescheduleEndTime ? new Date(rescheduleEndTime).toISOString() : undefined,
-          reason: rescheduleReason.trim() || undefined
-        })
+      await rescheduleFollowUpMeeting(meetingId, {
+        newStartTime: new Date(rescheduleStartTime).toISOString(),
+        newEndTime: rescheduleEndTime ? new Date(rescheduleEndTime).toISOString() : undefined,
+        reason: rescheduleReason.trim() || undefined
       });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.message || data.error || "Failed to reschedule follow-up");
-      }
 
       toast.success("Follow-up rescheduled!");
       setReschedulingMeetingId(null);
@@ -2806,22 +3777,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       return;
     }
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/follow-ups/${meetingId}/cancel`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({
-          reason: cancelReasonText.trim() || undefined
-        })
-      });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.message || data.error || "Failed to cancel follow-up");
-      }
+      await cancelFollowUpMeeting(meetingId, cancelReasonText.trim() || undefined);
 
       toast.success("Follow-up cancelled.");
       setCancellingMeetingId(null);
@@ -2840,22 +3796,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       return;
     }
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/follow-ups/${meetingId}/complete`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify({
-          outcomeNotes: completionNotesText.trim() || undefined
-        })
-      });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.message || data.error || "Failed to mark follow-up complete");
-      }
+      await completeFollowUpMeeting(meetingId, completionNotesText.trim() || undefined);
 
       toast.success("Follow-up marked completed!");
       setCompletingMeetingId(null);
@@ -2871,26 +3812,34 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
   const fetchTrackingInsights = async () => {
     if (!activeProject?.id || activeProject.id === 'general') return;
     setLoadingTracking(true);
+    setTrackingError(null);
     if (isDemoProject) {
       if (demoContext) {
         setTrackingMetrics(demoContext.demoTrackingMetrics);
         setTrackingRisks(demoContext.demoTrackingRisks);
       }
+      setDeterministicRisks([]);
+      setDeterministicRiskSummary(null);
+      setHistoricalDataLimitations([]);
       setLoadingTracking(false);
       return;
     }
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/projects/${activeProject.id}/tracking/insights`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {}
-      });
+      const res = await apiFetch(`/api/projects/${activeProject.id}/tracking/insights`);
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data.metrics) {
-        setTrackingMetrics(data.metrics);
-        setTrackingRisks(data.risks || []);
+      if (!res.ok) {
+        throw new Error(data.message || data.error || "Failed to evaluate project tracking insights.");
       }
-    } catch (err) {
+      if (data.metrics) {
+        setTrackingMetrics(data.metrics);
+        setTrackingRisks(Array.isArray(data.risks) ? data.risks : []);
+      }
+      setDeterministicRisks(Array.isArray(data.deterministicRisks) ? data.deterministicRisks : []);
+      setDeterministicRiskSummary(data.riskSummary || null);
+      setHistoricalDataLimitations(Array.isArray(data.historicalDataLimitations) ? data.historicalDataLimitations : []);
+    } catch (err: any) {
       console.error("Failed to fetch tracking insights:", err);
+      setTrackingError(err?.message || "Failed to evaluate project tracking insights.");
     } finally {
       setLoadingTracking(false);
     }
@@ -2904,13 +3853,8 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
     }
     setIsQueueingJob(true);
     try {
-      const token = await userProfile?.getIdToken?.();
-      const res = await fetch(`/api/projects/${activeProject.id}/tracking/queue-job`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        }
+      const res = await apiFetch(`/api/projects/${activeProject.id}/tracking/queue-job`, {
+        method: 'POST'
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -3145,83 +4089,133 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
         />
       )}
 
-      {/* Top Banner / Header Card */}
-      <div className="bg-white border border-slate-200/80 rounded-2xl p-6 sm:p-8 shadow-sm">
-        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-          
-          <div className="space-y-2">
-            {/* Contextual Breadcrumb */}
-            <nav aria-label="Project context breadcrumb" className="flex items-center gap-2 text-xs font-semibold text-slate-500">
-              <button
-                type="button"
-                onClick={() => {
-                  onSelectProjectName(null);
-                  setActiveProjectTab('projects');
-                }}
-                className="hover:text-indigo-600 transition-colors flex items-center gap-1.5 focus:outline-none focus:ring-1 focus:ring-indigo-500 rounded"
-              >
-                <Folder className="w-3.5 h-3.5 text-slate-400" />
-                <span>All Projects</span>
-              </button>
-              <span className="text-slate-300">/</span>
-              <span className="text-indigo-900 font-bold uppercase tracking-wider bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100/60">
-                {activeProject.name}
-              </span>
-            </nav>
-
-            <div className="flex items-center gap-2">
-              <Users className="text-echo-accent w-6 h-6 shrink-0" />
-              <h1 className="text-[24px] font-black tracking-tight text-slate-900 uppercase">
-                {activeProject.name} — Workspace
-              </h1>
-            </div>
-            <p className="text-sm text-slate-500 font-medium">
-              Real-time collaboration, tasks, meetings, exceptions, and execution tracking for {activeProject.name}.
+      {/* Step B.3 Requirement 9: Fail-safe unavailable project display */}
+      {isProjectUnavailable ? (
+        <div className="bg-white border border-rose-200 rounded-2xl p-8 shadow-sm text-center max-w-xl mx-auto my-12 space-y-4">
+          <div className="w-12 h-12 bg-rose-50 text-rose-600 rounded-2xl flex items-center justify-center mx-auto">
+            <AlertTriangle className="w-6 h-6" />
+          </div>
+          <div className="space-y-1">
+            <h2 className="text-lg font-black text-slate-900 tracking-tight">Project Unavailable</h2>
+            <p className="text-xs text-slate-500">
+              The project you requested could not be found or you do not have permission to view it.
             </p>
           </div>
-
-          <div className="flex items-center gap-3">
-            {/* AI Smart Recap Button */}
+          <div className="pt-2">
             <button
-              id="btn-ai-smart-recap-header"
-              onClick={() => handleTriggerProjectSmartRecap()}
-              disabled={isGeneratingRecap}
-              className="inline-flex items-center gap-2 px-4 py-2.5 bg-gradient-to-r from-indigo-600 via-purple-600 to-indigo-700 hover:from-indigo-700 hover:to-purple-700 text-white font-bold text-xs uppercase tracking-wider rounded-xl transition-all shadow-md shadow-indigo-500/20 active:scale-95 border border-indigo-400/30 disabled:opacity-50 disabled:cursor-not-allowed"
-              title="Synthesize meeting audio transcripts into a 3-bullet executive summary and tag mentioned team members"
+              type="button"
+              onClick={() => {
+                if (onSelectProject) onSelectProject(null, null);
+                onSelectProjectName(null);
+                setActiveProjectTab('projects');
+              }}
+              className="px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition-all shadow-sm inline-flex items-center gap-2"
             >
-              <Sparkles className="w-4 h-4 text-indigo-200 animate-pulse" />
-              <span>{isGeneratingRecap ? 'Synthesizing...' : 'AI Smart Recap'}</span>
+              <Folder className="w-4 h-4" />
+              <span>Return to Projects Directory</span>
             </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Top Banner / Header Card */}
+          <div className="bg-white border border-slate-200/80 rounded-2xl p-6 sm:p-8 shadow-sm">
+            <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+              
+              <div className="space-y-2">
+                {/* Contextual Breadcrumb */}
+                <nav aria-label="Project context breadcrumb" className="flex items-center gap-2 text-xs font-semibold text-slate-500">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (onSelectProject) onSelectProject(null, null);
+                      onSelectProjectName(null);
+                      setActiveProjectTab('projects');
+                    }}
+                    className="hover:text-indigo-600 transition-colors flex items-center gap-1.5 focus:outline-none focus:ring-1 focus:ring-indigo-500 rounded"
+                  >
+                    <Folder className="w-3.5 h-3.5 text-slate-400" />
+                    <span>All Projects</span>
+                  </button>
+                  {isExplicitlyRequested && resolvedProject && (
+                    <>
+                      <span className="text-slate-300">/</span>
+                      <span className="text-indigo-900 font-bold uppercase tracking-wider bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100/60">
+                        {activeProject.name}
+                      </span>
+                    </>
+                  )}
+                </nav>
 
-            {/* AH.184 Executive Report Export Button */}
-            <button
-              id="btn-export-report-header"
-              onClick={() => setIsReportModalOpen(true)}
-              className="inline-flex items-center gap-2 px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs uppercase tracking-wider rounded-xl transition-all shadow-md shadow-slate-900/20 active:scale-95 border border-slate-700"
-              title="Export Executive PowerPoint Presentations and Excel Workbooks"
-            >
-              <FileText className="w-4 h-4 text-emerald-400" />
-              <span>Export Report</span>
-            </button>
+                <div className="flex items-center gap-2">
+                  <Users className="text-echo-accent w-6 h-6 shrink-0" />
+                  <h1 className="text-[24px] font-black tracking-tight text-slate-900 uppercase">
+                    {isExplicitlyRequested && resolvedProject ? `${activeProject.name} — Workspace` : 'Projects Directory — Overview'}
+                  </h1>
+                </div>
+                <p className="text-sm text-slate-500 font-medium">
+                  {isExplicitlyRequested && resolvedProject
+                    ? `Real-time collaboration, tasks, meetings, exceptions, and execution tracking for ${activeProject.name}.`
+                    : 'Real-time collaboration, tasks, meetings, exceptions, and execution tracking across all projects.'}
+                </p>
+                {isExplicitlyRequested && resolvedProject && (
+                  <ProjectScheduleHeaderControls
+                    project={activeProject}
+                    canEditContent={getProjectRolePermissions(userRole).canEditContent}
+                    isDemoProject={isDemoProject}
+                  />
+                )}
+              </div>
 
-            {/* Project Selector Dropdown */}
-            <div className="relative">
-              <select 
-                data-tour="project-selector"
-                value={selectedProjectName || ''} 
-                onChange={(e) => onSelectProjectName(e.target.value || null)}
-                className="appearance-none bg-slate-50 border-2 border-slate-200 rounded-xl px-4 py-2.5 pr-10 text-sm font-bold text-slate-700 outline-none hover:border-slate-300 transition-all cursor-pointer uppercase tracking-wider"
-              >
-                {projects.map(p => (
-                  <option key={p.id} value={p.name}>{p.name}</option>
-                ))}
-              </select>
-              <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 w-4 h-4 pointer-events-none" />
-            </div>
+              <div className="flex items-center gap-3">
+                {/* AI Smart Recap Button */}
+                <button
+                  id="btn-ai-smart-recap-header"
+                  onClick={() => handleTriggerProjectSmartRecap()}
+                  disabled={isGeneratingRecap}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 bg-gradient-to-r from-indigo-600 via-purple-600 to-indigo-700 hover:from-indigo-700 hover:to-purple-700 text-white font-bold text-xs uppercase tracking-wider rounded-xl transition-all shadow-md shadow-indigo-500/20 active:scale-95 border border-indigo-400/30 disabled:opacity-50 disabled:cursor-not-allowed"
+                  title="Synthesize meeting audio transcripts into a 3-bullet executive summary and tag mentioned team members"
+                >
+                  <Sparkles className="w-4 h-4 text-indigo-200 animate-pulse" />
+                  <span>{isGeneratingRecap ? 'Synthesizing...' : 'AI Smart Recap'}</span>
+                </button>
+
+                {/* AH.184 Executive Report Export Button */}
+                <button
+                  id="btn-export-report-header"
+                  onClick={() => setIsReportModalOpen(true)}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs uppercase tracking-wider rounded-xl transition-all shadow-md shadow-slate-900/20 active:scale-95 border border-slate-700"
+                  title="Export Executive PowerPoint Presentations and Excel Workbooks"
+                >
+                  <FileText className="w-4 h-4 text-emerald-400" />
+                  <span>Export Report</span>
+                </button>
+
+                {/* Project Selector Dropdown */}
+                <div className="relative">
+                  <select 
+                    data-tour="project-selector"
+                    value={selectedProjectId || activeProject.id} 
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const target = displayedProjects.find(p => p.id === val || p.name === val);
+                      if (onSelectProject) {
+                        onSelectProject(target?.id || null, target?.name || null);
+                      }
+                      onSelectProjectName(target?.name || null);
+                    }}
+                    className="appearance-none bg-slate-50 border-2 border-slate-200 rounded-xl px-4 py-2.5 pr-10 text-sm font-bold text-slate-700 outline-none hover:border-slate-300 transition-all cursor-pointer uppercase tracking-wider"
+                  >
+                    {displayedProjects.map(p => (
+                      <option key={p.id} value={p.id}>{p.name}</option>
+                    ))}
+                  </select>
+                  <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 w-4 h-4 pointer-events-none" />
+                </div>
 
             {/* Role Badge */}
             <div className={`flex items-center gap-1.5 px-3 py-2.5 rounded-xl border font-bold text-xs uppercase tracking-wider ${
-              userRole === 'owner' ? 'bg-echo-accent/10 border-echo-accent/30 text-[#1B2A4E]' :
+              userRole === 'owner' ? 'bg-amber-50 border-amber-200 text-amber-900' :
               userRole === 'admin' ? 'bg-blue-50 border-blue-100 text-blue-700' :
               userRole === 'commenter' ? 'bg-amber-50 border-amber-200 text-amber-700' :
               'bg-slate-100 border-slate-200 text-slate-600'
@@ -3258,164 +4252,332 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
           recentActivities={getProjectRecentActivities(activeProject)}
         />
 
-        {/* Project Views Tab Navigation (Phase 2 Step 1 Simplified Hierarchy) */}
-        <div className="border-b border-slate-200 pb-2">
-          <nav 
-            aria-label="Project Sections"
-            className="flex items-center gap-2 overflow-x-auto custom-scrollbar py-1 scroll-smooth"
-          >
-            {/* 1. Project Overview */}
-            <button
-              id="tab-project-cards"
-              onClick={() => setActiveProjectTab('projects')}
-              aria-current={activeProjectTab === 'projects' ? 'page' : undefined}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 ${
-                activeProjectTab === 'projects'
-                  ? 'bg-slate-900 text-white shadow-sm ring-2 ring-slate-900/20'
-                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900'
-              }`}
+        {/* Consolidated Secondary Navigation (Phase 2 Step B.4 & B.11D) */}
+        <div className="space-y-2 border-b border-slate-200 pb-3">
+          {/* Level 1: Primary Functional Hubs */}
+          <div className="relative">
+            <nav 
+              ref={collabNavRef}
+              aria-label="Collaboration Dashboard Sections"
+              className="flex items-center gap-1.5 p-1.5 bg-slate-100/90 rounded-2xl border border-slate-200/70 overflow-x-auto custom-scrollbar touch-pan-x overscroll-x-contain focus-visible:outline-none scroll-smooth"
             >
-              <Folder className={`w-4 h-4 ${activeProjectTab === 'projects' ? 'text-indigo-300' : 'text-indigo-600'}`} />
-              <span>Overview</span>
-              <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
-                activeProjectTab === 'projects' ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-700 border border-slate-200'
-              }`}>
-                {projects.length}
-              </span>
-            </button>
-
-            {/* 2. Tasks */}
-            <button
-              id="tab-project-workspace"
-              data-tour="tab-tasks"
-              onClick={() => setActiveProjectTab('workspace')}
-              aria-current={activeProjectTab === 'workspace' ? 'page' : undefined}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 ${
-                activeProjectTab === 'workspace'
-                  ? 'bg-indigo-600 text-white shadow-sm ring-2 ring-indigo-600/20'
-                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900'
-              }`}
-            >
-              <ListTodo className="w-4 h-4" />
-              <span>Tasks</span>
-            </button>
-
-            {/* 3. Meetings */}
-            <button
-              id="tab-project-meetings"
-              data-tour="tab-meetings"
-              onClick={() => setActiveProjectTab('meetings')}
-              aria-current={activeProjectTab === 'meetings' ? 'page' : undefined}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 ${
-                activeProjectTab === 'meetings'
-                  ? 'bg-indigo-600 text-white shadow-sm ring-2 ring-indigo-600/20'
-                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900'
-              }`}
-            >
-              <Video className="w-4 h-4" />
-              <span>Meetings</span>
-              <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
-                activeProjectTab === 'meetings' ? 'bg-white/20 text-white' : 'bg-indigo-50 text-indigo-700 border border-indigo-200'
-              }`}>
-                Zoom
-              </span>
-            </button>
-
-            {/* 4. Project Search */}
-            <button
-              id="tab-project-search"
-              onClick={() => setActiveProjectTab('search')}
-              aria-current={activeProjectTab === 'search' ? 'page' : undefined}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 ${
-                activeProjectTab === 'search'
-                  ? 'bg-indigo-600 text-white shadow-sm ring-2 ring-indigo-600/20'
-                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900'
-              }`}
-            >
-              <Search className="w-4 h-4" />
-              <span>Search</span>
-            </button>
-
-            {/* 5. Exceptions */}
-            <button
-              id="tab-project-exceptions"
-              onClick={() => setActiveProjectTab('exceptions')}
-              aria-current={activeProjectTab === 'exceptions' ? 'page' : undefined}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 ${
-                activeProjectTab === 'exceptions'
-                  ? 'bg-rose-600 text-white shadow-sm ring-2 ring-rose-600/20'
-                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900'
-              }`}
-            >
-              <AlertTriangle className={`w-4 h-4 ${activeProjectTab === 'exceptions' ? 'text-white' : 'text-rose-500'}`} />
-              <span>Exceptions</span>
-              {exceptionMetrics.activeTotal > 0 && (
+              {/* 1. Overview Hub */}
+              <button
+                type="button"
+                id="tab-project-cards"
+                data-hub="overview"
+                onClick={() => handleSelectSection('overview')}
+                aria-current={currentSection === 'overview' ? 'page' : undefined}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 ${
+                  currentSection === 'overview'
+                    ? 'bg-slate-900 text-white shadow-sm ring-2 ring-slate-900/20'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+                }`}
+              >
+                <Folder className={`w-4 h-4 ${currentSection === 'overview' ? 'text-indigo-300' : 'text-slate-500'}`} />
+                <span>Overview</span>
                 <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
-                  activeProjectTab === 'exceptions' ? 'bg-white text-rose-700' : 'bg-rose-100 text-rose-800'
+                  currentSection === 'overview' ? 'bg-white/20 text-white' : 'bg-slate-200 text-slate-700'
                 }`}>
-                  {exceptionMetrics.activeTotal}
+                  {projects.length}
                 </span>
-              )}
-            </button>
+              </button>
 
-            {/* 6. Execution Tracking */}
-            <button
-              id="tab-project-tracking"
-              onClick={() => setActiveProjectTab('tracking')}
-              aria-current={activeProjectTab === 'tracking' ? 'page' : undefined}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 ${
-                activeProjectTab === 'tracking'
-                  ? 'bg-amber-600 text-white shadow-sm ring-2 ring-amber-600/20'
-                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900'
-              }`}
-            >
-              <Activity className={`w-4 h-4 ${activeProjectTab === 'tracking' ? 'text-white' : 'text-amber-500'}`} />
-              <span>Execution Tracking</span>
-              {trackingMetrics && trackingMetrics.healthScore < 80 && (
-                <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
-                  activeProjectTab === 'tracking' ? 'bg-white text-amber-800' : 'bg-amber-100 text-amber-900'
-                }`}>
-                  {trackingMetrics.healthScore}%
-                </span>
-              )}
-            </button>
+              {/* 2. Work Hub */}
+              <button
+                type="button"
+                id="hub-work"
+                data-hub="work"
+                onClick={() => handleSelectSection('work')}
+                aria-current={currentSection === 'work' ? 'page' : undefined}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 ${
+                  currentSection === 'work'
+                    ? 'bg-indigo-600 text-white shadow-sm ring-2 ring-indigo-600/20'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+                }`}
+              >
+                <ListTodo className="w-4 h-4" />
+                <span>Work</span>
+                {tasks.length > 0 && (
+                  <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                    currentSection === 'work' ? 'bg-white/20 text-white' : 'bg-slate-200 text-slate-700'
+                  }`}>
+                    {tasks.length}
+                  </span>
+                )}
+              </button>
 
-            {/* 7. Follow-ups */}
-            <button
-              id="tab-project-followups"
-              onClick={() => setActiveProjectTab('followups')}
-              aria-current={activeProjectTab === 'followups' ? 'page' : undefined}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 ${
-                activeProjectTab === 'followups'
-                  ? 'bg-purple-600 text-white shadow-sm ring-2 ring-purple-600/20'
-                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900'
-              }`}
-            >
-              <CalendarClock className={`w-4 h-4 ${activeProjectTab === 'followups' ? 'text-white' : 'text-purple-500'}`} />
-              <span>Follow-ups</span>
-              {followUps.filter(f => ['draft', 'proposed', 'awaiting_confirmation', 'scheduled', 'reschedule_requested'].includes(f.status)).length > 0 && (
-                <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
-                  activeProjectTab === 'followups' ? 'bg-white text-purple-700' : 'bg-purple-100 text-purple-800'
-                }`}>
-                  {followUps.filter(f => ['draft', 'proposed', 'awaiting_confirmation', 'scheduled', 'reschedule_requested'].includes(f.status)).length}
-                </span>
-              )}
-            </button>
-            {/* 8. Recurring Reports (Requirement 24) */}
-            <button
-              id="tab-project-recurring"
-              onClick={() => setActiveProjectTab('recurring')}
-              aria-current={activeProjectTab === 'recurring' ? 'page' : undefined}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 ${
-                activeProjectTab === 'recurring'
-                  ? 'bg-indigo-600 text-white shadow-sm ring-2 ring-indigo-600/20'
-                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900'
-              }`}
-            >
-              <CalendarClock className={`w-4 h-4 ${activeProjectTab === 'recurring' ? 'text-white' : 'text-indigo-600'}`} />
-              <span>Recurring Reports</span>
-            </button>
-          </nav>
+              {/* 3. Intelligence Hub */}
+              <button
+                type="button"
+                id="hub-intelligence"
+                data-hub="intelligence"
+                onClick={() => handleSelectSection('intelligence')}
+                aria-current={currentSection === 'intelligence' ? 'page' : undefined}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 ${
+                  currentSection === 'intelligence'
+                    ? 'bg-purple-600 text-white shadow-sm ring-2 ring-purple-600/20'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+                }`}
+              >
+                <Brain className="w-4 h-4" />
+                <span>Intelligence</span>
+                {exceptionMetrics.activeTotal > 0 && (
+                  <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                    currentSection === 'intelligence' ? 'bg-white text-rose-700' : 'bg-rose-100 text-rose-800'
+                  }`}>
+                    {exceptionMetrics.activeTotal}
+                  </span>
+                )}
+              </button>
+
+              {/* 4. Performance Hub */}
+              <button
+                type="button"
+                id="hub-performance"
+                data-hub="performance"
+                onClick={() => handleSelectSection('performance')}
+                aria-current={currentSection === 'performance' ? 'page' : undefined}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 ${
+                  currentSection === 'performance'
+                    ? 'bg-amber-600 text-white shadow-sm ring-2 ring-amber-600/20'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+                }`}
+              >
+                <Activity className="w-4 h-4" />
+                <span>Performance</span>
+                {trackingMetrics && trackingMetrics.healthScore < 80 && (
+                  <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                    currentSection === 'performance' ? 'bg-white text-amber-900' : 'bg-amber-100 text-amber-900'
+                  }`}>
+                    {trackingMetrics.healthScore}%
+                  </span>
+                )}
+              </button>
+
+              {/* 5. Recurring Hub */}
+              <button
+                type="button"
+                id="tab-project-recurring"
+                data-hub="recurring"
+                onClick={() => handleSelectSection('recurring')}
+                aria-current={currentSection === 'recurring' ? 'page' : undefined}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 ${
+                  currentSection === 'recurring'
+                    ? 'bg-slate-900 text-white shadow-sm ring-2 ring-slate-900/20'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+                }`}
+              >
+                <CalendarClock className="w-4 h-4" />
+                <span>Recurring</span>
+              </button>
+            </nav>
+
+            {/* Horizontal Overflow Affordance Indicator (Left) */}
+            {canScrollCollabNavLeft && (
+              <div 
+                aria-hidden="true"
+                data-testid="collab-nav-overflow-left"
+                className="pointer-events-none absolute left-0 top-0 bottom-0 w-8 bg-gradient-to-r from-slate-100 via-slate-100/80 to-transparent rounded-l-2xl z-10 flex items-center justify-start pl-1 text-slate-500 transition-opacity animate-in fade-in duration-150"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </div>
+            )}
+            {/* Horizontal Overflow Affordance Indicator (Right) */}
+            {canScrollCollabNavRight && (
+              <div 
+                aria-hidden="true"
+                data-testid="collab-nav-overflow-right"
+                className="pointer-events-none absolute right-0 top-0 bottom-0 w-8 bg-gradient-to-l from-slate-100 via-slate-100/80 to-transparent rounded-r-2xl z-10 flex items-center justify-end pr-1 text-slate-500 transition-opacity animate-in fade-in duration-150"
+              >
+                <ChevronRight className="w-3.5 h-3.5 animate-pulse" />
+              </div>
+            )}
+          </div>
+
+          {/* Level 2: Contextual Sub-Navigation */}
+          {currentSection === 'work' && (
+            <div className="relative">
+              <nav 
+                aria-label="Work Section Navigation"
+                className="flex items-center gap-2 overflow-x-auto custom-scrollbar py-1 px-1 touch-pan-x overscroll-x-contain scroll-smooth"
+              >
+                {/* Tasks Subtab */}
+                <button
+                  type="button"
+                  id="tab-project-workspace"
+                  data-tour="tab-tasks"
+                  onClick={() => setActiveProjectTab('workspace')}
+                  aria-current={activeProjectTab === 'workspace' ? 'page' : undefined}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 ${
+                    activeProjectTab === 'workspace'
+                      ? 'bg-indigo-600 text-white shadow-sm ring-2 ring-indigo-600/20'
+                      : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <ListTodo className="w-4 h-4" />
+                  <span>Tasks</span>
+                </button>
+
+                {/* Meetings Subtab */}
+                <button
+                  type="button"
+                  id="tab-project-meetings"
+                  data-tour="tab-meetings"
+                  onClick={() => setActiveProjectTab('meetings')}
+                  aria-current={activeProjectTab === 'meetings' ? 'page' : undefined}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 ${
+                    activeProjectTab === 'meetings'
+                      ? 'bg-indigo-600 text-white shadow-sm ring-2 ring-indigo-600/20'
+                      : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <Video className="w-4 h-4" />
+                  <span>Meetings</span>
+                  <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                    activeProjectTab === 'meetings' ? 'bg-white/20 text-white' : 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                  }`}>
+                    Zoom
+                  </span>
+                </button>
+              </nav>
+            </div>
+          )}
+
+          {currentSection === 'intelligence' && (
+            <div className="relative">
+              <nav 
+                aria-label="Intelligence Section Navigation"
+                className="flex items-center gap-2 overflow-x-auto custom-scrollbar py-1 px-1 touch-pan-x overscroll-x-contain scroll-smooth"
+              >
+                {/* Search Subtab */}
+                <button
+                  type="button"
+                  id="tab-project-search"
+                  onClick={() => setActiveProjectTab('search')}
+                  aria-current={activeProjectTab === 'search' ? 'page' : undefined}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 ${
+                    activeProjectTab === 'search'
+                      ? 'bg-purple-600 text-white shadow-sm ring-2 ring-purple-600/20'
+                      : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <Search className="w-4 h-4" />
+                  <span>Search & Knowledge</span>
+                </button>
+
+                {/* Exceptions Subtab */}
+                <button
+                  type="button"
+                  id="tab-project-exceptions"
+                  onClick={() => setActiveProjectTab('exceptions')}
+                  aria-current={activeProjectTab === 'exceptions' ? 'page' : undefined}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 ${
+                    activeProjectTab === 'exceptions'
+                      ? 'bg-rose-600 text-white shadow-sm ring-2 ring-rose-600/20'
+                      : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <AlertTriangle className={`w-4 h-4 ${activeProjectTab === 'exceptions' ? 'text-white' : 'text-rose-500'}`} />
+                  <span>Exceptions</span>
+                  {exceptionMetrics.activeTotal > 0 && (
+                    <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                      activeProjectTab === 'exceptions' ? 'bg-white text-rose-700' : 'bg-rose-100 text-rose-800'
+                    }`}>
+                      {exceptionMetrics.activeTotal}
+                    </span>
+                  )}
+                </button>
+
+                {/* Follow-ups Subtab */}
+                <button
+                  type="button"
+                  id="tab-project-followups"
+                  onClick={() => setActiveProjectTab('followups')}
+                  aria-current={activeProjectTab === 'followups' ? 'page' : undefined}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 ${
+                    activeProjectTab === 'followups'
+                      ? 'bg-purple-600 text-white shadow-sm ring-2 ring-purple-600/20'
+                      : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <CalendarClock className={`w-4 h-4 ${activeProjectTab === 'followups' ? 'text-white' : 'text-purple-500'}`} />
+                  <span>Follow-ups</span>
+                  {followUps.filter(f => ['draft', 'proposed', 'awaiting_confirmation', 'scheduled', 'reschedule_requested'].includes(f.status)).length > 0 && (
+                    <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                      activeProjectTab === 'followups' ? 'bg-white text-purple-700' : 'bg-purple-100 text-purple-800'
+                    }`}>
+                      {followUps.filter(f => ['draft', 'proposed', 'awaiting_confirmation', 'scheduled', 'reschedule_requested'].includes(f.status)).length}
+                    </span>
+                  )}
+                </button>
+              </nav>
+            </div>
+          )}
+
+          {currentSection === 'performance' && (
+            <div className="relative">
+              <nav 
+                aria-label="Performance Section Navigation"
+                className="flex items-center gap-2 overflow-x-auto custom-scrollbar py-1 px-1 touch-pan-x overscroll-x-contain scroll-smooth"
+              >
+                {/* Execution Tracking Subtab */}
+                <button
+                  type="button"
+                  id="tab-project-tracking"
+                  onClick={() => setActiveProjectTab('tracking')}
+                  aria-current={activeProjectTab === 'tracking' ? 'page' : undefined}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 ${
+                    activeProjectTab === 'tracking'
+                      ? 'bg-amber-600 text-white shadow-sm ring-2 ring-amber-600/20'
+                      : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <Activity className={`w-4 h-4 ${activeProjectTab === 'tracking' ? 'text-white' : 'text-amber-500'}`} />
+                  <span>Execution Tracking</span>
+                  {trackingMetrics && trackingMetrics.healthScore < 80 && (
+                    <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                      activeProjectTab === 'tracking' ? 'bg-white text-amber-800' : 'bg-amber-100 text-amber-900'
+                    }`}>
+                      {trackingMetrics.healthScore}%
+                    </span>
+                  )}
+                </button>
+
+                {/* Velocity & Trends Subtab */}
+                <button
+                  type="button"
+                  id="tab-project-analytics"
+                  onClick={() => setActiveProjectTab('analytics')}
+                  aria-current={activeProjectTab === 'analytics' ? 'page' : undefined}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 ${
+                    activeProjectTab === 'analytics'
+                      ? 'bg-amber-600 text-white shadow-sm ring-2 ring-amber-600/20'
+                      : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <BarChart3 className="w-4 h-4" />
+                  <span>Velocity & Trends</span>
+                </button>
+
+                {/* Timelines Subtab */}
+                <button
+                  type="button"
+                  id="tab-project-timelines"
+                  onClick={() => setActiveProjectTab('timelines')}
+                  aria-current={activeProjectTab === 'timelines' ? 'page' : undefined}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 ${
+                    activeProjectTab === 'timelines'
+                      ? 'bg-amber-600 text-white shadow-sm ring-2 ring-amber-600/20'
+                      : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <GitMerge className="w-4 h-4" />
+                  <span>Timelines & Gantt</span>
+                </button>
+              </nav>
+            </div>
+          )}
         </div>
 
         {activeProjectTab === 'projects' ? (
@@ -3458,7 +4620,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
 
             {/* Grid of Project Cards */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {projects
+              {displayedProjects
                 .filter(p => 
                   p.name.toLowerCase().includes(projectSearch.toLowerCase()) || 
                   (p.ownerEmail && p.ownerEmail.toLowerCase().includes(projectSearch.toLowerCase()))
@@ -3476,7 +4638,11 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                       project={proj}
                       isActive={proj.id === activeProject.id || proj.name === activeProject.name}
                       onSelect={(projectName) => {
-                        onSelectProjectName(projectName);
+                        const targetProj = displayedProjects.find(p => p.name === projectName || p.id === projectName);
+                        if (onSelectProject) {
+                          onSelectProject(targetProj?.id || null, targetProj?.name || projectName);
+                        }
+                        onSelectProjectName(targetProj?.name || projectName);
                         setActiveProjectTab('workspace');
                       }}
                       tasksCount={tasksCount}
@@ -3503,6 +4669,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
             project={activeProject}
             userProfile={userProfile}
             userRole={userRole}
+            restoredSearch={restoredProjectSearch}
           />
         ) : activeProjectTab === 'analytics' || activeProjectTab === 'timelines' ? (
           <div className="space-y-4">
@@ -3510,7 +4677,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
               <div className="flex items-center gap-2 text-xs font-semibold text-slate-500">
                 <span>View:</span>
                 <span className="font-bold text-indigo-900 bg-indigo-50 border border-indigo-100 px-2 py-0.5 rounded uppercase text-[11px]">
-                  {activeProjectTab === 'timelines' ? 'Gantt Timelines' : 'Velocity & Trends'}
+                  {activeProjectTab === 'timelines' ? 'Timelines & Dependency Graph' : 'Velocity & Trends'}
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -3531,6 +4698,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
               recordings={filteredAudioRecords}
               decisionHistory={decisionHistoryList}
               initialTab={activeProjectTab === 'timelines' ? 'timelines' : 'trends'}
+              loadingTasks={loadingTasks}
             />
           </div>
         ) : activeProjectTab === 'exceptions' ? (
@@ -3779,9 +4947,13 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                               </span>
                               {relatedTask && (
                                 <span className={`text-[10px] font-bold uppercase px-1.5 py-0.2 rounded ${
-                                  relatedTask.status === 'completed' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
+                                  isFulfilledCompleted(relatedTask)
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : isTerminalResolution(relatedTask)
+                                      ? 'bg-slate-200 text-slate-700'
+                                      : 'bg-slate-100 text-slate-600'
                                 }`}>
-                                  Task Status: {relatedTask.status}
+                                  Task Status: {isTerminalResolution(relatedTask) ? (relatedTask.resolution?.outcome || relatedTask.status) : isFulfilledCompleted(relatedTask) ? 'completed' : relatedTask.status}
                                 </span>
                               )}
                               <span>• Reported by: {ex.reporterName}</span>
@@ -3808,57 +4980,61 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
 
                           {/* Action Controls */}
                           <div className="flex flex-wrap sm:flex-col items-end gap-1.5 shrink-0 pt-2 sm:pt-0">
-                            {/* Status Progression Controls */}
-                            {ex.status === 'open' && (
-                              <button
-                                type="button"
-                                onClick={() => handleUpdateExceptionStatus(ex.id, 'acknowledged')}
-                                className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded text-xs font-bold transition-colors"
-                              >
-                                Acknowledge
-                              </button>
-                            )}
-                            {['open', 'acknowledged'].includes(ex.status) && (
-                              <button
-                                type="button"
-                                onClick={() => handleUpdateExceptionStatus(ex.id, 'in_progress')}
-                                className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 rounded text-xs font-bold transition-colors"
-                              >
-                                Start Working
-                              </button>
-                            )}
-                            {['open', 'acknowledged', 'in_progress'].includes(ex.status) && (
+                            {getProjectRolePermissions(userRole).canEditContent && (
                               <>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setResolvingExceptionId(ex.id);
-                                    setResolutionSummaryText('');
-                                  }}
-                                  className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-xs font-bold transition-colors shadow-2xs"
-                                >
-                                  Resolve...
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setDismissingExceptionId(ex.id);
-                                    setDismissalReasonText('');
-                                  }}
-                                  className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded text-xs font-bold transition-colors"
-                                >
-                                  Dismiss...
-                                </button>
+                                {/* Status Progression Controls */}
+                                {ex.status === 'open' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUpdateExceptionStatus(ex.id, 'acknowledged')}
+                                    className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded text-xs font-bold transition-colors"
+                                  >
+                                    Acknowledge
+                                  </button>
+                                )}
+                                {['open', 'acknowledged'].includes(ex.status) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUpdateExceptionStatus(ex.id, 'in_progress')}
+                                    className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 rounded text-xs font-bold transition-colors"
+                                  >
+                                    Start Working
+                                  </button>
+                                )}
+                                {['open', 'acknowledged', 'in_progress'].includes(ex.status) && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setResolvingExceptionId(ex.id);
+                                        setResolutionSummaryText('');
+                                      }}
+                                      className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-xs font-bold transition-colors shadow-2xs"
+                                    >
+                                      Resolve...
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setDismissingExceptionId(ex.id);
+                                        setDismissalReasonText('');
+                                      }}
+                                      className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded text-xs font-bold transition-colors"
+                                    >
+                                      Dismiss...
+                                    </button>
+                                  </>
+                                )}
+                                {['resolved', 'dismissed'].includes(ex.status) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleReopenException(ex.id)}
+                                    className="px-2.5 py-1 bg-slate-900 hover:bg-slate-800 text-white rounded text-xs font-bold transition-colors"
+                                  >
+                                    Reopen
+                                  </button>
+                                )}
                               </>
-                            )}
-                            {['resolved', 'dismissed'].includes(ex.status) && (
-                              <button
-                                type="button"
-                                onClick={() => handleReopenException(ex.id)}
-                                className="px-2.5 py-1 bg-slate-900 hover:bg-slate-800 text-white rounded text-xs font-bold transition-colors"
-                              >
-                                Reopen
-                              </button>
                             )}
 
                             <button
@@ -3916,12 +5092,13 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                   onClick={() => {
                     fetchFollowUps();
                     fetchFollowUpRecommendations();
+                    fetchPersistentRecommendations();
                   }}
-                  disabled={loadingFollowUps}
+                  disabled={loadingFollowUps || loadingPersistentRecs}
                   className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5"
                   title="Refresh follow-ups and recommendations"
                 >
-                  <Clock className={`w-3.5 h-3.5 ${loadingFollowUps ? 'animate-spin' : ''}`} />
+                  <Clock className={`w-3.5 h-3.5 ${(loadingFollowUps || loadingPersistentRecs) ? 'animate-spin' : ''}`} />
                   <span>Refresh</span>
                 </button>
                 <button
@@ -3950,6 +5127,699 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
               </div>
             </div>
 
+            {/* Persistent Follow-Up Recommendations & Approval Lifecycle (Step 3.3D) */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4 shadow-xs">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-indigo-600" />
+                    <h4 className="text-sm font-black text-slate-900">
+                      Execution Follow-Up Recommendations
+                    </h4>
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 uppercase tracking-wider">
+                      Advisory Only
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Recommendations are advisory records, not completed tasks. Approval never modifies a task automatically; applying requires a second explicit step.
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {userRole !== 'viewer' ? (
+                    <button
+                      type="button"
+                      onClick={handleGeneratePersistentRecommendations}
+                      disabled={generatingPersistentRecs || isDemoProject}
+                      className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-2xs"
+                    >
+                      <Activity className={`w-3.5 h-3.5 ${generatingPersistentRecs ? 'animate-spin' : ''}`} />
+                      <span>{generatingPersistentRecs ? 'Generating...' : 'Generate / Sync Recommendations'}</span>
+                    </button>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-600 text-[11px] font-bold">
+                      <Lock className="w-3 h-3" />
+                      <span>Read-only (Viewer)</span>
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Status Filter Pills */}
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {(['all', 'pending', 'approved', 'snoozed', 'dismissed', 'applied'] as const).map((st) => {
+                  const count =
+                    st === 'all'
+                      ? persistentRecSummary.pending +
+                        persistentRecSummary.approved +
+                        persistentRecSummary.snoozed +
+                        persistentRecSummary.dismissed +
+                        persistentRecSummary.applied
+                      : persistentRecSummary[st];
+                  return (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => {
+                        setPersistentRecStatusFilter(st);
+                        fetchPersistentRecommendations(st);
+                      }}
+                      className={`px-2.5 py-1 rounded-lg font-bold capitalize transition-all ${
+                        persistentRecStatusFilter === st
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      {st} ({count})
+                    </button>
+                  );
+                })}
+              </div>
+
+              {persistentRecError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
+                  <span>{persistentRecError}</span>
+                </div>
+              )}
+
+              {persistentRecSuccess && (
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                  <span>{persistentRecSuccess}</span>
+                </div>
+              )}
+
+              {loadingPersistentRecs ? (
+                <div className="py-8 text-center text-xs text-slate-500">
+                  Loading persistent recommendations...
+                </div>
+              ) : persistentRecs.length === 0 ? (
+                <div className="py-8 px-4 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-center space-y-1">
+                  <p className="text-xs font-bold text-slate-700">No persistent recommendations in this view.</p>
+                  <p className="text-[11px] text-slate-500">
+                    {userRole !== 'viewer'
+                      ? 'Use "Generate / Sync Recommendations" to evaluate current factual execution signals and deterministic risks.'
+                      : 'An authorized project editor can generate recommendations from project signals and risks.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  {persistentRecs.map((rec) => {
+                    const isBusy = busyPersistentRecId === rec.id;
+                    const canAct = userRole !== 'viewer' && !isBusy;
+                    const priorityBadge =
+                      rec.priority === 'urgent'
+                        ? 'bg-rose-100 text-rose-800'
+                        : rec.priority === 'high'
+                        ? 'bg-amber-100 text-amber-800'
+                        : rec.priority === 'medium'
+                        ? 'bg-sky-100 text-sky-800'
+                        : 'bg-slate-100 text-slate-700';
+                    const statusBadge =
+                      rec.status === 'applied'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : rec.status === 'approved'
+                        ? 'bg-indigo-100 text-indigo-800'
+                        : rec.status === 'snoozed'
+                        ? 'bg-amber-100 text-amber-800'
+                        : rec.status === 'dismissed'
+                        ? 'bg-slate-200 text-slate-700'
+                        : 'bg-purple-100 text-purple-800';
+
+                    return (
+                      <div
+                        key={rec.id}
+                        className="border border-slate-200 rounded-xl p-4 bg-slate-50/40 space-y-3 flex flex-col justify-between"
+                      >
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded bg-slate-200 text-slate-700">
+                              {rec.type.replace(/_/g, ' ')}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded ${priorityBadge}`}>
+                                {rec.priority}
+                              </span>
+                              <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded ${statusBadge}`}>
+                                {rec.status} (v{rec.version})
+                              </span>
+                            </div>
+                          </div>
+
+                          <h5 className="text-xs font-black text-slate-900">{rec.title}</h5>
+
+                          <div className="p-2.5 rounded-lg bg-white border border-slate-200 space-y-1">
+                            <div className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                              Why Generated (Factual Trigger)
+                            </div>
+                            <p className="text-[11px] text-slate-700">{rec.factualTrigger}</p>
+                            <div className="text-[10px] text-slate-400 flex flex-wrap gap-2 pt-1">
+                              {rec.sourceTaskId && <span>Task: {rec.sourceTaskId}</span>}
+                              {rec.sourceMeetingId && <span>Meeting: {rec.sourceMeetingId}</span>}
+                              {rec.sourceExceptionId && <span>Exception: {rec.sourceExceptionId}</span>}
+                              {rec.sourceSignalIds?.length > 0 && (
+                                <span>Signals: {rec.sourceSignalIds.length}</span>
+                              )}
+                              {rec.sourceRiskIds?.length > 0 && (
+                                <span>Risks: {rec.sourceRiskIds.length}</span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="p-2.5 rounded-lg bg-indigo-50/60 border border-indigo-100 space-y-1">
+                            <div className="text-[10px] font-black uppercase tracking-wider text-indigo-700">
+                              Suggested Advisory Action
+                            </div>
+                            <p className="text-[11px] text-indigo-950">{rec.recommendedAction}</p>
+                          </div>
+
+                          {rec.status === 'approved' && (
+                            <div className="p-2 rounded-lg bg-indigo-50 border border-indigo-200 text-[11px] text-indigo-900 font-semibold">
+                              Approved by {rec.approval?.approvedByName || 'Editor'} — task has not been modified yet. Applying requires a separate explicit action below.
+                            </div>
+                          )}
+
+                          {rec.status === 'snoozed' && rec.snooze?.snoozedUntil && (
+                            <div className="p-2 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+                              Snoozed until {new Date(rec.snooze.snoozedUntil).toLocaleString()}
+                            </div>
+                          )}
+
+                          {rec.status === 'applied' && rec.application && (
+                            <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900">
+                              Applied ({rec.application.actionType}): {rec.application.resultSummary}
+                            </div>
+                          )}
+
+                          {rec.status === 'dismissed' && rec.dismissal && (
+                            <div className="p-2 rounded-lg bg-slate-100 border border-slate-200 text-[11px] text-slate-700">
+                              Dismissed by {rec.dismissal.dismissedByName}
+                              {rec.dismissal.reason ? ` — ${rec.dismissal.reason}` : ''}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Role-gated Actions */}
+                        {userRole !== 'viewer' && (rec.status === 'pending' || rec.status === 'approved' || rec.status === 'snoozed') && (
+                          <div className="pt-2 border-t border-slate-200 space-y-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              {rec.status === 'pending' && (
+                                <button
+                                  type="button"
+                                  disabled={!canAct}
+                                  onClick={() => handleApprovePersistentRec(rec)}
+                                  className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-[11px] font-bold flex items-center gap-1"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  <span>Approve</span>
+                                </button>
+                              )}
+
+                              {rec.status === 'approved' && (
+                                <button
+                                  type="button"
+                                  disabled={!canAct}
+                                  onClick={() => handleOpenApplyPanel(rec)}
+                                  className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-[11px] font-bold flex items-center gap-1"
+                                >
+                                  <ArrowRight className="w-3 h-3" />
+                                  <span>Configure & Apply Action</span>
+                                </button>
+                              )}
+
+                              {(rec.status === 'pending' || rec.status === 'approved' || rec.status === 'snoozed') && (
+                                <div className="flex items-center gap-1">
+                                  <select
+                                    aria-label={`Snooze duration for ${rec.title}`}
+                                    value={snoozeHoursByRec[rec.id] || 24}
+                                    onChange={(e) =>
+                                      setSnoozeHoursByRec((prev) => ({
+                                        ...prev,
+                                        [rec.id]: Number(e.target.value)
+                                      }))
+                                    }
+                                    className="px-1.5 py-1 bg-white border border-slate-200 rounded-lg text-[11px] font-semibold text-slate-700"
+                                  >
+                                    <option value={24}>24h</option>
+                                    <option value={72}>3d</option>
+                                    <option value={168}>7d</option>
+                                  </select>
+                                  <button
+                                    type="button"
+                                    disabled={!canAct}
+                                    onClick={() => handleSnoozePersistentRec(rec)}
+                                    className="px-2.5 py-1 bg-amber-100 hover:bg-amber-200 disabled:opacity-50 text-amber-900 rounded-lg text-[11px] font-bold"
+                                  >
+                                    Snooze
+                                  </button>
+                                </div>
+                              )}
+
+                              <button
+                                type="button"
+                                disabled={!canAct}
+                                onClick={() => handleDismissPersistentRec(rec)}
+                                className="px-2.5 py-1 bg-slate-200 hover:bg-slate-300 disabled:opacity-50 text-slate-800 rounded-lg text-[11px] font-bold flex items-center gap-1"
+                              >
+                                <X className="w-3 h-3" />
+                                <span>Dismiss</span>
+                              </button>
+                            </div>
+
+                            {applyPanelRecId === rec.id && rec.status === 'approved' && (
+                              <div className="p-3 rounded-xl bg-white border border-emerald-200 space-y-2">
+                                <div className="text-[11px] font-black text-emerald-900">
+                                  Explicit Apply Confirmation
+                                </div>
+                                <select
+                                  value={applyActionType}
+                                  onChange={(e) =>
+                                    setApplyActionType(e.target.value as FollowUpRecommendationApplyAction)
+                                  }
+                                  className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-slate-50 font-semibold"
+                                >
+                                  {(rec.supportedApplyActions || []).map((act) => (
+                                    <option key={act} value={act}>
+                                      {act.replace(/_/g, ' ')}
+                                    </option>
+                                  ))}
+                                </select>
+
+                                {applyActionType === 'assign_task' && (
+                                  <input
+                                    type="email"
+                                    placeholder="Eligible member email (e.g. alice@org.com)"
+                                    value={applyRecAssigneeEmail}
+                                    onChange={(e) => setApplyRecAssigneeEmail(e.target.value)}
+                                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg"
+                                  />
+                                )}
+
+                                {applyActionType === 'update_task_due_date' && (
+                                  <input
+                                    type="date"
+                                    value={applyDueDate}
+                                    onChange={(e) => setApplyDueDate(e.target.value)}
+                                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg"
+                                  />
+                                )}
+
+                                {applyActionType === 'update_task_priority' && (
+                                  <select
+                                    value={applyPriority}
+                                    onChange={(e) =>
+                                      setApplyPriority(e.target.value as 'low' | 'medium' | 'high' | 'urgent')
+                                    }
+                                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg"
+                                  >
+                                    <option value="low">low</option>
+                                    <option value="medium">medium</option>
+                                    <option value="high">high</option>
+                                    <option value="urgent">urgent</option>
+                                  </select>
+                                )}
+
+                                {applyActionType === 'transition_task_status' && (
+                                  <select
+                                    value={applyTaskStatus}
+                                    onChange={(e) =>
+                                      setApplyTaskStatus(e.target.value as 'in_progress' | 'completed')
+                                    }
+                                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg"
+                                  >
+                                    <option value="in_progress">in_progress</option>
+                                    <option value="completed">completed</option>
+                                  </select>
+                                )}
+
+                                <div className="flex items-center gap-2 pt-1">
+                                  <button
+                                    type="button"
+                                    disabled={!canAct}
+                                    onClick={() => handleApplyPersistentRec(rec)}
+                                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-[11px] font-bold"
+                                  >
+                                    Confirm & Execute Apply
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setApplyPanelRecId(null)}
+                                    className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[11px] font-bold"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Continuity-Aware Follow-Up Agenda Preparation Panel (Step 3.3E) */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4 shadow-xs">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <ListTodo className="w-4 h-4 text-purple-600" />
+                    <h4 className="text-sm font-black text-slate-900">
+                      Continuity-Aware Follow-Up Agenda
+                    </h4>
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 uppercase tracking-wider">
+                      Read-Only Preview / Draft Prep
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Prioritized across unresolved commitments, blockers, deferrals, slippage, bottlenecks, and recommendations. Inclusion on an agenda does not mark items resolved or approved.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="date"
+                    aria-label="Agenda Reference Date"
+                    value={agendaRefDateInput}
+                    onChange={(e) => setAgendaRefDateInput(e.target.value)}
+                    className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-slate-50 font-semibold text-slate-700"
+                  />
+                  <button
+                    type="button"
+                    onClick={handlePreviewAgenda}
+                    disabled={loadingAgendaPreview || isDemoProject}
+                    className="px-3 py-1.5 bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5"
+                  >
+                    <Clock className={`w-3.5 h-3.5 ${loadingAgendaPreview ? 'animate-spin' : ''}`} />
+                    <span>{loadingAgendaPreview ? 'Generating...' : 'Preview Agenda'}</span>
+                  </button>
+                  {userRole !== 'viewer' && (
+                    <button
+                      type="button"
+                      onClick={handleSaveAgendaAsNewDraft}
+                      disabled={savingAgendaDraft || isDemoProject}
+                      className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-all"
+                    >
+                      {savingAgendaDraft ? 'Saving Draft...' : 'Save as New Draft Meeting'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {agendaError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
+                  <span>{agendaError}</span>
+                </div>
+              )}
+
+              {agendaSuccess && (
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                  <span>{agendaSuccess}</span>
+                </div>
+              )}
+
+              {/* Optional User-Authored Items & Notes (preserved across regenerations) */}
+              {userRole !== 'viewer' && (
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-slate-700">
+                      User-Authored Agenda Additions (Preserved on Draft Save / Refresh)
+                    </span>
+                    <span className="text-[10px] text-slate-500">
+                      {manualAgendaDraftItems.length} manual item(s)
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="Optional user-authored agenda header/opening notes..."
+                    value={userAuthoredHeaderText}
+                    onChange={(e) => setUserAuthoredHeaderText(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+                  />
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      placeholder="Add manual topic title..."
+                      value={newManualItemTitle}
+                      onChange={(e) => setNewManualItemTitle(e.target.value)}
+                      className="flex-1 px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Notes (optional)"
+                      value={newManualItemNotes}
+                      onChange={(e) => setNewManualItemNotes(e.target.value)}
+                      className="flex-1 px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddManualAgendaItem}
+                      disabled={!newManualItemTitle.trim()}
+                      className="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 disabled:opacity-50 text-slate-800 rounded-lg text-xs font-bold shrink-0"
+                    >
+                      + Add Item
+                    </button>
+                  </div>
+                  {manualAgendaDraftItems.length > 0 && (
+                    <div className="space-y-1 pt-1">
+                      {manualAgendaDraftItems.map((m) => (
+                        <div key={m.id} className="flex items-center justify-between px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs">
+                          <div>
+                            <span className="text-[10px] font-black uppercase px-1.5 py-0.5 rounded bg-slate-200 text-slate-800 mr-2">
+                              User-Authored
+                            </span>
+                            <span className="font-bold text-slate-800">{m.title}</span>
+                            {m.notes && <span className="text-slate-500 ml-1">— {m.notes}</span>}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setManualAgendaDraftItems((prev) => prev.filter((x) => x.id !== m.id))}
+                            className="text-slate-400 hover:text-rose-600 text-[11px] font-bold px-1.5"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {loadingAgendaPreview ? (
+                <div className="py-6 text-center text-xs text-slate-500">
+                  Synthesizing continuity-aware agenda preview...
+                </div>
+              ) : !agendaPreview ? (
+                <div className="py-6 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                  Click "Preview Agenda" to inspect prioritized unresolved items across project history.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 bg-slate-50 px-3 py-2 rounded-lg border border-slate-200">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <span><strong>Reference Date:</strong> {agendaPreview.referenceDate}</span>
+                      <span><strong>Generated:</strong> {new Date(agendaPreview.generatedAt).toLocaleString()}</span>
+                      <span><strong>Prior Meetings Scanned:</strong> {agendaPreview.priorMeetingsCount}</span>
+                    </div>
+                    <span>
+                      Showing <strong>{agendaPreview.returnedItemCount}</strong> of {agendaPreview.totalCandidateCount} prioritized item(s)
+                    </span>
+                  </div>
+
+                  {agendaPreview.limitations?.length > 0 && (
+                    <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+                      {agendaPreview.limitations.join(' ')}
+                    </div>
+                  )}
+
+                  {agendaPreview.items.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                      No open execution commitments, risks, deferred items, or pending recommendations found as of {agendaPreview.referenceDate}.
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {agendaPreview.items.map((agItem, idx) => (
+                        <div key={agItem.id} className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/50 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[10px] font-black px-2 py-0.5 rounded bg-slate-900 text-white">
+                                #{idx + 1} · Tier {agItem.priorityTier}
+                              </span>
+                              <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-purple-100 text-purple-800">
+                                {agItem.category.replace(/_/g, ' ')}
+                              </span>
+                              <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-indigo-100 text-indigo-800">
+                                {agItem.sourceOrigin === 'system_generated' ? 'System-Generated' : 'User-Authored'}
+                              </span>
+                              <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded ${
+                                agItem.severity === 'critical'
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : agItem.severity === 'high'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-sky-100 text-sky-800'
+                              }`}>
+                                {agItem.severity}
+                              </span>
+                            </div>
+                            <span className="text-[10px] font-bold text-slate-600 uppercase bg-white px-2 py-0.5 rounded border border-slate-200">
+                              Expected: {agItem.expectedOutcome.replace(/_/g, ' ')}
+                            </span>
+                          </div>
+
+                          <h5 className="text-xs font-black text-slate-900">{agItem.title}</h5>
+                          <p className="text-[11px] text-slate-700 font-medium">{agItem.discussionObjective}</p>
+
+                          <div className="space-y-1 bg-white p-2.5 rounded-lg border border-slate-200">
+                            <div className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                              Evidence & Provenance
+                            </div>
+                            <ul className="list-disc list-inside space-y-0.5 text-[11px] text-slate-600">
+                              {agItem.evidence.map((ev, eIdx) => (
+                                <li key={eIdx}>{ev}</li>
+                              ))}
+                            </ul>
+                            <div className="text-[10px] text-slate-400 flex flex-wrap gap-2 pt-1">
+                              {agItem.sourceTaskId && <span>Task: {agItem.sourceTaskId}</span>}
+                              {agItem.sourceDecisionId && <span>Decision: {agItem.sourceDecisionId}</span>}
+                              {agItem.sourceContinuityItemId && <span>Topic: {agItem.sourceContinuityItemId}</span>}
+                              {agItem.sourceMeetingIds.length > 0 && (
+                                <span>Meetings: {agItem.sourceMeetingIds.join(', ')}</span>
+                              )}
+                              {agItem.relevantDates?.dueDate && <span>Due: {agItem.relevantDates.dueDate}</span>}
+                            </div>
+                          </div>
+
+                          {agItem.relatedRecommendationsMeta?.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                              <span className="font-bold text-slate-500 uppercase">Recommendations:</span>
+                              {agItem.relatedRecommendationsMeta.map((rm) => (
+                                <span
+                                  key={rm.id}
+                                  className={`px-2 py-0.5 rounded font-bold ${
+                                    rm.status === 'approved'
+                                      ? 'bg-indigo-100 text-indigo-800 border border-indigo-200'
+                                      : 'bg-amber-100 text-amber-800 border border-amber-200'
+                                  }`}
+                                >
+                                  {rm.status === 'approved'
+                                    ? 'Approved (Not Yet Applied)'
+                                    : rm.reconsideredAfterSnooze
+                                    ? 'Pending Reconsideration (Snooze Elapsed)'
+                                    : 'Pending Approval'}: {rm.title}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {agItem.suggestedDiscussionQuestions?.length > 0 && (
+                            <div className="text-[11px] text-slate-600 italic">
+                              Q: {agItem.suggestedDiscussionQuestions[0]}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Notification Routing & Escalation Outcomes Panel (Step 3.3F) */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3 shadow-xs">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <Bell className="w-4 h-4 text-indigo-600" />
+                    <h4 className="text-sm font-black text-slate-900">
+                      Notification Routing & Escalation Outcomes
+                    </h4>
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 uppercase tracking-wider">
+                      Role-Routed ({notificationOutcomes.length})
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Read-only audit log of role-aware escalation routing, masked recipients, opt-out suppressions, and missing-recipient blocks.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={fetchNotificationOutcomes}
+                  disabled={loadingNotificationOutcomes || isDemoProject}
+                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 rounded-xl text-xs font-bold transition-all"
+                >
+                  {loadingNotificationOutcomes ? 'Refreshing...' : 'Refresh Outcomes'}
+                </button>
+              </div>
+
+              {notificationOutcomesError && (
+                <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
+                  <span>{notificationOutcomesError}</span>
+                </div>
+              )}
+
+              {notificationOutcomes.length === 0 ? (
+                <p className="text-xs text-slate-400 py-2">
+                  No role-routed escalation outcomes recorded yet for this project.
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                  {notificationOutcomes.slice(0, 20).map((out) => {
+                    const outcomeStyles: Record<string, string> = {
+                      queued: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+                      reused: 'bg-blue-50 text-blue-700 border-blue-200',
+                      suppressed: 'bg-amber-50 text-amber-800 border-amber-200',
+                      no_eligible_recipient: 'bg-orange-50 text-orange-800 border-orange-200',
+                      permanently_failed: 'bg-rose-50 text-rose-700 border-rose-200'
+                    };
+                    return (
+                      <div key={out.id} className="p-3 rounded-xl border border-slate-100 bg-slate-50/70 space-y-1 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${outcomeStyles[out.outcome] || 'bg-slate-100 text-slate-700 border-slate-200'}`}>
+                              {out.outcome.replace(/_/g, ' ')}
+                            </span>
+                            {out.escalationTier && (
+                              <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px] font-bold uppercase">
+                                {out.escalationTier.replace(/_/g, ' ')}
+                              </span>
+                            )}
+                            <span className="px-2 py-0.5 rounded bg-slate-200/70 text-slate-700 text-[10px] font-semibold">
+                              Role: {out.routingRole.replace(/_/g, ' ')}
+                            </span>
+                            {out.recipientMasked && (
+                              <span className="text-[11px] font-mono text-slate-600">
+                                {out.recipientMasked}
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[10px] text-slate-400">
+                            {new Date(out.evaluatedAt).toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="font-semibold text-slate-800">
+                          {out.taskTitle || out.taskId}
+                        </div>
+                        <p className="text-[11px] text-slate-600">
+                          {out.detail || out.reason}
+                        </p>
+                        {out.previousEscalationHistory && out.previousEscalationHistory.length > 0 && (
+                          <div className="text-[10px] text-slate-500">
+                            Prior escalations: {out.previousEscalationHistory.map((h) => h.tier).join(' -> ')}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             {/* Automated Recommendations Section */}
             {followUpRecommendations.length > 0 && (
               <div className="bg-gradient-to-r from-purple-50/70 to-indigo-50/70 border border-purple-200 rounded-2xl p-5 space-y-3">
@@ -3969,18 +5839,23 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                   {followUpRecommendations.map((rec, idx) => (
                     <div key={idx} className="bg-white border border-purple-100 rounded-xl p-3.5 shadow-2xs space-y-2 flex flex-col justify-between">
                       <div className="space-y-1.5">
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-2">
                           <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded bg-purple-100 text-purple-800">
-                            {rec.reason}
+                            {(rec.category || 'follow_up').replace(/_/g, ' ')}
                           </span>
+                          {rec.urgency && (
+                            <span className="text-[10px] font-bold uppercase text-purple-700">
+                              {rec.urgency}
+                            </span>
+                          )}
                         </div>
                         <h5 className="text-xs font-bold text-slate-900 leading-snug">{rec.title}</h5>
-                        <p className="text-[11px] text-slate-500 line-clamp-2">{rec.purpose}</p>
+                        <p className="text-[11px] text-slate-500 line-clamp-2">{rec.reason}</p>
                       </div>
 
                       <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
                         <span className="text-[10px] text-slate-400">
-                          {rec.suggestedParticipants?.length || 0} participant(s)
+                          {rec.participants?.length || 0} participant(s)
                         </span>
                         <button
                           type="button"
@@ -4003,7 +5878,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
             {/* Filter Tabs */}
             <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl p-3">
               <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                {['all', 'draft', 'proposed', 'scheduled', 'reschedule_requested', 'completed', 'cancelled'].map((st) => {
+                {['all', 'draft', 'proposed', 'awaiting_confirmation', 'scheduled', 'reschedule_requested', 'completed', 'cancelled', 'failed'].map((st) => {
                   const count = st === 'all' 
                     ? followUps.length 
                     : followUps.filter(f => f.status === st).length;
@@ -4099,29 +5974,57 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                         {/* Linked Records Preview */}
                         <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 text-[11px] text-slate-500">
                           <span className="font-bold text-slate-400">Linked:</span>
-                          {item.taskIds && item.taskIds.length > 0 && (
+                          {Array.isArray(item.relatedTaskIds) && item.relatedTaskIds.length > 0 && (
                             <span className="bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded font-medium">
-                              {item.taskIds.length} Task(s)
+                              {item.relatedTaskIds.length} Task(s)
                             </span>
                           )}
-                          {item.exceptionIds && item.exceptionIds.length > 0 && (
+                          {Array.isArray(item.relatedExceptionIds) && item.relatedExceptionIds.length > 0 && (
                             <span className="bg-rose-50 text-rose-700 px-2 py-0.5 rounded font-medium">
-                              {item.exceptionIds.length} Exception(s)
+                              {item.relatedExceptionIds.length} Exception(s)
                             </span>
                           )}
                           <span className="text-slate-400">|</span>
                           <span className="font-bold text-slate-400">Participants:</span>
                           <span className="text-slate-700">
-                            {item.participants?.map(p => p.name || p.email).join(', ') || 'None assigned'}
+                            {Array.isArray(item.proposedParticipants) && item.proposedParticipants.length > 0
+                              ? item.proposedParticipants.map(p => p.name || p.email).join(', ')
+                              : 'None assigned'}
                           </span>
                         </div>
 
+                        {/* Custom Agenda (User-Authored) */}
+                        {item.userAuthoredAgenda && (
+                          <div className="p-3 bg-purple-50/50 rounded-xl border border-purple-100 text-xs text-slate-700 space-y-1">
+                            <p className="font-bold text-purple-900 text-[10px] uppercase tracking-wider">
+                              Custom Agenda:
+                            </p>
+                            <div className="whitespace-pre-line text-slate-700 leading-relaxed font-mono text-[11px]">
+                              {item.userAuthoredAgenda}
+                            </div>
+                          </div>
+                        )}
+
                         {/* Agenda Preview */}
-                        {item.agenda && (
-                          <div className="p-3 bg-slate-50 rounded-xl border border-slate-100 text-xs text-slate-700">
-                            <p className="font-bold text-slate-900 text-[10px] uppercase tracking-wider mb-1">Generated Agenda:</p>
+                        {(item.generatedAgenda || (item as any).agenda) && (
+                          <div className="p-3 bg-slate-50 rounded-xl border border-slate-100 text-xs text-slate-700 space-y-1.5">
+                            <div className="flex items-center justify-between">
+                              <p className="font-bold text-slate-900 text-[10px] uppercase tracking-wider">
+                                Generated Agenda{item.agendaReferenceDate ? ` (Ref ${item.agendaReferenceDate})` : ''}:
+                              </p>
+                              {item.status === 'draft' && userRole !== 'viewer' && (
+                                <button
+                                  type="button"
+                                  disabled={savingAgendaDraft}
+                                  onClick={() => handleRefreshDraftAgenda(item.id)}
+                                  className="text-[10px] font-bold text-purple-700 hover:underline disabled:opacity-50"
+                                >
+                                  Refresh Continuity Agenda
+                                </button>
+                              )}
+                            </div>
                             <div className="whitespace-pre-line text-slate-600 leading-relaxed font-mono text-[11px]">
-                              {item.agenda}
+                              {item.generatedAgenda || (item as any).agenda}
                             </div>
                           </div>
                         )}
@@ -4160,7 +6063,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                                 Reschedule...
                               </button>
                             )}
-                             {item.status === 'scheduled' && (!item.relatedTaskIds && item.relatedTaskIds.length > 0) && (userRole === 'owner' || userRole === 'admin') && (
+                             {item.status === 'scheduled' && (Array.isArray(item.relatedTaskIds) && item.relatedTaskIds.length > 0) && (userRole === 'owner' || userRole === 'admin') && (
                               <button
                                 type="button"
                                 onClick={() => setReasoningMeetingToComplete(item)}
@@ -4324,6 +6227,188 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                 </div>
               </div>
             </div>
+
+            {/* Deterministic Execution Risks & Progress Drift (Workstream 3 -> UI) */}
+            {(() => {
+              const uiState = deriveTrackingInsightsUiState({
+                loading: loadingTracking,
+                error: trackingError,
+                deterministicRisks,
+                riskSummary: deterministicRiskSummary,
+                historicalDataLimitations,
+              });
+
+              const sevColors: Record<string, string> = {
+                critical: 'bg-rose-100 text-rose-800 border-rose-200',
+                high: 'bg-orange-100 text-orange-800 border-orange-200',
+                medium: 'bg-amber-100 text-amber-800 border-amber-200',
+                low: 'bg-slate-100 text-slate-700 border-slate-200',
+              };
+
+              const riskTypeLabels: Record<string, string> = {
+                age_tier_escalation: 'Age Tier Escalation',
+                dependency_bottleneck: 'Dependency Bottleneck',
+                repeated_deadline_slippage: 'Repeated Slippage',
+                progress_drift: 'Progress Drift',
+              };
+
+              return (
+                <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-2xs space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                        <History className="w-4 h-4 text-indigo-600" />
+                        <span>Deterministic Execution Risks & Progress Drift</span>
+                      </h4>
+                      <p className="text-xs text-slate-500">
+                        Backend-evaluated risks across tasks, exceptions, meetings, continuity resolutions, decisions, and snapshots.
+                      </p>
+                    </div>
+                    {!isDemoProject && uiState.status !== 'loading' && uiState.status !== 'error' && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold uppercase">
+                        <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
+                          Total: {uiState.totalDeterministicRisks}
+                        </span>
+                        {uiState.summaryBySeverity.critical > 0 && (
+                          <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800">
+                            Critical: {uiState.summaryBySeverity.critical}
+                          </span>
+                        )}
+                        {uiState.summaryBySeverity.high > 0 && (
+                          <span className="px-2 py-0.5 rounded-full bg-orange-100 text-orange-800">
+                            High: {uiState.summaryBySeverity.high}
+                          </span>
+                        )}
+                        {uiState.summaryBySeverity.medium > 0 && (
+                          <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">
+                            Medium: {uiState.summaryBySeverity.medium}
+                          </span>
+                        )}
+                        {uiState.summaryBySeverity.low > 0 && (
+                          <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
+                            Low: {uiState.summaryBySeverity.low}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {uiState.status === 'loading' ? (
+                    <div className="p-6 text-center text-slate-400 bg-slate-50 rounded-xl border border-slate-100">
+                      <Clock className="w-5 h-5 animate-spin mx-auto mb-1.5 text-indigo-600" />
+                      <p className="text-xs font-medium">Loading historical context and deterministic execution risks...</p>
+                    </div>
+                  ) : uiState.status === 'error' ? (
+                    <div className="p-4 bg-rose-50 border border-rose-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-start gap-2.5">
+                        <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                        <div className="text-xs text-rose-800">
+                          <p className="font-bold">Unable to load tracking insights</p>
+                          <p>{uiState.error}</p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => fetchTrackingInsights()}
+                        className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold shrink-0"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      {uiState.hasLimitations && (
+                        <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl space-y-1.5">
+                          <div className="flex items-center gap-1.5 text-xs font-bold text-amber-900">
+                            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                            <span>Historical Data Limitations</span>
+                          </div>
+                          <ul className="list-disc list-inside text-xs text-amber-800 space-y-0.5">
+                            {uiState.limitations.map((limitation, limIdx) => (
+                              <li key={limIdx}>{limitation}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {uiState.status === 'ready' ? (
+                        <div className="space-y-2.5">
+                          {deterministicRisks.map((risk) => {
+                            const linkedTaskId = risk.sourceTaskId || risk.supportingRefs?.taskIds?.[0];
+                            const provenanceRefs = [
+                              risk.provenance?.sourceRecordingId ? `Recording: ${risk.provenance.sourceRecordingId}` : null,
+                              risk.provenance?.sourceMeetingSessionId ? `Session: ${risk.provenance.sourceMeetingSessionId}` : null,
+                              risk.provenance?.sourceDecisionId ? `Decision: ${risk.provenance.sourceDecisionId}` : null,
+                              risk.provenance?.sourceActionItem ? `Action: ${risk.provenance.sourceActionItem}` : null,
+                            ].filter(Boolean);
+
+                            return (
+                              <div key={risk.riskId} className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+                                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                                  <div className="space-y-1">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border ${
+                                        sevColors[risk.severity] || 'bg-slate-100 text-slate-700 border-slate-200'
+                                      }`}>
+                                        {risk.severity}
+                                      </span>
+                                      <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-bold uppercase tracking-wider">
+                                        {riskTypeLabels[risk.riskType] || risk.riskType.replace(/_/g, ' ')}
+                                      </span>
+                                      <span className="px-2 py-0.5 rounded bg-white text-slate-600 border border-slate-200 text-[10px] font-medium uppercase">
+                                        {risk.sourceEntityType}
+                                      </span>
+                                    </div>
+                                    <h5 className="text-xs font-black text-slate-900">{risk.title}</h5>
+                                    <p className="text-xs text-slate-600 leading-relaxed">{risk.evidence}</p>
+                                  </div>
+                                  {linkedTaskId && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenScheduleFollowUpModal(linkedTaskId, undefined, `Follow-up: ${risk.title}`)}
+                                      className="px-2.5 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-lg text-[11px] font-bold shrink-0 flex items-center gap-1 self-start"
+                                    >
+                                      <CalendarClock className="w-3.5 h-3.5" />
+                                      <span>Draft Follow-up</span>
+                                    </button>
+                                  )}
+                                </div>
+                                {provenanceRefs.length > 0 && (
+                                  <div className="text-[11px] text-slate-500 flex flex-wrap gap-2 pt-1 border-t border-slate-200/70">
+                                    <span className="font-bold text-slate-700">Provenance:</span>
+                                    {provenanceRefs.map((refLabel, refIdx) => (
+                                      <span key={refIdx} className="bg-white px-2 py-0.5 rounded border border-slate-200">
+                                        {refLabel}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : uiState.status === 'empty_with_limitations' ? (
+                        <div className="p-4 bg-slate-50 border border-dashed border-slate-200 rounded-xl text-xs text-slate-600">
+                          <p className="font-bold text-slate-800">No deterministic execution risks detected with currently available data</p>
+                          <p className="mt-0.5">
+                            Because some historical context is missing or incomplete above, progress drift or cross-meeting patterns could not be fully verified.
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="p-4 bg-emerald-50/60 border border-emerald-200 rounded-xl flex items-center gap-2.5 text-xs text-emerald-800">
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                          <span>
+                            {isDemoProject
+                              ? 'Deterministic historical execution risk analysis is available for live workspace projects.'
+                              : 'No deterministic execution risks or progress drift detected across evaluated project history.'}
+                          </span>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Filter Tabs */}
             <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl p-3">
@@ -4846,6 +6931,12 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                     </div>
                   )}
 
+                  <TaskCreationBoundaryAdvisory
+                    startDate={taskStartDate}
+                    dueDate={taskDueDate}
+                    project={activeProject}
+                  />
+
                   <div className="space-y-3">
                     <div>
                       <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">Task Title *</label>
@@ -4966,6 +7057,11 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                 <div className="flex justify-center py-10">
                   <div className="w-6 h-6 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" />
                 </div>
+              ) : tasksError ? (
+                <div role="alert" data-testid="tasks-load-error" className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>{tasksError}</span>
+                </div>
               ) : filteredTasks.length === 0 ? (
                 <div className="text-center py-12 border border-dashed border-slate-200 rounded-xl p-6 space-y-2">
                   <ListTodo className="w-8 h-8 text-slate-300 mx-auto" />
@@ -4988,7 +7084,9 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                 <div className="space-y-3 max-h-[600px] overflow-y-auto pr-1">
                   {filteredTasks.map((task) => {
                     const isMyTask = task.assigneeEmail?.toLowerCase() === userProfile?.email?.toLowerCase();
-                    const isOverdue = task.dueDate && new Date(task.dueDate).getTime() < new Date().setHours(0,0,0,0) && task.status !== 'completed';
+                    const isFulfilled = isFulfilledCompleted(task);
+                    const isTerminal = isTerminalResolution(task);
+                    const isOverdue = isTaskOverdue(task, todayStartMs);
                     const isExpanded = expandedTaskIds.has(task.id);
                     const subTasks = task.subTasks || [];
                     const completedSubTasks = subTasks.filter(st => st.completed).length;
@@ -5007,7 +7105,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                         className={`rounded-xl border transition-all duration-300 overflow-hidden ${
                           isTargetHighlighted
                             ? 'ring-2 ring-emerald-500 shadow-md bg-emerald-50/40 border-emerald-400'
-                            : task.status === 'completed'
+                            : isFulfilled || isTerminal
                             ? 'bg-slate-50/80 border-slate-200 opacity-90'
                             : isMyTask
                             ? 'bg-white border-brand-primary/50 shadow-sm ring-1 ring-brand-primary/20'
@@ -5041,27 +7139,41 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
 
                             <button
                               type="button"
+                              disabled={isTerminal}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 handleToggleTaskStatus(task);
                               }}
                               className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center transition-all shrink-0 ${
-                                task.status === 'completed'
-                                  ? 'bg-emerald-500 border-emerald-600 text-white'
-                                  : 'border-slate-300 bg-white hover:border-emerald-500 text-transparent'
+                                isTerminal
+                                  ? 'bg-slate-200 border-slate-300 text-slate-500 cursor-not-allowed'
+                                  : isFulfilled
+                                    ? 'bg-emerald-500 border-emerald-600 text-white'
+                                    : 'border-slate-300 bg-white hover:border-emerald-500 text-transparent'
                               }`}
-                              title={task.status === 'completed' ? "Mark as Incomplete" : "Mark as Completed"}
+                              title={
+                                isTerminal
+                                  ? `Task is ${task.resolution?.outcome || normalizeTaskStatus(task.status)} and cannot be reopened`
+                                  : isFulfilled
+                                    ? "Mark as Incomplete"
+                                    : "Mark as Completed"
+                              }
                             >
-                              <Check className="w-3.5 h-3.5 stroke-[3]" />
+                              {isTerminal ? <X className="w-3.5 h-3.5 stroke-[2.5]" /> : <Check className="w-3.5 h-3.5 stroke-[3]" />}
                             </button>
 
                             <div className="space-y-1 min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-2">
                                 <p className={`text-sm font-bold truncate ${
-                                  task.status === 'completed' ? 'line-through text-slate-400' : 'text-slate-900'
+                                  isFulfilled || isTerminal ? 'line-through text-slate-400' : 'text-slate-900'
                                 }`}>
                                   {task.title}
                                 </p>
+                                {isTerminal && (
+                                  <span className="px-2 py-0.5 text-[9px] font-black uppercase rounded tracking-wider bg-slate-200 text-slate-700">
+                                    {(task.resolution?.outcome || normalizeTaskStatus(task.status)).replace(/_/g, ' ')}
+                                  </span>
+                                )}
 
                                 {/* Priority Pill */}
                                 <span className={`px-2 py-0.5 text-[9px] font-black uppercase rounded tracking-wider ${
@@ -5121,6 +7233,9 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                                   </span>
                                 )}
 
+                                {/* Advisory Project Schedule Boundary Warning */}
+                                <TaskBoundaryWarningBadge task={task} project={activeProject} />
+
                                 {/* Assigned to You chip */}
                                 {isMyTask && (
                                   <span className="px-2 py-0.5 bg-brand-primary/20 text-slate-900 text-[9px] font-extrabold uppercase rounded tracking-wider">
@@ -5161,22 +7276,10 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                                       onClick={async (e) => {
                                         e.stopPropagation();
                                         try {
-                                          const token = await userProfile?.getIdToken?.();
-                                          const res = await fetch(`/api/tasks/${task.id}`, {
-                                            method: 'PATCH',
-                                            headers: {
-                                              'Content-Type': 'application/json',
-                                              ...(token ? { Authorization: `Bearer ${token}` } : {})
-                                            },
-                                            body: JSON.stringify({ acceptAiSuggested: true })
-                                          });
-                                          const data = await res.json().catch(() => ({}));
-                                          if (!res.ok) {
-                                            throw new Error(data.message || data.error || "Failed to accept suggestion");
-                                          }
+                                          await updateTask(task.id, { acceptAiSuggested: true });
                                           toast.success("Accepted AI suggestion as project task!");
                                         } catch (err: any) {
-                                          toast.error(err.message || "Failed to accept suggestion");
+                                          toast.error(err?.message || "Failed to accept suggestion");
                                         }
                                       }}
                                       className="ml-1 px-1.5 py-0.5 bg-amber-600 hover:bg-amber-700 text-white rounded text-[8px] font-black uppercase transition-all"
@@ -5349,30 +7452,41 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                             onClick={(e) => e.stopPropagation()}
                             className="flex items-center gap-2 self-end sm:self-center shrink-0"
                           >
-                            <select
-                              value={task.status}
-                              onChange={(e) => handleUpdateTaskStatusSelect(task.id, e.target.value as any)}
-                              className={`text-xs font-bold rounded-lg px-2.5 py-1.5 border outline-none cursor-pointer transition-all uppercase tracking-wider ${
-                                task.status === 'completed'
-                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                  : task.status === 'in_progress'
-                                  ? 'bg-blue-50 text-blue-700 border-blue-200'
-                                  : 'bg-amber-50 text-amber-700 border-amber-200'
-                              }`}
-                            >
-                              <option value="pending">Pending</option>
-                              <option value="in_progress">In Progress</option>
-                              <option value="completed">Completed</option>
-                            </select>
+                            {isTerminal ? (
+                              <span
+                                className="text-xs font-bold rounded-lg px-2.5 py-1.5 border bg-slate-100 text-slate-600 border-slate-200 uppercase tracking-wider cursor-not-allowed"
+                                title="Terminal superseded/cancelled tasks cannot be reopened"
+                              >
+                                {(task.resolution?.outcome || normalizeTaskStatus(task.status)).replace(/_/g, ' ')}
+                              </span>
+                            ) : (
+                              <select
+                                value={isFulfilled ? 'completed' : normalizeTaskStatus(task.status) === 'in_progress' ? 'in_progress' : 'pending'}
+                                onChange={(e) => handleUpdateTaskStatusSelect(task.id, e.target.value as any)}
+                                className={`text-xs font-bold rounded-lg px-2.5 py-1.5 border outline-none cursor-pointer transition-all uppercase tracking-wider ${
+                                  isFulfilled
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : normalizeTaskStatus(task.status) === 'in_progress'
+                                    ? 'bg-blue-50 text-blue-700 border-blue-200'
+                                    : 'bg-amber-50 text-amber-700 border-amber-200'
+                                }`}
+                              >
+                                <option value="pending">Pending</option>
+                                <option value="in_progress">In Progress</option>
+                                <option value="completed">Completed</option>
+                              </select>
+                            )}
 
-                            <button
-                              type="button"
-                              onClick={() => handleOpenRaiseModal(task)}
-                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
-                              title="Flag task obstacle or exception (Step 3.5)"
-                            >
-                              <AlertTriangle className="w-4 h-4 text-rose-500" />
-                            </button>
+                            {getProjectRolePermissions(userRole).canEditContent && (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenRaiseModal(task)}
+                                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
+                                title="Flag task obstacle or exception (Step 3.5)"
+                              >
+                                <AlertTriangle className="w-4 h-4 text-rose-500" />
+                              </button>
+                            )}
 
                             <button
                               type="button"
@@ -5382,6 +7496,38 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                             >
                               <CalendarClock className="w-4 h-4 text-purple-500" />
                             </button>
+
+                            {getProjectRolePermissions(userRole).canEditContent && !isTerminal && !isFulfilled && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenSupersedeModal(task)}
+                                  className="px-2 py-1 text-[11px] font-bold text-slate-500 hover:text-indigo-700 hover:bg-indigo-50 rounded-lg transition-colors"
+                                  title="Supersede Task with Replacement"
+                                >
+                                  Supersede
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCancelTask(task.id, task.title)}
+                                  className="px-2 py-1 text-[11px] font-bold text-slate-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors"
+                                  title="Cancel Task"
+                                >
+                                  Cancel
+                                </button>
+                              </>
+                            )}
+
+                            {getProjectRolePermissions(userRole).canEditContent && isFulfilled && !isTerminal && (
+                              <button
+                                type="button"
+                                onClick={() => handleReopenTask(task.id, task.title, 'pending')}
+                                className="px-2 py-1 text-[11px] font-bold text-amber-700 hover:bg-amber-50 rounded-lg transition-colors"
+                                title="Reopen Completed Task"
+                              >
+                                Reopen
+                              </button>
+                            )}
 
                             {(userRole === 'owner' || task.createdBy === userProfile?.uid) && (
                               <button
@@ -5399,6 +7545,62 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                         {/* Expanded Drawer: Description, Sub-tasks, Due Date Editor & Activity History */}
                         {isExpanded && (
                           <div className="border-t border-slate-200 bg-slate-50/50 p-4 sm:p-5 space-y-5 animate-in fade-in duration-200">
+                            {/* Title & Priority Inline Controls */}
+                            {!isTerminal && !isFulfilled && getProjectRolePermissions(userRole).canEditContent && (
+                              <div className="flex flex-wrap items-center justify-between gap-3 bg-white p-3 rounded-lg border border-slate-200">
+                                <div className="flex-1 min-w-[200px]">
+                                  {editingTitleTaskId === task.id ? (
+                                    <div className="flex items-center gap-2">
+                                      <input
+                                        type="text"
+                                        value={tempTitles[task.id] ?? task.title}
+                                        onChange={(e) => setTempTitles(prev => ({ ...prev, [task.id]: e.target.value }))}
+                                        className="flex-1 text-xs font-semibold text-slate-900 border border-slate-300 rounded px-2 py-1 outline-none focus:border-brand-primary"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => handleUpdateTaskTitle(task.id, tempTitles[task.id] ?? task.title)}
+                                        className="px-2.5 py-1 bg-slate-900 text-white rounded text-xs font-bold"
+                                      >
+                                        Save
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingTitleTaskId(null)}
+                                        className="px-2 py-1 text-xs font-bold text-slate-500"
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setTempTitles(prev => ({ ...prev, [task.id]: task.title }));
+                                        setEditingTitleTaskId(task.id);
+                                      }}
+                                      className="text-xs font-bold text-slate-600 hover:text-slate-900 inline-flex items-center gap-1 hover:underline"
+                                    >
+                                      <Edit2 className="w-3 h-3" />
+                                      <span>Edit Title</span>
+                                    </button>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <span className="text-[11px] font-bold uppercase text-slate-500">Priority:</span>
+                                  <select
+                                    value={task.priority || 'medium'}
+                                    onChange={(e) => handleUpdateTaskPriority(task.id, e.target.value as any)}
+                                    className="text-xs font-bold rounded-lg px-2 py-1 border border-slate-200 bg-slate-50 text-slate-800 outline-none"
+                                  >
+                                    <option value="low">Low</option>
+                                    <option value="medium">Medium</option>
+                                    <option value="high">High</option>
+                                    <option value="urgent">Urgent</option>
+                                  </select>
+                                </div>
+                              </div>
+                            )}
                             {/* Section 1: Full Description */}
                             <div className="space-y-2">
                               <div className="flex items-center justify-between">
@@ -5501,16 +7703,18 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                                       </li>
                                     ))}
                                   </ul>
-                                  <div className="pt-1">
-                                    <button
-                                      type="button"
-                                      onClick={() => handleOpenRaiseModal(task, 'dependency_issue')}
-                                      className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded text-[11px] font-bold inline-flex items-center gap-1 transition-colors shadow-xs"
-                                    >
-                                      <AlertTriangle className="w-3 h-3" />
-                                      <span>Flag Dependency Exception</span>
-                                    </button>
-                                  </div>
+                                  {getProjectRolePermissions(userRole).canEditContent && (
+                                    <div className="pt-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleOpenRaiseModal(task, 'dependency_issue')}
+                                        className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded text-[11px] font-bold inline-flex items-center gap-1 transition-colors shadow-xs"
+                                      >
+                                        <AlertTriangle className="w-3 h-3" />
+                                        <span>Flag Dependency Exception</span>
+                                      </button>
+                                    </div>
+                                  )}
                                 </div>
                               )}
 
@@ -5526,7 +7730,8 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                                   <div className="space-y-1.5">
                                     {task.prerequisiteTaskIds.map(prereqId => {
                                       const prereqTask = tasks.find(t => t.id === prereqId);
-                                      const isPrereqDone = prereqTask?.status === 'completed';
+                                      const isPrereqDone = isFulfilledCompleted(prereqTask);
+                                      const isPrereqTerminal = isTerminalResolution(prereqTask);
                                       return (
                                         <div 
                                           key={prereqId} 
@@ -5548,24 +7753,28 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                                             <span className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase shrink-0 ${
                                               isPrereqDone 
                                                 ? 'bg-emerald-100 text-emerald-800' 
-                                                : prereqTask?.status === 'in_progress' 
+                                                : isPrereqTerminal
+                                                ? 'bg-slate-200 text-slate-700'
+                                                : normalizeTaskStatus(prereqTask?.status) === 'in_progress' 
                                                 ? 'bg-blue-100 text-blue-800' 
                                                 : 'bg-amber-100 text-amber-800'
                                             }`}>
-                                              {prereqTask ? prereqTask.status.replace('_', ' ') : 'Unknown'}
+                                              {prereqTask
+                                                ? (isPrereqTerminal ? (prereqTask.resolution?.outcome || prereqTask.status) : prereqTask.status).replace(/_/g, ' ')
+                                                : 'Unknown'}
                                             </span>
                                           </div>
                                           <div className="flex items-center gap-1.5 shrink-0 ml-2">
-                                            {!isPrereqDone && prereqTask && (
+                                            {!isPrereqDone && !isPrereqTerminal && prereqTask && (
                                               <button
                                                 type="button"
-                                                onClick={() => {
+                                                onClick={async () => {
                                                   if (isDemoProject && demoContext) {
                                                     demoContext.updateTaskStatus(prereqId, 'completed');
+                                                    toast.success(`Completed prerequisite: "${prereqTask.title}"!`);
                                                   } else {
-                                                    handleUpdateTaskStatusSelect(prereqId, 'completed');
+                                                    await handleUpdateTaskStatusSelect(prereqId, 'completed');
                                                   }
-                                                  toast.success(`Completed prerequisite: "${prereqTask.title}"!`);
                                                 }}
                                                 className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[11px] font-bold transition-all flex items-center gap-1 shadow-xs"
                                                 title="Mark this prerequisite as completed to unblock the dependent task"
@@ -5924,30 +8133,35 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
               </div>
 
               {/* Metric Highlights Strip */}
+              {(() => {
+                const stripMetrics = computeExecutionMetrics(tasks);
+                return (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/60">
                   <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Total Tasks</p>
-                  <p className="text-xl font-black text-slate-900 mt-0.5">{tasks.length}</p>
+                  <p className="text-xl font-black text-slate-900 mt-0.5">{stripMetrics.activeOrFulfilledTasks}</p>
                 </div>
                 <div className="p-3 bg-amber-50/70 rounded-xl border border-amber-200/60">
                   <p className="text-[10px] font-bold text-amber-700 uppercase tracking-wider">Pending</p>
                   <p className="text-xl font-black text-amber-900 mt-0.5">
-                    {tasks.filter(t => t.status !== 'completed').length}
+                    {stripMetrics.activeTasks}
                   </p>
                 </div>
                 <div className="p-3 bg-emerald-50/70 rounded-xl border border-emerald-200/60">
                   <p className="text-[10px] font-bold text-emerald-700 uppercase tracking-wider">Completed</p>
                   <p className="text-xl font-black text-emerald-900 mt-0.5">
-                    {tasks.filter(t => t.status === 'completed').length}
+                    {stripMetrics.fulfilledCompletedTasks}
                   </p>
                 </div>
                 <div className="p-3 bg-indigo-50/70 rounded-xl border border-indigo-200/60">
                   <p className="text-[10px] font-bold text-indigo-700 uppercase tracking-wider">Completion Rate</p>
                   <p className="text-xl font-black text-indigo-900 mt-0.5">
-                    {tasks.length > 0 ? Math.round((tasks.filter(t => t.status === 'completed').length / tasks.length) * 100) : 0}%
+                    {stripMetrics.completionRate}%
                   </p>
                 </div>
               </div>
+                );
+              })()}
 
               {/* Recharts BarChart */}
               {tasks.length === 0 ? (
@@ -6105,9 +8319,11 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
               <div className="space-y-4">
                 {/* Always Show Project Owner first */}
                 {(() => {
-                  const ownerPendingCount = tasks.filter(t => t.assigneeEmail?.toLowerCase() === activeProject.ownerEmail?.toLowerCase() && t.status !== 'completed').length;
-                  const ownerCompletedCount = tasks.filter(t => t.assigneeEmail?.toLowerCase() === activeProject.ownerEmail?.toLowerCase() && t.status === 'completed').length;
-                  const ownerTotalCount = ownerPendingCount + ownerCompletedCount;
+                  const ownerTasks = tasks.filter(t => t.assigneeEmail?.toLowerCase() === activeProject.ownerEmail?.toLowerCase());
+                  const ownerMetrics = computeExecutionMetrics(ownerTasks);
+                  const ownerPendingCount = ownerMetrics.activeTasks;
+                  const ownerCompletedCount = ownerMetrics.fulfilledCompletedTasks;
+                  const ownerTotalCount = ownerMetrics.activeOrFulfilledTasks;
 
                   return (
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between p-4 bg-slate-50 rounded-xl border border-slate-200/60 gap-3">
@@ -6197,9 +8413,11 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
                 ) : (
                   members.map((member, i) => {
                     const isOnline = isUserOnline(member.lastActive);
-                    const memberPendingCount = tasks.filter(t => t.assigneeEmail?.toLowerCase() === member.email?.toLowerCase() && t.status !== 'completed').length;
-                    const memberCompletedCount = tasks.filter(t => t.assigneeEmail?.toLowerCase() === member.email?.toLowerCase() && t.status === 'completed').length;
-                    const memberTotalCount = memberPendingCount + memberCompletedCount;
+                    const memberTasks = tasks.filter(t => t.assigneeEmail?.toLowerCase() === member.email?.toLowerCase());
+                    const memberMetrics = computeExecutionMetrics(memberTasks);
+                    const memberPendingCount = memberMetrics.activeTasks;
+                    const memberCompletedCount = memberMetrics.fulfilledCompletedTasks;
+                    const memberTotalCount = memberMetrics.activeOrFulfilledTasks;
                     const isTargetOwner = 
                       (member.role ? normalizeProjectRole(member.role) : undefined) === 'owner' ||
                       member.role === 'owner' ||
@@ -7720,6 +9938,105 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
         }}
       />
 
+      {/* Supersede Task Confirmation Modal (Batch A2.1) */}
+      {supersedeModalTask && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
+          onClick={handleCloseSupersedeModal}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="supersede-task-modal-title"
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
+              <h3 id="supersede-task-modal-title" className="text-sm font-black uppercase tracking-wider">
+                Supersede Task
+              </h3>
+              <button
+                type="button"
+                onClick={handleCloseSupersedeModal}
+                disabled={isSuperseding}
+                className="text-slate-300 hover:text-white text-xs font-bold"
+              >
+                Close
+              </button>
+            </div>
+            <form onSubmit={handleConfirmSupersede} className="p-5 space-y-4">
+              <div className="text-xs text-slate-600">
+                Replacing task: <span className="font-bold text-slate-900">{supersedeModalTask.title}</span>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Replacement Task (Same Project)
+                </label>
+                <select
+                  value={supersedeReplacementId}
+                  onChange={(e) => setSupersedeReplacementId(e.target.value)}
+                  disabled={isSuperseding}
+                  className="w-full border border-slate-300 rounded-xl px-3 py-2 text-xs font-medium text-slate-800 bg-white outline-none focus:border-indigo-500"
+                >
+                  <option value="">-- Select replacement task --</option>
+                  {tasks
+                    .filter(
+                      (candidate) =>
+                        candidate.id !== supersedeModalTask.id &&
+                        (!candidate.projectId || !activeProject?.id || candidate.projectId === activeProject.id) &&
+                        !isTerminalTask(candidate)
+                    )
+                    .map((candidate) => (
+                      <option key={candidate.id} value={candidate.id}>
+                        {candidate.title} ({candidate.status})
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Reason for Superseding (Required)
+                </label>
+                <textarea
+                  value={supersedeReason}
+                  onChange={(e) => setSupersedeReason(e.target.value)}
+                  disabled={isSuperseding}
+                  rows={3}
+                  placeholder="Explain why this task is being superseded by the replacement task..."
+                  className="w-full border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-800 outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              {supersedeError && (
+                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs font-medium text-rose-700">
+                  {supersedeError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={handleCloseSupersedeModal}
+                  disabled={isSuperseding}
+                  className="px-3.5 py-2 rounded-xl border border-slate-300 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSuperseding}
+                  className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  {isSuperseding ? 'Superseding...' : 'Confirm Supersede'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Deadline Propagation Modal (AH.181) */}
       <DeadlinePropagationModal
         isOpen={propagationModalOpen}
@@ -7748,11 +10065,16 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
         userProfile={userProfile}
         organizationId={(activeProject as any)?.organizationId || null}
         onProjectCreated={(createdProject) => {
+          if (onSelectProject) {
+            onSelectProject(createdProject.id, createdProject.name);
+          }
           onSelectProjectName(createdProject.name);
           setActiveProjectTab('workspace');
           toast.success(`Project "${createdProject.name}" ready!`);
         }}
       />
+        </>
+      )}
     </div>
   );
 };

@@ -20,9 +20,13 @@ import {
   TaskNotificationType,
   TaskNotificationDeliveryStatus,
   TaskNotificationRecord,
-  TaskNotificationPayload
+  TaskNotificationPayload,
+  EscalationTier,
+  EscalationRoutingRole,
+  EscalationHistoryEntry
 } from "../types";
 import { emailService, maskEmailForLogs } from "./emailService";
+import { isActiveTask } from "./executionMetrics";
 
 export const TASK_NOTIFICATIONS_COLLECTION = "taskNotifications";
 export const DEFAULT_LEASE_DURATION_MS = 5 * 60 * 1000; // 5 minutes
@@ -43,13 +47,14 @@ export const DEFAULT_STALE_DISPATCH_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes (
  *   via explicit administrative reconciliation with evidence. CANNOT transition to 'processing' or 'dispatching' via automatic workers.
  */
 export const ALLOWED_STATUS_TRANSITIONS: Record<TaskNotificationDeliveryStatus, TaskNotificationDeliveryStatus[]> = {
-  pending: ['processing'],
-  processing: ['dispatching', 'sent', 'retryable_failed', 'permanently_failed', 'ambiguous_delivery'],
+  pending: ['processing', 'suppressed'],
+  processing: ['dispatching', 'sent', 'retryable_failed', 'permanently_failed', 'ambiguous_delivery', 'suppressed'],
   dispatching: ['sent', 'retryable_failed', 'permanently_failed', 'ambiguous_delivery'],
   retryable_failed: ['processing', 'permanently_failed'],
   ambiguous_delivery: ['sent', 'permanently_failed'], // Quarantined: only administrative reconciliation
   sent: [],
-  permanently_failed: []
+  permanently_failed: [],
+  suppressed: []
 };
 
 
@@ -129,6 +134,8 @@ export interface RecipientAuthorizationContext {
   recipientEmail: string;
   projectId: string;
   organizationId?: string | null;
+  notificationType?: TaskNotificationType;
+  isEscalation?: boolean;
 }
 
 export interface RecipientEligibilityResult {
@@ -136,12 +143,85 @@ export interface RecipientEligibilityResult {
   isTransientError?: boolean;
   reason?: string;
   recipientName?: string;
+  recipientUid?: string;
+  suppressedByPreference?: boolean;
+  suppressionReason?: string;
+}
+
+async function resolveUserAccountAndPreference(
+  db: any,
+  email: string,
+  projectOrgId: string | null,
+  context: RecipientAuthorizationContext
+): Promise<{
+  accountValid: boolean;
+  reason?: string;
+  uid?: string;
+  displayName?: string;
+  suppressedByPreference?: boolean;
+  suppressionReason?: string;
+}> {
+  try {
+    const userSnap = await db.collection("users").where("email", "==", email).limit(1).get();
+    if (!userSnap || userSnap.empty) {
+      return { accountValid: true };
+    }
+    const uDoc = userSnap.docs[0];
+    const uData = uDoc.data() || {};
+    if (uData.disabled === true || uData.accountStatus === 'closed' || uData.accountStatus === 'suspended') {
+      return { accountValid: false, reason: "Recipient user account is disabled or closed." };
+    }
+    if (projectOrgId && uData.organizationId && uData.organizationId !== projectOrgId) {
+      return {
+        accountValid: false,
+        reason: `Tenant isolation violation: user belongs to org ${uData.organizationId}, expected ${projectOrgId}.`,
+      };
+    }
+    const prefs = uData.notificationPreferences || {};
+    if (prefs.emailEnabled === false) {
+      return {
+        accountValid: true,
+        uid: uDoc.id,
+        displayName: uData.displayName || undefined,
+        suppressedByPreference: true,
+        suppressionReason: "Recipient opted out of email notifications.",
+      };
+    }
+    if (
+      context.notificationType &&
+      Array.isArray(prefs.mutedNotificationTypes) &&
+      prefs.mutedNotificationTypes.includes(context.notificationType)
+    ) {
+      return {
+        accountValid: true,
+        uid: uDoc.id,
+        displayName: uData.displayName || undefined,
+        suppressedByPreference: true,
+        suppressionReason: `Recipient muted notification type "${context.notificationType}".`,
+      };
+    }
+    if (context.isEscalation && prefs.escalationsEnabled === false) {
+      return {
+        accountValid: true,
+        uid: uDoc.id,
+        displayName: uData.displayName || undefined,
+        suppressedByPreference: true,
+        suppressionReason: "Recipient opted out of execution escalation notifications.",
+      };
+    }
+    return {
+      accountValid: true,
+      uid: uDoc.id,
+      displayName: uData.displayName || undefined,
+    };
+  } catch {
+    return { accountValid: true };
+  }
 }
 
 /**
- * Authoritatively verifies that the recipient is an authorized member or owner of the project.
- * Distinguishes between permanent authorization failure (unauthorized, wrong tenant)
- * and transient database lookup errors (timeout, unavailable).
+ * Authoritatively verifies that the recipient is an authorized, active member or owner of the project
+ * within the project's tenant, and inspects recipient notification preferences.
  */
 export async function verifyRecipientEligibility(
   db: any,
@@ -184,48 +264,43 @@ export async function verifyRecipientEligibility(
     };
   }
 
-  // 2. Direct project ownership
-  if (projectData.ownerEmail && normalizeEmail(projectData.ownerEmail) === email) {
-    return { isEligible: true, recipientName: projectData.ownerName || undefined };
+  // Verify user account state & preferences (even for listed owners/admins)
+  const accountCheck = await resolveUserAccountAndPreference(db, email, projectOrgId, context);
+  if (!accountCheck.accountValid) {
+    return {
+      isEligible: false,
+      isTransientError: false,
+      reason: accountCheck.reason || "Recipient account validation failed."
+    };
   }
 
-  // Check creator via users lookup if project only stores userId
-  if (projectData.userId) {
-    try {
-      const creatorDoc = await db.collection("users").doc(projectData.userId).get();
-      if (creatorDoc.exists && normalizeEmail(creatorDoc.data()?.email) === email) {
-        return { isEligible: true, recipientName: creatorDoc.data()?.displayName || undefined };
-      }
-    } catch (err: any) {
-      console.warn("⚠️ [TaskNotification] creator lookup warning:", err);
-    }
-  }
+  const finishEligible = (fallbackName?: string): RecipientEligibilityResult => ({
+    isEligible: true,
+    recipientName: accountCheck.displayName || fallbackName,
+    recipientUid: accountCheck.uid,
+    suppressedByPreference: Boolean(accountCheck.suppressedByPreference),
+    suppressionReason: accountCheck.suppressionReason,
+  });
 
-  // 3. Embedded project members array (support both object members and raw email strings)
-  if (Array.isArray(projectData.members)) {
-    const matchedMember = projectData.members.find((m: any) => {
-      if (!m) return false;
-      if (typeof m === 'string') return normalizeEmail(m) === email;
-      if (typeof m === 'object' && m.email) return normalizeEmail(m.email) === email;
-      return false;
-    });
-    if (matchedMember) {
-      const recipientName = typeof matchedMember === 'object' ? (matchedMember.name || undefined) : undefined;
-      return { isEligible: true, recipientName };
-    }
-  }
-
-  // 4. projectMembers collection
+  // Check if explicit projectMembers doc marks member revoked/inactive even if email matches owner/embedded list
+  let memberSnap: any = null;
   try {
-    const memberSnap = await db.collection("projectMembers")
+    memberSnap = await db.collection("projectMembers")
       .where("projectId", "==", context.projectId)
       .where("email", "==", email)
       .limit(1)
       .get();
 
-    if (!memberSnap.empty) {
+    if (memberSnap && !memberSnap.empty) {
       const mData = memberSnap.docs[0].data() || {};
-      return { isEligible: true, recipientName: mData.name || mData.displayName || undefined };
+      if (mData.status && ['revoked', 'inactive', 'removed', 'suspended'].includes(String(mData.status).toLowerCase())) {
+        return {
+          isEligible: false,
+          isTransientError: false,
+          reason: `Project membership status is "${mData.status}".`
+        };
+      }
+      return finishEligible(mData.name || mData.displayName || undefined);
     }
   } catch (err: any) {
     return {
@@ -235,28 +310,79 @@ export async function verifyRecipientEligibility(
     };
   }
 
-  // 5. If project belongs to an organization, check organization supervisory membership
+  // 2. Direct project ownership (only valid if not explicitly inactive in users/orgMembers)
+  if (projectData.ownerEmail && normalizeEmail(projectData.ownerEmail) === email) {
+    return finishEligible(projectData.ownerName || undefined);
+  }
+
+  // Check creator via users lookup if project only stores userId
+  if (projectData.userId) {
+    try {
+      const creatorDoc = await db.collection("users").doc(projectData.userId).get();
+      if (creatorDoc.exists && normalizeEmail(creatorDoc.data()?.email) === email) {
+        const cData = creatorDoc.data() || {};
+        if (cData.disabled === true || cData.accountStatus === 'closed' || cData.accountStatus === 'suspended') {
+          return { isEligible: false, isTransientError: false, reason: "Project owner account is disabled or closed." };
+        }
+        return finishEligible(cData.displayName || undefined);
+      }
+    } catch (err: any) {
+      console.warn("⚠️ [TaskNotification] creator lookup warning:", err);
+    }
+  }
+
+  // 3. Embedded project members array
+  if (Array.isArray(projectData.members)) {
+    const matchedMember = projectData.members.find((m: any) => {
+      if (!m) return false;
+      if (typeof m === 'string') return normalizeEmail(m) === email;
+      if (typeof m === 'object' && m.email) return normalizeEmail(m.email) === email;
+      return false;
+    });
+    if (matchedMember) {
+      if (
+        typeof matchedMember === 'object' &&
+        matchedMember.status &&
+        ['revoked', 'inactive', 'removed', 'suspended'].includes(String(matchedMember.status).toLowerCase())
+      ) {
+        return { isEligible: false, isTransientError: false, reason: `Member status is "${matchedMember.status}".` };
+      }
+      const recipientName = typeof matchedMember === 'object' ? (matchedMember.name || matchedMember.displayName || undefined) : undefined;
+      return finishEligible(recipientName);
+    }
+  }
+
+  // 4. If project belongs to an organization, check organization supervisory membership
   if (projectOrgId) {
     try {
       const orgDoc = await db.collection("organizations").doc(projectOrgId).get();
       if (orgDoc.exists) {
         const orgData = orgDoc.data() || {};
         if (orgData.ownerEmail && normalizeEmail(orgData.ownerEmail) === email) {
-          return { isEligible: true, recipientName: orgData.ownerName || undefined };
+          return finishEligible(orgData.ownerName || undefined);
         }
       }
 
-      const orgMemberSnap = await db.collection("orgMembers")
+      let orgMemberSnap = await db.collection("orgMembers")
         .where("organizationId", "==", projectOrgId)
         .where("email", "==", email)
         .where("status", "==", "active")
         .limit(1)
         .get();
 
-      if (!orgMemberSnap.empty) {
+      if (!orgMemberSnap || orgMemberSnap.empty) {
+        orgMemberSnap = await db.collection("orgMembers")
+          .where("orgId", "==", projectOrgId)
+          .where("email", "==", email)
+          .where("status", "==", "active")
+          .limit(1)
+          .get();
+      }
+
+      if (orgMemberSnap && !orgMemberSnap.empty) {
         const omData = orgMemberSnap.docs[0].data() || {};
         if (['owner', 'org_admin', 'admin'].includes(omData.role)) {
-          return { isEligible: true, recipientName: omData.name || omData.displayName || undefined };
+          return finishEligible(omData.name || omData.displayName || undefined);
         }
       }
     } catch (err: any) {
@@ -293,10 +419,18 @@ export interface EnqueueTaskNotificationParams {
   details?: string | null;
   appUrl?: string;
   customEventVersion?: string | null;
+  escalationTier?: EscalationTier | null;
+  escalationReason?: string | null;
+  routingRole?: EscalationRoutingRole | null;
+  sourceRiskIds?: string[];
+  sourceSignalIds?: string[];
+  escalationHistory?: EscalationHistoryEntry[];
+  initialStatus?: 'pending' | 'suppressed';
+  suppressionReason?: string | null;
 }
 
 /**
- * Creates or retrieves a pending task notification record deterministically.
+ * Creates or retrieves a task notification record deterministically.
  */
 export async function enqueueTaskNotification(
   db: any,
@@ -333,6 +467,7 @@ export async function enqueueTaskNotification(
     }
 
     isNew = true;
+    const status = params.initialStatus === 'suppressed' ? 'suppressed' : 'pending';
     const newRecord: TaskNotificationRecord = {
       id: dedupKey,
       taskId: params.taskId,
@@ -342,12 +477,12 @@ export async function enqueueTaskNotification(
       recipientEmail,
       recipientName: params.recipientName,
       eventHash,
-      status: 'pending',
+      status,
       leaseExpiresAt: null,
       workerId: null,
       attempts: 0,
       maxAttempts: DEFAULT_MAX_NOTIFICATION_ATTEMPTS,
-      lastError: null,
+      lastError: status === 'suppressed' ? (params.suppressionReason || 'Suppressed by notification preference') : null,
       providerMessageId: null,
       payload: {
         taskId: params.taskId,
@@ -364,8 +499,19 @@ export async function enqueueTaskNotification(
         exceptionTitle: params.exceptionTitle || null,
         exceptionSeverity: params.exceptionSeverity || null,
         details: params.details || null,
-        appUrl: params.appUrl
+        appUrl: params.appUrl,
+        ...(params.escalationTier ? { escalationTier: params.escalationTier } : {}),
+        ...(params.escalationReason ? { escalationReason: params.escalationReason } : {}),
+        ...(params.routingRole ? { routingRole: params.routingRole } : {}),
+        ...(params.sourceRiskIds ? { sourceRiskIds: params.sourceRiskIds } : {}),
+        ...(params.sourceSignalIds ? { sourceSignalIds: params.sourceSignalIds } : {}),
       },
+      ...(params.escalationTier ? { escalationTier: params.escalationTier } : {}),
+      ...(params.escalationReason ? { escalationReason: params.escalationReason } : {}),
+      ...(params.routingRole ? { routingRole: params.routingRole } : {}),
+      ...(params.sourceRiskIds ? { sourceRiskIds: params.sourceRiskIds } : {}),
+      ...(params.sourceSignalIds ? { sourceSignalIds: params.sourceSignalIds } : {}),
+      ...(params.escalationHistory ? { escalationHistory: params.escalationHistory } : {}),
       createdAt: nowIso,
       updatedAt: nowIso,
       sentAt: null
@@ -462,6 +608,7 @@ export interface DispatchNotificationResult {
   error?: string;
   retryable: boolean;
   ambiguous?: boolean;
+  suppressed?: boolean;
 }
 
 /**
@@ -520,12 +667,14 @@ export async function dispatchTaskNotification(
   const authoritativeOrgId = notification.organizationId;
   const { payload, type } = notification;
 
-  // 1. Recipient Eligibility Verification (Security, Revocation & Tenant Boundary)
+  // 1. Recipient Eligibility & Preference Verification (Security, Revocation, Tenant & Preference)
   if (!options?.skipRecipientValidation) {
     const eligibility = await verifyRecipientEligibility(db, {
       recipientEmail: authoritativeRecipient,
       projectId: authoritativeProjectId,
-      organizationId: authoritativeOrgId
+      organizationId: authoritativeOrgId,
+      notificationType: type,
+      isEscalation: type === 'risk_escalation' || Boolean(notification.escalationTier),
     });
 
     if (!eligibility.isEligible) {
@@ -541,7 +690,7 @@ export async function dispatchTaskNotification(
         });
         return { success: false, error: errorMsg, retryable: true };
       } else {
-        // Permanent authorization failure (revoked membership, wrong tenant, non-member)
+        // Permanent authorization failure (revoked membership, wrong tenant, inactive account, non-member)
         await notifRef.update({
           status: 'permanently_failed',
           lastError: errorMsg,
@@ -549,6 +698,16 @@ export async function dispatchTaskNotification(
         });
         return { success: false, error: errorMsg, retryable: false };
       }
+    }
+
+    if (eligibility.suppressedByPreference) {
+      const suppressMsg = eligibility.suppressionReason || 'Notification suppressed by recipient preferences.';
+      await notifRef.update({
+        status: 'suppressed',
+        lastError: suppressMsg,
+        updatedAt: new Date().toISOString(),
+      });
+      return { success: false, error: suppressMsg, retryable: false, suppressed: true };
     }
   }
 
@@ -639,13 +798,14 @@ export async function dispatchTaskNotification(
           break;
 
         case 'blocked_task':
+        case 'risk_escalation':
           sendResult = await emailService.sendTaskExceptionNotification(authoritativeRecipient, {
             recipientName: payload.recipientName,
             taskTitle: payload.taskTitle,
             projectName: payload.projectName,
-            exceptionTitle: payload.exceptionTitle || 'Task Blocker',
-            severity: payload.exceptionSeverity,
-            details: payload.details,
+            exceptionTitle: payload.exceptionTitle || (type === 'risk_escalation' ? `Execution Escalation (${payload.escalationTier || 'escalated'})` : 'Task Blocker'),
+            severity: payload.exceptionSeverity || (payload.escalationTier === 'tier_3_critical' ? 'critical' : 'high'),
+            details: payload.details || payload.escalationReason || undefined,
             appUrl: payload.appUrl
           });
           break;
@@ -1158,8 +1318,8 @@ export async function generateTaskNotificationsForProject(
 
   // 1. Task Deadline & Assignment Notifications
   for (const task of activeTasks) {
-    // Exclude completed or inactive tasks
-    if (!task || task.status === 'completed') {
+    // Exclude completed, superseded, or cancelled tasks
+    if (!isActiveTask(task)) {
       summary.notificationsSkipped++;
       continue;
     }
@@ -1298,7 +1458,7 @@ export async function generateTaskNotificationsForProject(
 
   for (const ex of activeExceptions) {
     const associatedTask = taskMap.get(ex.taskId);
-    if (!associatedTask || associatedTask.status === 'completed') {
+    if (!isActiveTask(associatedTask)) {
       summary.notificationsSkipped++;
       continue;
     }
@@ -1361,7 +1521,7 @@ export function isNotificationDispatchEnabled(): boolean {
 
 export interface NotificationDispatchItemResult {
   notificationId: string;
-  status: 'sent' | 'skipped' | 'retryable_failed' | 'permanently_failed' | 'ambiguous_delivery';
+  status: 'sent' | 'skipped' | 'suppressed' | 'retryable_failed' | 'permanently_failed' | 'ambiguous_delivery';
   recipientMasked?: string;
   providerMessageId?: string | null;
   error?: string;
@@ -1376,6 +1536,7 @@ export interface NotificationDispatchBatchResult {
   claimed: number;
   sent: number;
   skipped: number;
+  suppressed: number;
   retryableFailures: number;
   permanentFailures: number;
   ambiguousDeliveries: number;
@@ -1420,6 +1581,7 @@ export async function processNotificationDispatchBatch(
     claimed: 0,
     sent: 0,
     skipped: 0,
+    suppressed: 0,
     retryableFailures: 0,
     permanentFailures: 0,
     ambiguousDeliveries: 0,
@@ -1499,6 +1661,14 @@ export async function processNotificationDispatchBatch(
         status: 'sent',
         recipientMasked: masked,
         providerMessageId: dispatchRes.providerMessageId || null
+      });
+    } else if (dispatchRes.suppressed) {
+      result.suppressed++;
+      result.items.push({
+        notificationId: candidate.id,
+        status: 'suppressed',
+        recipientMasked: masked,
+        error: dispatchRes.error
       });
     } else if (dispatchRes.ambiguous) {
       result.ambiguousDeliveries++;

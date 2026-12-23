@@ -151,7 +151,7 @@ validate_plan_ids() {
 }
 
 # ------------------------------------------------------------------------------
-# 4. Razorpay Mode Validation: Must be strictly 'live'
+# 4. Razorpay Mode & Public Key ID Validation
 # ------------------------------------------------------------------------------
 validate_razorpay_mode() {
   if [ -n "${RAZORPAY_MODE:-}" ] && [ "$RAZORPAY_MODE" != "live" ]; then
@@ -159,6 +159,21 @@ validate_razorpay_mode() {
     exit 1
   fi
   TARGET_RAZORPAY_MODE="live"
+}
+
+validate_razorpay_key_id() {
+  local key_id="${RAZORPAY_KEY_ID:-}"
+  local regex='^rzp_live_[A-Za-z0-9]+$'
+
+  if [ -z "$key_id" ]; then
+    echo "ERROR: RAZORPAY_KEY_ID is required in the operator/CI environment and must not be empty." >&2
+    exit 1
+  fi
+
+  if ! [[ "$key_id" =~ $regex ]]; then
+    echo "ERROR: Invalid RAZORPAY_KEY_ID format. Production deployment requires a live key matching ^rzp_live_[A-Za-z0-9]+$." >&2
+    exit 1
+  fi
 }
 
 # ------------------------------------------------------------------------------
@@ -324,6 +339,7 @@ print_deployment_summary() {
   echo "  Full Image Target:           $image_uri"
   echo "  Deployment Mechanism:        Explicit Immutable Docker Image"
   echo "  Razorpay Mode:               $TARGET_RAZORPAY_MODE"
+  echo "  Razorpay Key ID:             VALID"
   echo "  Razorpay Pro Monthly Plan:   VALID"
   echo "  Razorpay Pro Yearly Plan:    VALID"
   echo "  Razorpay Team Monthly Plan:  VALID"
@@ -359,6 +375,7 @@ case "$ACTION" in
     validate_active_gcloud_project
     validate_plan_ids
     validate_razorpay_mode
+    validate_razorpay_key_id
     query_live_service_state
     print_deployment_summary "N/A (update-env)" "N/A (update-env)"
 
@@ -374,6 +391,7 @@ case "$ACTION" in
       --project="$PROJECT_ID" \
       --region="$REGION" \
       --update-env-vars="RAZORPAY_MODE=live,\
+RAZORPAY_KEY_ID=$RAZORPAY_KEY_ID,\
 NODE_ENV=production,\
 ALLOW_PRODUCTION_RESOURCES=true,\
 RESEND_FROM_EMAIL=EchoNote <invitations@echotechai.in>,\
@@ -392,6 +410,7 @@ RAZORPAY_TEAM_YEARLY_PLAN_ID=$PLAN_TEAM_YEARLY" \
     validate_active_gcloud_project
     validate_plan_ids
     validate_razorpay_mode
+    validate_razorpay_key_id
     run_preflight
 
     # Query authoritative live Cloud Run state
@@ -492,6 +511,7 @@ RAZORPAY_TEAM_YEARLY_PLAN_ID=$PLAN_TEAM_YEARLY" \
       --no-traffic \
       --tag="echonote-candidate" \
       --update-env-vars="RAZORPAY_MODE=live,\
+RAZORPAY_KEY_ID=$RAZORPAY_KEY_ID,\
 NODE_ENV=production,\
 ALLOW_PRODUCTION_RESOURCES=true,\
 RESEND_FROM_EMAIL=EchoNote <invitations@echotechai.in>,\

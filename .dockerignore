@@ -20,4 +20,6 @@ docs/
 *.patch
 *.sha256
 .vercel
+README.md
+bun.lock
 

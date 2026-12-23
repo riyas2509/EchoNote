@@ -932,6 +932,11 @@ export function attachProjectListenerWithLease(
 
   const registration = lease.registerActive(projectId, generation, refreshEpoch, token, unsubscribeFn);
   if (!registration.success) {
+    try {
+      unsubscribeFn?.();
+    } catch {
+      // Ignore cleanup error
+    }
     return false;
   }
 

@@ -17,6 +17,8 @@ import path from 'node:path';
 import {
   getFirebaseConfig,
   getAuthoritativeBucketName,
+  getAuthoritativeRecordingBucketName,
+  getRecordingAdminBucket,
   resetFirebaseAdminInstancesForTesting,
   KNOWN_PRODUCTION_PROJECT,
   KNOWN_PRODUCTION_DB,
@@ -571,6 +573,81 @@ test('49. Staging + no custom argument + missing environment bucket -> preserve 
     () => getAuthoritativeBucketName(),
     /Staging isolation is required, but STORAGE_BUCKET is missing or empty/
   );
+});
+
+// 50. Recording bucket resolver: staging requires RECORDING_STORAGE_BUCKET and never falls back to STORAGE_BUCKET
+test('50. Recording bucket resolver fails closed in staging when RECORDING_STORAGE_BUCKET is missing', () => {
+  process.env.STAGING_ISOLATION_REQUIRED = 'true';
+  process.env.NODE_ENV = 'staging';
+  process.env.FIRESTORE_DATABASE_ID = '(default)';
+  process.env.STORAGE_BUCKET = 'echonote-staging-reports';
+  delete process.env.RECORDING_STORAGE_BUCKET;
+
+  assert.throws(
+    () => getAuthoritativeRecordingBucketName(),
+    /RECORDING_STORAGE_BUCKET is missing or empty/
+  );
+});
+
+// 51. Recording bucket resolver: staging rejects recording bucket equal to reports bucket
+test('51. Recording bucket resolver rejects RECORDING_STORAGE_BUCKET equal to STORAGE_BUCKET in staging', () => {
+  process.env.STAGING_ISOLATION_REQUIRED = 'true';
+  process.env.NODE_ENV = 'staging';
+  process.env.FIRESTORE_DATABASE_ID = '(default)';
+  process.env.STORAGE_BUCKET = 'echonote-staging-reports';
+  process.env.RECORDING_STORAGE_BUCKET = 'echonote-staging-reports';
+
+  assert.throws(
+    () => getAuthoritativeRecordingBucketName(),
+    /cannot be equal to the reports bucket/
+  );
+});
+
+// 52. Recording bucket resolver: staging rejects production or local dev recording bucket
+test('52. Recording bucket resolver rejects production and local dev buckets in staging', () => {
+  process.env.STAGING_ISOLATION_REQUIRED = 'true';
+  process.env.NODE_ENV = 'staging';
+  process.env.FIRESTORE_DATABASE_ID = '(default)';
+  process.env.STORAGE_BUCKET = 'echonote-staging-reports';
+  process.env.RECORDING_STORAGE_BUCKET = KNOWN_PRODUCTION_BUCKET;
+
+  assert.throws(
+    () => getAuthoritativeRecordingBucketName(),
+    /recording storage bucket is set to production bucket/
+  );
+
+  process.env.RECORDING_STORAGE_BUCKET = DEFAULT_LOCAL_DEV_BUCKET;
+  assert.throws(
+    () => getAuthoritativeRecordingBucketName(),
+    /recording storage bucket is set to local development bucket/
+  );
+});
+
+// 53. Recording bucket resolver: staging accepts isolated dedicated recording bucket and preserves reports bucket separation
+test('53. Recording bucket resolver resolves dedicated recording bucket separately from reports bucket in staging', () => {
+  process.env.STAGING_ISOLATION_REQUIRED = 'true';
+  process.env.NODE_ENV = 'staging';
+  process.env.FIRESTORE_DATABASE_ID = '(default)';
+  process.env.STORAGE_BUCKET = 'echonote-staging-reports';
+  process.env.RECORDING_STORAGE_BUCKET = 'echonote-staging-recordings';
+
+  assert.strictEqual(getAuthoritativeBucketName(), 'echonote-staging-reports');
+  assert.strictEqual(getAuthoritativeRecordingBucketName(), 'echonote-staging-recordings');
+  assert.strictEqual(getAuthoritativeRecordingBucketName('echonote-staging-custom-rec'), 'echonote-staging-custom-rec');
+  assert.strictEqual(getRecordingAdminBucket().name, 'echonote-staging-recordings');
+});
+
+// 54. Recording bucket resolver: non-staging compatibility falls back to getAuthoritativeBucketName() when RECORDING_STORAGE_BUCKET is unset
+test('54. Recording bucket resolver preserves non-staging compatibility fallback', () => {
+  delete process.env.STAGING_ISOLATION_REQUIRED;
+  process.env.NODE_ENV = 'test';
+  delete process.env.RECORDING_STORAGE_BUCKET;
+  delete process.env.STORAGE_BUCKET;
+
+  assert.strictEqual(getAuthoritativeRecordingBucketName(), DEFAULT_TEST_BUCKET);
+
+  process.env.RECORDING_STORAGE_BUCKET = 'echonote-test-recordings';
+  assert.strictEqual(getAuthoritativeRecordingBucketName(), 'echonote-test-recordings');
 });
 
 cleanEnv();

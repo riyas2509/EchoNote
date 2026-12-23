@@ -24,6 +24,8 @@ import {
   getFirebaseConfig,
   getAdminBucket,
   getAuthoritativeBucketName,
+  getRecordingAdminBucket,
+  getAuthoritativeRecordingBucketName,
   resetFirebaseAdminInstancesForTesting,
   KNOWN_PRODUCTION_PROJECT,
   KNOWN_PRODUCTION_DB,
@@ -471,10 +473,18 @@ runTest('9a. Static source audit: server.ts has 0 unsafe storageBucket fallbacks
     "server.ts must not contain `|| 'echonote-2509.firebasestorage.app'`"
   );
 
-  // Verify getAdminBucket is imported and used
+  // Verify getAdminBucket and getRecordingAdminBucket are imported and used
   assert(
-    serverCode.includes('import { appAdmin, db, firebaseConfig, getFirebaseConfig, getAdminBucket, getAuthoritativeBucketName }'),
-    'server.ts must import getAdminBucket and getAuthoritativeBucketName from firebaseAdmin'
+    serverCode.includes('import { appAdmin, db, firebaseConfig, getFirebaseConfig, getAdminBucket, getAuthoritativeBucketName, getRecordingAdminBucket, verifyLocalEmulatorsReachable }'),
+    'server.ts must import getAdminBucket, getAuthoritativeBucketName, and getRecordingAdminBucket from firebaseAdmin'
+  );
+  assert(
+    serverCode.includes('const recurringStorageBucket = getAdminBucket();'),
+    'server.ts must keep recurringStorageBucket on getAdminBucket() (reports bucket)'
+  );
+  assert(
+    serverCode.includes('getBucket: getRecordingAdminBucket'),
+    'server.ts must wire recording workers/handlers to getRecordingAdminBucket'
   );
 
   // Verify checkIdentityPlatformReadiness does not default to echonote-2509
@@ -894,6 +904,36 @@ runTest('12.06 Authorized production + custom production bucket -> accept', () =
 
   const res = getAuthoritativeBucketName(KNOWN_PRODUCTION_BUCKET);
   assert.strictEqual(res, KNOWN_PRODUCTION_BUCKET);
+});
+
+// 13.01 Recording vs Reports caller separation in source files
+runTest('13.01 Recording factories use recording bucket helpers while reports stay on reports bucket', () => {
+  const monitoredFactory = fs.readFileSync(path.join(process.cwd(), 'lib', 'monitoredSourceFactory.ts'), 'utf8');
+  const ingestionFactory = fs.readFileSync(path.join(process.cwd(), 'lib', 'ingestionProcessorFactory.ts'), 'utf8');
+
+  assert(monitoredFactory.includes('getRecordingAdminBucket'), 'monitoredSourceFactory must use getRecordingAdminBucket');
+  assert(!monitoredFactory.includes('getAdminBucket('), 'monitoredSourceFactory must not call getAdminBucket(');
+  assert(ingestionFactory.includes('getRecordingAdminBucket'), 'ingestionProcessorFactory must use getRecordingAdminBucket');
+  assert(!ingestionFactory.includes('getAdminBucket('), 'ingestionProcessorFactory must not call getAdminBucket(');
+});
+
+// 13.02 Recording bucket resolver enforces staging isolation and rejects reports-bucket fallback
+runTest('13.02 getAuthoritativeRecordingBucketName enforces staging isolation', () => {
+  process.env.STAGING_ISOLATION_REQUIRED = 'true';
+  process.env.NODE_ENV = 'staging';
+  process.env.FIRESTORE_DATABASE_ID = '(default)';
+  process.env.STORAGE_BUCKET = 'echonote-staging-reports';
+  delete process.env.RECORDING_STORAGE_BUCKET;
+
+  assert.throws(() => getAuthoritativeRecordingBucketName(), /RECORDING_STORAGE_BUCKET is missing or empty/);
+
+  process.env.RECORDING_STORAGE_BUCKET = 'echonote-staging-reports';
+  assert.throws(() => getAuthoritativeRecordingBucketName(), /cannot be equal to the reports bucket/);
+
+  process.env.RECORDING_STORAGE_BUCKET = 'echonote-staging-recordings';
+  assert.strictEqual(getAuthoritativeRecordingBucketName(), 'echonote-staging-recordings');
+  assert.strictEqual(getRecordingAdminBucket().name, 'echonote-staging-recordings');
+  assert.strictEqual(getAdminBucket().name, 'echonote-staging-reports');
 });
 
 console.log('\n======================================================');

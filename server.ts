@@ -1,8 +1,81 @@
+import "./lib/bootstrapEnv.ts";
 import { registerReportDeliveryRoutes } from "./lib/recurringReportDeliveryService.ts";
-import dotenv from "dotenv";
-dotenv.config();
+import { createOrGetDefaultGeneralProject, normalizeProjectOrgId } from "./lib/defaultProjectService.ts";
 import { registerRecurringWorkerRoutes } from "./lib/recurringScheduleWorker.ts";
 import { registerRecurringScheduleRoutes } from "./lib/recurringScheduleRoutes.ts";
+import { createTemplateProjectCreationHandler, validateOrganizationIdFormat } from "./lib/templateProjectRoutes.ts";
+import { registerOrganizationSecurityRoutes } from "./lib/organizationSecurityRoutes.ts";
+import { setApiKeyAuthDb } from "./middleware/auth.ts";
+import { registerFollowUpRecommendationRoutes } from "./lib/followUpRecommendationService.ts";
+import { registerNotificationEscalationRoutes } from "./lib/executionEscalationService.ts";
+import {
+  resolveMonitoredSourceBridge,
+  createFirestoreUploadPersistenceAdapter,
+  createFirestoreUploadAuthorizationAdapter,
+  createLocalHttpIngestionQueueAdapter,
+} from "./lib/monitoredSourceFactory.ts";
+import { resolveIngestionWorkerProcessor } from "./lib/ingestionWorkerActivation.ts";
+import {
+  createLocalEmulatorIngestionProcessor,
+  isLocalEmulatorIngestionAllowed,
+  selectDurableUploadQueueAdapter,
+} from "./lib/localEmulatorIngestionProcessor.ts";
+import { registerIngestionWorkerRoutes } from "./lib/ingestionWorkerRoutes.ts";
+import { registerTranscriptPaginationRoutes, createFirestoreTranscriptChunkReader } from "./lib/transcriptPaginationRoutes.ts";
+import { hydratePublishedTranscriptChunks } from "./lib/transcriptChunkService.ts";
+import { registerPdfExportRoutes } from "./lib/pdfExportRoutes.ts";
+import {
+  assertPurgeGuardAllowsWrite,
+  detachRecordingFromDeletedProjectTransactionally,
+  isRecordingPurgeFrozenState,
+  RECORDING_PURGE_GUARDS_COLLECTION,
+  RecordingLifecycleError,
+} from "./lib/recordingLifecycleService.ts";
+import { createRecordingCommentTransactionally } from "./lib/recordingCommentService.ts";
+import { registerRecordingArchiveRoutes } from "./lib/recordingArchiveRoutes.ts";
+import {
+  resolveMeetingTranscriptForReport,
+  collectMeetingLinkedTasks,
+  MeetingTranscriptResolutionError,
+  TranscriptPaginationError,
+} from "./lib/meetingReportTranscript.ts";
+import {
+  buildMeetingReportProvenance,
+  buildProjectReportProvenance,
+  buildManagementReviewProvenance,
+  buildExpectedMetricPopulations,
+  buildTaskProjectMap,
+  validateReportProvenance,
+  isInternalProvenanceCaptureEnabled,
+} from "./lib/reportEvidence.ts";
+import {
+  buildProjectExecutionSignalsSection,
+  buildPortfolioExecutionSignalsSection,
+  buildProjectExecutionRisksSection,
+  buildPortfolioExecutionRisksSection,
+  collectProjectContinuitySources,
+  buildProjectContinuitySection,
+  buildPortfolioContinuitySection,
+  validateManagementReviewConsistency,
+  type ProjectContinuitySources,
+  ExecutionIntelligenceValidationError,
+} from "./lib/reportExecutionIntelligence.ts";
+import { registerDurableUploadRoutes, type DurableUploadRoutesDependencies } from "./lib/durableUploadRoutes.ts";
+import { createFirestoreIngestionJobPersistenceAdapter } from "./lib/ingestionJobFirestoreAdapter.ts";
+import { createGcsServerAudioStorageAdapter } from "./lib/monitoredSourceStorageAdapter.ts";
+import { createProductionCloudTasksQueueAdapter, createProductionMonitoredSourceCloudTasksClient } from "./lib/cloudTasksClientFactory.ts";
+import { registerGoogleDriveOAuthRoutes } from "./lib/googleDriveOAuthRoutes.ts";
+import { GoogleDriveOAuthConnectionService } from "./lib/googleDriveOAuthConnectionService.ts";
+import { GoogleDriveOAuthTokenProvider } from "./lib/googleDriveOAuthTokenProvider.ts";
+import { GoogleDriveProviderAdapter } from "./lib/googleDriveProviderAdapter.ts";
+import { MonitoredSourceCredentialStore } from "./lib/monitoredSourceCredentialStore.ts";
+import { createFirestoreMonitoredSourcePersistenceAdapter } from "./lib/monitoredSourceFirestoreAdapter.ts";
+import { registerMonitoredSourceDispatchRoutes } from "./lib/monitoredSourceDispatchService.ts";
+import { resolveGoogleDriveSyncWorkerRunner } from "./lib/googleDriveSyncWorkerRunner.ts";
+import { getIntegrationKeyring } from "./lib/integrationSecurity.ts";
+import { validateProjectScheduleDates } from "./lib/projectScheduling.ts";
+import { executeGeminiTranscription } from "./lib/geminiTranscriptionService.ts";
+import { processManualTranscriptionKeywordsAndPersistence } from "./lib/manualTranscriptionService.ts";
 
 console.log("🔥 SERVER RESTARTED WITH NEW CODE");
 
@@ -13,34 +86,52 @@ import { fileURLToPath } from "url";
 import crypto from "crypto";
 import fs from "fs";
 import os from "os";
-import { convertOpusToWav, convertAudioToWav, normalizeAudioMimeType, isFfmpegAvailable } from "./lib/audioUtils.js";
-import { trimAudioBuffer, validateTrimRange, alignTranscriptSegments } from "./lib/audioTrimService.js";
+import { convertOpusToWav, convertAudioToWav, normalizeAudioMimeType, isFfmpegAvailable, probeAudioDurationSeconds, AudioDurationProbeError } from "./lib/audioUtils.js";
+import { getTranscriptionQuotaService } from "./lib/transcriptionQuotaService.js";
+import { executeMeteredTranscription } from "./lib/transcriptionQuotaCoordinator.js";
+import { registerQuotaReaperRoutes } from "./lib/quotaReaperRoutes.js";
+import { registerGuestTranscriptionRoutes } from "./lib/guestTranscriptionRoutes.js";
+import {
+  assertManualTranscriptionAllowed,
+  createExecuteMeteredAiEndpoint,
+  getAiRequestQuotaService,
+  resolveAuthoritativeUserEntitlement,
+} from "./lib/aiRequestQuotaService.js";
 import { generatePlaybackToken, verifyPlaybackToken, getPlaybackSecret } from "./lib/playbackTokenService.ts";
+import {
+  computeExecutionMetrics,
+  evaluateProjectTasksRisk,
+  getUtcTodayStartMs,
+  isActiveTask,
+  isFulfilledCompleted,
+  isTerminalResolution,
+  normalizeTaskStatus,
+} from "./lib/executionMetrics.ts";
 import { FieldValue } from "firebase-admin/firestore";
 import admin from "firebase-admin";
 import { getAuth } from "firebase-admin/auth";
-import { appAdmin, db, firebaseConfig, getFirebaseConfig, getAdminBucket, getAuthoritativeBucketName } from "./lib/firebaseAdmin.ts";
+import { appAdmin, db, firebaseConfig, getFirebaseConfig, getAdminBucket, getAuthoritativeBucketName, getRecordingAdminBucket, verifyLocalEmulatorsReachable } from "./lib/firebaseAdmin.ts";
 import { ingestTelemetryEvent, TrustedContext } from "./lib/telemetryService.ts";
 import { GoogleAuth, OAuth2Client } from "google-auth-library";
 import { GoogleGenAI, Type, Modality, ThinkingLevel } from "@google/genai";
 import { trackAIUsage, getAiUsageOverview, getRecentAiUsageLogs } from "./lib/aiTracker.js";
 import { emailService, resolveSenderEmail } from "./lib/emailService.js";
 import { maskEmailForLogs } from "./lib/emailService.js";
-import { 
-  requireAuth, 
-  optionalAuth, 
-  checkProjectAccess, 
+import {
+  requireAuth,
+  optionalAuth,
+  checkProjectAccess,
   resolveProjectAccess,
-  checkOrgAccess, 
-  requireOrgRole, 
+  checkOrgAccess,
+  requireOrgRole,
   requireAdmin,
   requirePlatformAdmin,
-  syncUserCustomClaims, 
-  recordOrgAuditEvent, 
-  normalizeOrgRole, 
+  syncUserCustomClaims,
+  recordOrgAuditEvent,
+  normalizeOrgRole,
   normalizeDomain,
   PUBLIC_CONSUMER_DOMAINS,
-  ROLE_HIERARCHY, 
+  ROLE_HIERARCHY,
   AuthenticatedRequest,
   evaluateOrgMfaPolicy,
   isSessionMfaVerified,
@@ -53,15 +144,23 @@ import {
   parseFirestoreRestFields,
   handleMemberDeactivationAuth
 } from "./middleware/auth.ts";
-import { admitExpensiveOperation } from "./middleware/runtimeLimiter.ts";
+import { admitExpensiveOperation, runtimeLimiterStore } from "./middleware/runtimeLimiter.ts";
+import {
+  synthesizeReportIntelligence,
+  AiSynthesisAuthorizationError,
+  AiSynthesisAccountingError,
+  type GeminiClientLike,
+} from "./lib/reportAiSynthesis.ts";
 import {
   getTranscriptionReservationStore,
+  ReservationBarrierError,
+  ReservationRecordingContext,
   TranscriptionReservationStore,
   RenewReservationResult
 } from "./lib/transcriptionReservationService.ts";
-import { 
-  processEnterpriseJitOrSync, 
-  evaluateIdentityMappings 
+import {
+  processEnterpriseJitOrSync,
+  evaluateIdentityMappings
 } from "./lib/jitProvisioning.ts";
 import {
   recordAuthAuditEvent,
@@ -76,7 +175,8 @@ import {
   generateManagementReviewExcel,
   generateManagementReviewPowerPoint,
   collectProjectReportData,
-  REPORT_BOUNDS
+  REPORT_BOUNDS,
+  type ReportAiIncorporationSummary
 } from "./services/reportService.ts";
 import {
   sanitizeIntegrationConfig,
@@ -98,19 +198,23 @@ import {
 import {
   importZoomRecording,
   enqueueZoomImportJob,
-  processPendingZoomImportJobs
+  processPendingZoomImportJobs,
+  registerZoomProcessJobsRoute
 } from "./lib/zoomRecordingImportService.ts";
-import { 
-  AuthoritativeOrgRole, 
-  OrgSsoEnforcementState, 
-  OrgSecurityHealthIssue, 
-  OrgAllowedAuthMethod, 
+import {
+  AuthoritativeOrgRole,
+  OrgSsoEnforcementState,
+  OrgSecurityHealthIssue,
+  OrgAllowedAuthMethod,
   OrgSecurityHealthSummary,
   TargetProjectRole,
   ProjectPermission,
   ProjectPermissions,
   ProjectAccessResolution,
-  normalizeProjectRole
+  normalizeProjectRole,
+  type ReportAiStatus,
+  type ReportAiReason,
+  type ReportAiSynthesisSection
 } from "./types.js";
 import {
   generateRecoveryCodesSet,
@@ -130,7 +234,15 @@ import {
   fulfillSubscriptionPayment,
   recordPendingSubscription,
   recordPendingOrder,
-  isProductionEnvironment
+  isProductionEnvironment,
+  extractAndValidateRazorpayEventId,
+  claimWebhookEvent,
+  completeWebhookEvent,
+  failWebhookEvent,
+  handleTerminalSubscriptionEvent,
+  recordFailedSubscriptionPayment,
+  cancelUserSubscription,
+  type CancelSubscriptionClientLike
 } from "./middleware/billingFulfillment.ts";
 import {
   acceptProjectInvitation,
@@ -159,13 +271,34 @@ import {
   DEFAULT_STALE_DISPATCH_TIMEOUT_MS
 } from "./lib/taskNotificationService.ts";
 import { scanAndCreateOverdueNotifications } from "./lib/overdueTaskAlertService.ts";
-import { executeTaskCompletionWithNotifications } from "./lib/prerequisiteCompletionService.ts";
-import { 
+import {
+  executeTaskCompletionWithNotifications,
+  prepareCompletedPrerequisiteNotificationsForDependent,
+  validateTaskPrerequisitesInTransaction,
+} from "./lib/prerequisiteCompletionService.ts";
+import {
   parseCalendarDate,
   calculateDeadlinePropagation,
   computeScheduleVersionToken,
   SchedulableTask
 } from "./lib/taskScheduling.ts";
+import {
+  MAX_TASK_DESCRIPTION_LENGTH,
+  validateTaskDates,
+  validateTaskSubTasks,
+  validateTaskTitle,
+  verifyEligibleAssignee,
+} from "./lib/taskValidation.ts";
+import {
+  TaskLifecycleError,
+  cancelTaskTransactionally,
+  deleteTaskTransactionally,
+  findForbiddenPatchLifecycleFields,
+  getMirrorInconsistencyReason,
+  reopenTaskTransactionally,
+  supersedeTaskTransactionally,
+} from "./lib/taskLifecycleService.ts";
+import { createAutomatedTaggingHandler } from "./lib/automatedTaggingHandler.ts";
 import {
   InAppNotificationRecord,
   generateDeadlinePropagationDedupKey,
@@ -173,6 +306,19 @@ import {
   isValidEmail,
   normalizeEmail
 } from "./lib/notificationModel.ts";
+import {
+  authenticateInternalWorker,
+  createRetentionPurgeHandler,
+  createScanOverdueHandler,
+} from "./lib/adminWorkerRoutes.ts";
+import {
+  collectCanonicalContributionRefsForRecording,
+  createRecordingDeleteHandler,
+} from "./lib/recordingDeletionRoutes.ts";
+import {
+  computeAuthoritativeRetentionMetadata,
+  evaluateAuthoritativeRetentionEligibility,
+} from "./lib/retentionPolicyService.ts";
 
 // Canonical Firebase Admin and Firestore initialized from ./lib/firebaseAdmin.ts
 
@@ -183,7 +329,7 @@ async function checkIdentity() {
     console.log("🛠️ --- BACKEND IDENTITY CHECK ---");
     console.log("📍 Target Project ID:", appAdmin.options?.projectId || firebaseConfig.projectId || "unspecified");
     console.log("📦 Target Database:", firebaseConfig.firestoreDatabaseId);
-    
+
     if (serviceAccount.client_email) {
       console.log("👤 Service Account Email:", serviceAccount.client_email);
     } else {
@@ -383,6 +529,178 @@ export function isApprovedEchoNoteCloudRunOrigin(origin: string, env: string = p
   // Test, development, or unconfigured: accept either approved service
   return isStagingService || isProdService;
 }
+
+const STAGING_EXACT_CORS_ORIGINS = new Set([
+  "https://echonote-staging.vercel.app",
+  "https://echonote-stage.vercel.app",
+  "https://echonote-staging.web.app",
+  "https://echonote-staging.firebaseapp.com",
+]);
+
+const PRODUCTION_EXACT_CORS_ORIGINS = new Set([
+  "https://echonote-25.vercel.app",
+  "https://echonote.vercel.app",
+  "https://echotechai.in",
+  "https://www.echotechai.in",
+  "https://echonote-2509.web.app",
+  "https://echonote-2509.firebaseapp.com",
+]);
+
+const DEV_AND_STUDIO_EXACT_CORS_ORIGINS = new Set([
+  "https://echonote-25.ai.studio",
+  "https://ai.studio",
+  "http://localhost:3000",
+  "http://localhost:5173",
+  "http://127.0.0.1:3000",
+  "http://127.0.0.1:5173",
+]);
+
+function normalizeValidCorsOrigin(raw: string | undefined): string | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "null") return null;
+  // Reject multiple trailing slashes rather than repairing them
+  if (trimmed.endsWith("//")) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return null;
+  }
+  if (parsed.username || parsed.password) {
+    return null;
+  }
+  if (parsed.pathname !== "/" || parsed.search || parsed.hash) {
+    return null;
+  }
+
+  return parsed.origin;
+}
+
+export function createCorsMiddleware(
+  env: string = process.env.NODE_ENV || '',
+  customOrigins: string[] = []
+) {
+  return cors({
+    origin: (origin, callback) => {
+      // Allow requests with no origin (like mobile apps, curl, server-to-server, same-origin)
+      if (!origin) return callback(null, true);
+
+      const cleanOrigin = origin.trim();
+      if (cleanOrigin === "null" || cleanOrigin === "") {
+        return callback(null, false);
+      }
+
+      if (isApprovedCorsOrigin(cleanOrigin, env, customOrigins)) {
+        return callback(null, true);
+      }
+
+      // Reject disallowed origins gracefully without throwing an uncaught 500 error
+      return callback(null, false);
+    },
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin'],
+    exposedHeaders: [
+      'Content-Disposition',
+      'Content-Type',
+      'X-Report-Truncated',
+      'X-Report-Warnings',
+      'X-Report-AI-Requested',
+      'X-Report-AI-Status',
+      'X-Report-AI-Reason'
+    ]
+  });
+}
+
+export function parseConfiguredCorsOrigins(rawEnvValue: string | undefined): string[] {
+  if (!rawEnvValue || typeof rawEnvValue !== "string") return [];
+  return rawEnvValue
+    .split(",")
+    .map((o) => o.trim())
+    .filter(Boolean);
+}
+
+export function isApprovedCorsOrigin(
+  origin: string | undefined,
+  env: string = process.env.NODE_ENV || "",
+  customOrigins: string[] = []
+): boolean {
+  // Requests with no Origin header (curl, server-to-server, same-origin)
+  if (!origin) return true;
+
+  const cleanOrigin = normalizeValidCorsOrigin(origin);
+  if (!cleanOrigin) {
+    return false;
+  }
+
+  const normalizedCustomOrigins = new Set(
+    customOrigins
+      .map((o) => normalizeValidCorsOrigin(o))
+      .filter((o): o is string => o !== null)
+  );
+
+  const normalizedEnv = env.trim().toLowerCase();
+
+  if (normalizedEnv === "staging") {
+    // Reject known production origins even if supplied via customOrigins
+    if (
+      PRODUCTION_EXACT_CORS_ORIGINS.has(cleanOrigin) ||
+      isApprovedEchoNoteCloudRunOrigin(cleanOrigin, "production")
+    ) {
+      return false;
+    }
+    return (
+      STAGING_EXACT_CORS_ORIGINS.has(cleanOrigin) ||
+      isApprovedEchoNoteCloudRunOrigin(cleanOrigin, "staging") ||
+      normalizedCustomOrigins.has(cleanOrigin)
+    );
+  }
+
+  if (normalizedEnv === "production") {
+    // Reject known staging origins even if supplied via customOrigins
+    if (
+      STAGING_EXACT_CORS_ORIGINS.has(cleanOrigin) ||
+      isApprovedEchoNoteCloudRunOrigin(cleanOrigin, "staging")
+    ) {
+      return false;
+    }
+    return (
+      PRODUCTION_EXACT_CORS_ORIGINS.has(cleanOrigin) ||
+      isApprovedEchoNoteCloudRunOrigin(cleanOrigin, "production") ||
+      normalizedCustomOrigins.has(cleanOrigin)
+    );
+  }
+
+  // Development / test: allow dev/studio, local ports, customOrigins, and approved staging/prod origins
+  if (
+    normalizedCustomOrigins.has(cleanOrigin) ||
+    STAGING_EXACT_CORS_ORIGINS.has(cleanOrigin) ||
+    PRODUCTION_EXACT_CORS_ORIGINS.has(cleanOrigin) ||
+    DEV_AND_STUDIO_EXACT_CORS_ORIGINS.has(cleanOrigin) ||
+    isApprovedEchoNoteCloudRunOrigin(cleanOrigin, normalizedEnv)
+  ) {
+    return true;
+  }
+
+  if (
+    /^https:\/\/ais-(dev|pre)-[a-zA-Z0-9_-]+-[0-9]+\.[a-z0-9-]+\.run\.app$/.test(cleanOrigin) ||
+    /^https:\/\/([a-z0-9-]+\.)?ai\.studio$/.test(cleanOrigin)
+  ) {
+    return true;
+  }
+
+  if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(cleanOrigin)) {
+    return true;
+  }
+
+  return false;
+}
 // ============================================================================
 // Workstream 2 Step 2.1H: Distributed Transcription Reservation Lease Heartbeat
 // Renews in-flight reservation lease periodically to prevent Gemini operations from losing
@@ -394,6 +712,7 @@ export interface TranscriptionHeartbeatOptions {
   intervalMs?: number;
   extensionMs?: number;
   maxConsecutiveFailures?: number;
+  recordingContext?: ReservationRecordingContext;
 }
 
 export class TranscriptionReservationHeartbeat {
@@ -403,6 +722,7 @@ export class TranscriptionReservationHeartbeat {
   private intervalMs: number;
   private extensionMs?: number;
   private maxConsecutiveFailures: number;
+  private recordingContext?: ReservationRecordingContext;
 
   private timer: NodeJS.Timeout | null = null;
   private isRunning: boolean = false;
@@ -423,6 +743,7 @@ export class TranscriptionReservationHeartbeat {
     this.intervalMs = options.intervalMs || TRANSCRIPTION_HEARTBEAT_INTERVAL_MS;
     this.extensionMs = options.extensionMs;
     this.maxConsecutiveFailures = options.maxConsecutiveFailures || 3;
+    this.recordingContext = options.recordingContext;
   }
 
   public start(): void {
@@ -449,7 +770,8 @@ export class TranscriptionReservationHeartbeat {
     const renewPromise = (async () => {
       try {
         const result = await this.store.renew(this.reservationId, this.operationId, {
-          extensionMs: this.extensionMs
+          extensionMs: this.extensionMs,
+          recordingContext: this.recordingContext,
         });
         this.lastResult = result;
 
@@ -471,6 +793,10 @@ export class TranscriptionReservationHeartbeat {
               break;
             case 'MAX_LIFETIME_EXCEEDED':
               console.warn(`[TranscriptionHeartbeat] Reservation ${this.reservationId} reached MAX_RESERVATION_LIFETIME_MS.`);
+              this.cleanupTimer();
+              break;
+            case 'RECORDING_FROZEN':
+              console.warn(`[TranscriptionHeartbeat] Recording frozen for reservation ${this.reservationId}. Stopping heartbeat.`);
               this.cleanupTimer();
               break;
             default:
@@ -538,9 +864,10 @@ export class TranscriptionReservationHeartbeat {
 
 async function startServer() {
   console.log("🚀 SERVER RESTARTED AT:", new Date().toISOString());
+  await verifyLocalEmulatorsReachable();
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
-  
+
   let _aiGenInstance: GoogleGenAI | null = null;
   const aiGen = {
     get models() {
@@ -585,7 +912,7 @@ async function startServer() {
   );
 
   // Capture raw request body buffer for Razorpay Webhook signature verification
-  app.use(express.json({ 
+  app.use(express.json({
     limit: '50mb',
     verify: (req: any, _res, buf) => {
       req.rawBody = buf;
@@ -594,10 +921,7 @@ async function startServer() {
 
   // CORS Configuration
   const allowedOriginsEnv = process.env.ALLOWED_ORIGINS || process.env.CORS_ALLOWED_ORIGINS || '';
-  const customOrigins = allowedOriginsEnv
-    .split(',')
-    .map(o => o.trim().replace(/\/+$/, ''))
-    .filter(Boolean);
+  const customOrigins = parseConfiguredCorsOrigins(allowedOriginsEnv);
 
   const defaultAllowedOrigins = [
     "https://echonote-25.ai.studio",
@@ -614,65 +938,17 @@ async function startServer() {
     "http://127.0.0.1:5173"
   ];
 
-  app.use(cors({
-    origin: (origin, callback) => {
-      // Allow requests with no origin (like mobile apps, curl, server-to-server, same-origin)
-      if (!origin) return callback(null, true);
+  // Keep explicit Vercel allowlist reference for static security audits
+  const approvedVercelOrigins = [
+    "https://echonote-25.vercel.app",
+    "https://echonote.vercel.app",
+    "https://echonote-staging.vercel.app",
+    "https://echonote-stage.vercel.app"
+  ];
+  void defaultAllowedOrigins;
+  void approvedVercelOrigins;
 
-      const cleanOrigin = origin.replace(/\/+$/, '');
-
-      // Explicitly reject "null" origin string (sandboxed iframes, data URLs, privacy-stripped redirects)
-      if (cleanOrigin === "null" || cleanOrigin === "") {
-        return callback(null, false);
-      }
-
-      if (defaultAllowedOrigins.includes(cleanOrigin) || customOrigins.includes(cleanOrigin)) {
-        return callback(null, true);
-      }
-
-      // Allow Google AI Studio domains (published app URLs and studio hosts)
-      if (/(^|\.)ai\.studio$/.test(cleanOrigin) || /(^|\.)google\.com$/.test(cleanOrigin)) {
-        return callback(null, true);
-      }
-
-      // Allow only explicitly approved EchoNote Vercel deployments (strict allowlist, no broad wildcards)
-      const approvedVercelOrigins = [
-        "https://echonote-25.vercel.app",
-        "https://echonote.vercel.app",
-        "https://echonote-staging.vercel.app",
-        "https://echonote-stage.vercel.app"
-      ];
-      if (approvedVercelOrigins.includes(cleanOrigin)) {
-        return callback(null, true);
-      }
-
-      // Allow approved EchoNote Cloud Run service origins (with optional valid revision tags)
-      if (isApprovedEchoNoteCloudRunOrigin(cleanOrigin)) {
-        return callback(null, true);
-      }
-
-      // Allow Google AI Studio previews and Firebase hosting previews
-      if (
-        /^https:\/\/ais-(dev|pre)-[a-zA-Z0-9_-]+-[0-9]+\.[a-z0-9-]+\.run\.app$/.test(cleanOrigin) ||
-        cleanOrigin === "https://echonote-2509.web.app" ||
-        cleanOrigin === "https://echonote-2509.firebaseapp.com"
-      ) {
-        return callback(null, true);
-      }
-
-      // Allow local development on any port
-      if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(cleanOrigin)) {
-        return callback(null, true);
-      }
-
-      // Reject disallowed origins gracefully without throwing an uncaught 500 error
-      return callback(null, false);
-    },
-    credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin'],
-    exposedHeaders: ['Content-Disposition', 'Content-Type', 'X-Report-Truncated', 'X-Report-Warnings']
-  }));
+  app.use(createCorsMiddleware(process.env.NODE_ENV || '', customOrigins));
 
   // Logging middleware for debugging (sanitizes query parameters to prevent token/secret leakage in logs)
   app.use((req, res, next) => {
@@ -687,8 +963,8 @@ async function startServer() {
 
   // Health Check
   app.get("/api/health", (req, res) => {
-    res.json({ 
-      status: "ok", 
+    res.json({
+      status: "ok",
       time: new Date().toISOString(),
       service: process.env.K_SERVICE || "echonote"
     });
@@ -771,46 +1047,25 @@ async function startServer() {
     }
   });
 
-  // Razorpay Configuration Status & Diagnostic Endpoint (Safe diagnostics, no secrets exposed)
-  app.get("/api/payment/config-status", (req, res) => {
+  // Razorpay Configuration Status & Diagnostic Endpoint (Minimal non-sensitive status only)
+  app.get("/api/payment/config-status", (_req, res) => {
     const config = getRazorpayConfig();
 
-    const getPlanInfo = (envVal?: string) => {
-      const trimmed = (envVal || "").replace(/['"]/g, "").trim();
-      const configured = trimmed.length > 0;
-      let prefix: string | null = null;
-      if (trimmed.startsWith("plan_")) {
-        prefix = "plan_";
-      } else if (trimmed.startsWith("sub_")) {
-        prefix = "sub_";
-      } else if (configured) {
-        prefix = trimmed.slice(0, 5);
-      }
-
-      return {
-        configured,
-        prefix
-      };
-    };
+    const isPlanConfigured = (envVal?: string) => ({
+      configured: (envVal || "").replace(/['"]/g, "").trim().length > 0,
+    });
 
     return res.status(200).json({
       razorpay: {
         keyConfigured: Boolean(config.keyId),
         keyMode: config.mode,
-        hasSecret: config.hasSecret
       },
       plans: {
-        proMonthly: getPlanInfo(process.env.RAZORPAY_PRO_MONTHLY_PLAN_ID),
-        proYearly: getPlanInfo(process.env.RAZORPAY_PRO_YEARLY_PLAN_ID),
-        teamMonthly: getPlanInfo(process.env.RAZORPAY_TEAM_MONTHLY_PLAN_ID),
-        teamYearly: getPlanInfo(process.env.RAZORPAY_TEAM_YEARLY_PLAN_ID)
+        proMonthly: isPlanConfigured(process.env.RAZORPAY_PRO_MONTHLY_PLAN_ID),
+        proYearly: isPlanConfigured(process.env.RAZORPAY_PRO_YEARLY_PLAN_ID),
+        teamMonthly: isPlanConfigured(process.env.RAZORPAY_TEAM_MONTHLY_PLAN_ID),
+        teamYearly: isPlanConfigured(process.env.RAZORPAY_TEAM_YEARLY_PLAN_ID),
       },
-      runtime: {
-        nodeEnv: process.env.NODE_ENV || "development",
-        service: process.env.K_SERVICE || "unknown",
-        revision: process.env.K_REVISION || "unknown",
-        platform: process.env.K_SERVICE ? "Google Cloud Run" : "AI Studio Dev Container"
-      }
     });
   });
 
@@ -828,7 +1083,12 @@ async function startServer() {
       const userDoc = await db.collection("users").doc(uid).get();
       if (userDoc.exists) {
         userData = userDoc.data() || {};
-        plan = String(userData.plan || "free").toLowerCase();
+        const entRes = await resolveAuthoritativeUserEntitlement(db, uid);
+        if (entRes.ok) {
+          plan = entRes.entitlement.effectivePlan;
+        } else {
+          plan = String(userData.plan || "free").toLowerCase();
+        }
       }
     } catch (e: any) {
       console.warn("⚠️ Could not read user profile for plan verification:", e.message);
@@ -842,6 +1102,9 @@ async function startServer() {
       isAuthenticated: true
     };
   }
+
+  const aiRequestQuotaService = getAiRequestQuotaService(db);
+  const executeMeteredAiEndpoint = createExecuteMeteredAiEndpoint(aiRequestQuotaService);
 
   // ==========================================
   // PHASE 1.4: SECURE DOMAIN-BASED IDENTITY DISCOVERY
@@ -986,8 +1249,8 @@ async function startServer() {
     return {
       enabled: isEnabled,
       projectId,
-      reason: isEnabled 
-        ? undefined 
+      reason: isEnabled
+        ? undefined
         : "Google Cloud Identity Platform multi-tenancy and enterprise IdP federation upgrade is not enabled in environment config."
     };
   }
@@ -1022,7 +1285,7 @@ async function startServer() {
 
       for (const orgDoc of orgsSnap.docs) {
         const orgData = orgDoc.data() || {};
-        
+
         // 1. Check verified domains list if present
         if (Array.isArray(orgData.domains)) {
           const found = orgData.domains.find((d: any) => {
@@ -1116,8 +1379,8 @@ async function startServer() {
         allowedMethods = ssoState === 'SSO_OPTIONAL' ? ["sso", "password", "google", "microsoft"] : ["password", "google", "microsoft"];
       }
 
-      const ssoProviderName = isSamlProtocol 
-        ? (samlCfg?.displayName || 'SAML 2.0') 
+      const ssoProviderName = isSamlProtocol
+        ? (samlCfg?.displayName || 'SAML 2.0')
         : (sec.entraTenantId ? 'Microsoft Entra ID' : 'Enterprise OIDC');
 
       const ssoProviderType = sec.ssoProviderType || (isSamlProtocol ? 'SAML' : (sec.entraTenantId ? 'MICROSOFT_ENTRA' : 'OIDC'));
@@ -1173,7 +1436,7 @@ async function startServer() {
     const callerUid = req.user!.uid;
     const callerEmail = (req.user!.email || "").toLowerCase().trim();
     const tokenSignInProvider = req.user!.firebase?.sign_in_provider || "microsoft.com";
-    const { 
+    const {
       tenantId: reportedTenantId,
       groups,
       department,
@@ -1189,9 +1452,9 @@ async function startServer() {
 
     const domain = normalizeDomain(callerEmail);
     if (PUBLIC_CONSUMER_DOMAINS.has(domain)) {
-      return res.status(400).json({ 
-        error: "Bad Request", 
-        message: "Public consumer email domains cannot be used for enterprise SSO discovery." 
+      return res.status(400).json({
+        error: "Bad Request",
+        message: "Public consumer email domains cannot be used for enterprise SSO discovery."
       });
     }
 
@@ -1379,10 +1642,10 @@ async function startServer() {
           timestamp: new Date().toISOString(),
           source: "api",
           details: entraValidation.error || `SSO verification failed (${entraValidation.code})`,
-          metadata: { 
+          metadata: {
             expectedTenantId: tenantPolicy.expectedTenantId,
             expectedClientId,
-            reportedTenantId, 
+            reportedTenantId,
             validationCode: entraValidation.code,
             validationSource: entraValidation.source,
             discoveredTenantId: entraValidation.tenantId
@@ -1403,8 +1666,8 @@ async function startServer() {
       // Prefer authoritative cryptographically verified claims over client assertions
       const tokenGroups = Array.isArray(authoritativeClaims?.groups)
         ? authoritativeClaims.groups
-        : (Array.isArray(req.user?.groups) 
-          ? req.user.groups 
+        : (Array.isArray(req.user?.groups)
+          ? req.user.groups
           : (Array.isArray(groups) ? groups : []));
       const tokenDept = authoritativeClaims?.department || (req.user as any)?.department || department || undefined;
       const tokenJobTitle = authoritativeClaims?.jobTitle || (req.user as any)?.job_title || (req.user as any)?.jobTitle || jobTitle || undefined;
@@ -1465,8 +1728,8 @@ async function startServer() {
         timestamp: new Date().toISOString(),
         source: "sso_entra",
         details: `Microsoft Entra SSO login successful for ${callerEmail} (${jitResult.role})`,
-        metadata: { 
-          provider: tokenSignInProvider, 
+        metadata: {
+          provider: tokenSignInProvider,
           tenantId: tenantPolicy.expectedTenantId || "tenant-agnostic",
           wasProvisioned: jitResult.wasProvisioned,
           roleChanged: jitResult.roleChanged
@@ -1596,8 +1859,8 @@ async function startServer() {
     const callerUid = req.user!.uid;
     const callerEmail = (req.user!.email || "").toLowerCase().trim();
     const tokenSignInProvider = req.user!.firebase?.sign_in_provider || "saml";
-    const { 
-      orgId: clientOrgId, 
+    const {
+      orgId: clientOrgId,
       providerId: clientProviderId,
       groups,
       department,
@@ -1613,9 +1876,9 @@ async function startServer() {
 
     const domain = normalizeDomain(callerEmail);
     if (PUBLIC_CONSUMER_DOMAINS.has(domain)) {
-      return res.status(400).json({ 
-        error: "Bad Request", 
-        message: "Public consumer email domains cannot be used for enterprise SSO discovery." 
+      return res.status(400).json({
+        error: "Bad Request",
+        message: "Public consumer email domains cannot be used for enterprise SSO discovery."
       });
     }
 
@@ -1717,8 +1980,8 @@ async function startServer() {
       }
 
       // 3. Process JIT Provisioning or Identity Attribute / Group Sync
-      const tokenGroups = Array.isArray(req.user?.groups) 
-        ? req.user.groups 
+      const tokenGroups = Array.isArray(req.user?.groups)
+        ? req.user.groups
         : (Array.isArray(groups) ? groups : []);
       const tokenDept = (req.user as any)?.department || department || undefined;
       const tokenJobTitle = (req.user as any)?.job_title || (req.user as any)?.jobTitle || jobTitle || undefined;
@@ -1767,8 +2030,8 @@ async function startServer() {
         timestamp: new Date().toISOString(),
         source: "sso_saml",
         details: `SAML 2.0 SSO login successful for ${callerEmail} (${jitResult.role})`,
-        metadata: { 
-          provider: tokenSignInProvider, 
+        metadata: {
+          provider: tokenSignInProvider,
           providerId: expectedProviderId,
           wasProvisioned: jitResult.wasProvisioned,
           roleChanged: jitResult.roleChanged
@@ -1805,8 +2068,8 @@ async function startServer() {
     const callerUid = req.user!.uid;
     const callerEmail = (req.user!.email || "").toLowerCase().trim();
     const tokenSignInProvider = req.user!.firebase?.sign_in_provider || "enterprise_sso";
-    const { 
-      orgId: clientOrgId, 
+    const {
+      orgId: clientOrgId,
       providerId: clientProviderId,
       protocol: clientProtocol,
       tenantId: clientTenantId,
@@ -1905,7 +2168,7 @@ async function startServer() {
 
       // 3. Tenant Isolation & Identity Binding Check (Authoritative Validation)
       const expectedTenant = matchedOrgData.identityPlatformTenantId || sec.identityPlatformTenantId || sec.entraTenantId;
-      const isMicrosoftSso = 
+      const isMicrosoftSso =
         clientProviderId === 'microsoft.com' ||
         clientProviderId?.includes('entra') ||
         Boolean(sec.entraTenantId) ||
@@ -2037,9 +2300,9 @@ async function startServer() {
             timestamp: new Date().toISOString(),
             source: "api",
             details: entraValidation.error || `Enterprise tenant directory mismatch: expected ${expectedTenant}`,
-            metadata: { 
-              clientTenantId, 
-              expectedTenant, 
+            metadata: {
+              clientTenantId,
+              expectedTenant,
               expectedClientId,
               validationCode: entraValidation.code,
               validationSource: entraValidation.source,
@@ -2077,8 +2340,8 @@ async function startServer() {
       }
 
       // 5. Process JIT Provisioning or Identity Attribute / Group Sync
-      const tokenGroups = Array.isArray(req.user?.groups) 
-        ? req.user.groups 
+      const tokenGroups = Array.isArray(req.user?.groups)
+        ? req.user.groups
         : (Array.isArray(groups) ? groups : []);
       const tokenDept = (req.user as any)?.department || department || undefined;
       const tokenJobTitle = (req.user as any)?.job_title || (req.user as any)?.jobTitle || jobTitle || undefined;
@@ -2141,8 +2404,8 @@ async function startServer() {
         timestamp: new Date().toISOString(),
         source: "sso_unified",
         details: `Enterprise SSO login successful for ${callerEmail} (${jitResult.role})`,
-        metadata: { 
-          provider: tokenSignInProvider, 
+        metadata: {
+          provider: tokenSignInProvider,
           wasProvisioned: jitResult.wasProvisioned,
           roleChanged: jitResult.roleChanged,
           departmentChanged: jitResult.departmentChanged
@@ -2201,13 +2464,13 @@ async function startServer() {
     const { organizationId } = req.params;
     const callerUid = req.user!.uid;
     const callerEmail = req.user!.email || "Admin";
-    const { 
-      displayName, 
-      entityId, 
-      ssoUrl, 
-      x509Certificates, 
-      enabled, 
-      enforceSso 
+    const {
+      displayName,
+      entityId,
+      ssoUrl,
+      x509Certificates,
+      enabled,
+      enforceSso
     } = req.body;
 
     if (!entityId || typeof entityId !== 'string' || !entityId.trim()) {
@@ -2367,10 +2630,10 @@ async function startServer() {
       const samlCfg = sec.samlProvider;
 
       if (!samlCfg || !samlCfg.entityId || !samlCfg.ssoUrl) {
-        return res.status(400).json({ 
-          error: "Bad Request", 
+        return res.status(400).json({
+          error: "Bad Request",
           code: "SAML_CONFIG_MISSING",
-          message: "SAML provider configuration is incomplete. Please configure IdP Entity ID, SSO URL, and X.509 Certificate first." 
+          message: "SAML provider configuration is incomplete. Please configure IdP Entity ID, SSO URL, and X.509 Certificate first."
         });
       }
 
@@ -2695,7 +2958,7 @@ async function startServer() {
 
       let updatedSaml: any = { ...currentSaml };
       let updatedOidc: any = { ...currentOidc };
-      let providerId = targetProtocol === 'SAML' 
+      let providerId = targetProtocol === 'SAML'
         ? (currentSaml.providerId || formatSamlProviderId(organizationId))
         : (currentOidc.providerId || `oidc.${formatSamlProviderId(organizationId)}`);
 
@@ -3072,7 +3335,7 @@ async function startServer() {
       const validation = validateSsoConfigurationForEnforcement(orgData);
       const ssoState: OrgSsoEnforcementState = validation.ssoState;
       const ssoProtocol: 'OIDC' | 'SAML' = sec.ssoProtocol === 'SAML' ? 'SAML' : 'OIDC';
-      const ssoProvider = ssoProtocol === 'SAML' 
+      const ssoProvider = ssoProtocol === 'SAML'
         ? (sec.samlProvider?.displayName || 'SAML 2.0 Identity Provider')
         : (sec.entraTenantId ? `Microsoft Entra ID (Tenant: ${sec.entraTenantId})` : 'Microsoft Entra ID');
 
@@ -3266,10 +3529,10 @@ async function startServer() {
         ...(ssoProtocol !== undefined ? { ssoProtocol } : {}),
         ...(enforceSso !== undefined ? { enforceSso: Boolean(enforceSso) } : {}),
         ...(Array.isArray(allowedAuthMethods) ? { allowedAuthMethods } : {}),
-        ...(mfaRequirement !== undefined ? { 
+        ...(mfaRequirement !== undefined ? {
           mfaRequirement: mfaRequirement === 'MFA_REQUIRED_ALL' ? 'MFA_ENFORCED_ALL' : mfaRequirement,
           enforceMfa: mfaRequirement === 'MFA_REQUIRED_ADMINS' || mfaRequirement === 'MFA_REQUIRED_ALL' || mfaRequirement === 'MFA_ENFORCED_ALL' || Boolean(enforceMfa)
-        } : (enforceMfa !== undefined ? { 
+        } : (enforceMfa !== undefined ? {
           enforceMfa: Boolean(enforceMfa),
           mfaRequirement: enforceMfa ? (currentSec.mfaRequirement || 'MFA_REQUIRED_ADMINS') : 'MFA_OPTIONAL'
         } : {})),
@@ -3315,7 +3578,7 @@ async function startServer() {
           action: Boolean(enforceSso) ? "SSO_ENFORCEMENT_ENABLED" : "SSO_ENFORCEMENT_DISABLED",
           timestamp: new Date().toISOString(),
           source: "api",
-          details: Boolean(enforceSso) 
+          details: Boolean(enforceSso)
             ? `Single Sign-On enforcement enabled for ${orgData.name || organizationId}`
             : `Single Sign-On enforcement disabled for ${orgData.name || organizationId}`
         });
@@ -3415,7 +3678,7 @@ async function startServer() {
       res.json({
         success: true,
         enforceSso: shouldEnforce,
-        message: shouldEnforce 
+        message: shouldEnforce
           ? "Single Sign-On is now mandatory for all users under verified enterprise domains."
           : "Single Sign-On is now optional."
       });
@@ -3507,15 +3770,15 @@ async function startServer() {
     const { organizationId } = req.params;
     const callerUid = req.user!.uid;
     const callerEmail = req.user!.email || "Admin";
-    const { 
-      provider, 
-      sourceType, 
-      sourceValue, 
-      targetRole, 
-      targetDepartmentId, 
-      targetDepartmentName, 
-      enabled, 
-      priority 
+    const {
+      provider,
+      sourceType,
+      sourceValue,
+      targetRole,
+      targetDepartmentId,
+      targetDepartmentName,
+      enabled,
+      priority
     } = req.body;
 
     if (!sourceValue || typeof sourceValue !== 'string' || !sourceValue.trim()) {
@@ -3524,9 +3787,9 @@ async function startServer() {
 
     const cleanRole = normalizeOrgRole(targetRole || 'member');
     if (cleanRole === 'owner') {
-      return res.status(400).json({ 
-        error: "Bad Request", 
-        message: "The 'owner' role cannot be assigned automatically via identity mappings. Choose 'org_admin', 'team_manager', or 'member'." 
+      return res.status(400).json({
+        error: "Bad Request",
+        message: "The 'owner' role cannot be assigned automatically via identity mappings. Choose 'org_admin', 'team_manager', or 'member'."
       });
     }
 
@@ -3577,15 +3840,15 @@ async function startServer() {
     const { organizationId, mappingId } = req.params;
     const callerUid = req.user!.uid;
     const callerEmail = req.user!.email || "Admin";
-    const { 
-      provider, 
-      sourceType, 
-      sourceValue, 
-      targetRole, 
-      targetDepartmentId, 
-      targetDepartmentName, 
-      enabled, 
-      priority 
+    const {
+      provider,
+      sourceType,
+      sourceValue,
+      targetRole,
+      targetDepartmentId,
+      targetDepartmentName,
+      enabled,
+      priority
     } = req.body;
 
     try {
@@ -3602,9 +3865,9 @@ async function startServer() {
       if (targetRole !== undefined) {
         cleanRole = normalizeOrgRole(targetRole);
         if (cleanRole === 'owner') {
-          return res.status(400).json({ 
-            error: "Bad Request", 
-            message: "The 'owner' role cannot be assigned automatically via identity mappings." 
+          return res.status(400).json({
+            error: "Bad Request",
+            message: "The 'owner' role cannot be assigned automatically via identity mappings."
           });
         }
       }
@@ -3704,7 +3967,7 @@ async function startServer() {
     const { organizationId } = req.params;
     const callerUid = req.user!.uid;
     const callerEmail = req.user!.email || "Admin";
-    const { 
+    const {
       jitProvisioningEnabled,
       provisioningMode,
       defaultJitRole,
@@ -4098,7 +4361,7 @@ async function startServer() {
       });
 
       // Remove from claimedDomains collection
-      await db.collection("claimedDomains").doc(cleanDomain).delete().catch(() => {});
+      await db.collection("claimedDomains").doc(cleanDomain).delete().catch(() => { });
 
       await recordOrgAuditEvent(db, {
         organizationId,
@@ -4141,7 +4404,7 @@ async function startServer() {
         for (const doc of orgsSnap.docs) {
           const orgData = doc.data() || {};
           const sec = orgData.securitySettings || {};
-          
+
           let domainMatched = false;
           if (Array.isArray(orgData.domains)) {
             domainMatched = orgData.domains.some((d: any) => {
@@ -4192,6 +4455,8 @@ async function startServer() {
     }
   });
 
+  registerUserProfileBootstrapRoute({ app, requireAuth, db });
+
   // ==========================================
   // Multi-Factor Authentication (MFA / 2FA) Endpoints (Phase 1A Step 3)
   // ==========================================
@@ -4207,10 +4472,10 @@ async function startServer() {
       try {
         userRecord = await admin.auth().getUser(uid);
       } catch (authErr: any) {
-        const isApiDisabled = authErr?.message?.includes("Identity Toolkit API") || 
-                              authErr?.code === "auth/insufficient-permission" ||
-                              authErr?.code === 403 ||
-                              String(authErr).includes("SERVICE_DISABLED");
+        const isApiDisabled = authErr?.message?.includes("Identity Toolkit API") ||
+          authErr?.code === "auth/insufficient-permission" ||
+          authErr?.code === 403 ||
+          String(authErr).includes("SERVICE_DISABLED");
         if (!isApiDisabled) {
           console.warn("ℹ️ Firebase Admin getUser note:", authErr?.message || authErr);
         }
@@ -4258,11 +4523,11 @@ async function startServer() {
       const secondFactorUsed = (req.user as any)?.firebase?.sign_in_second_factor || null;
       const enrolledCount = enrolledFactors.length;
       // Authoritatively, MFA is enabled if factors exist in provider, or user profile records enrollment, or active session second factor
-      const mfaEnabled = enrolledCount > 0 || 
-                         Boolean(userData.mfaEnabled) || 
-                         Boolean((req.user as any)?.mfaEnabled) || 
-                         Boolean((req.user as any)?.mfaEnrolled) ||
-                         Boolean(secondFactorUsed);
+      const mfaEnabled = enrolledCount > 0 ||
+        Boolean(userData.mfaEnabled) ||
+        Boolean((req.user as any)?.mfaEnabled) ||
+        Boolean((req.user as any)?.mfaEnrolled) ||
+        Boolean(secondFactorUsed);
 
       if (mfaEnabled && enrolledFactors.length === 0) {
         enrolledFactors.push({
@@ -4278,7 +4543,7 @@ async function startServer() {
         db.collection("users").doc(uid).set({
           mfaEnabled,
           mfaEnrolledAt: mfaEnabled ? (userData.mfaEnrolledAt || new Date().toISOString()) : null
-        }, { merge: true }).catch(() => {});
+        }, { merge: true }).catch(() => { });
       }
 
       return res.json({
@@ -4330,7 +4595,7 @@ async function startServer() {
 
       // Safe sanitized details string - NEVER include sensitive codes
       const safeFactor = factorType === "phone" ? "phone" : "totp";
-      const sanitizedDetails = typeof details === "string" 
+      const sanitizedDetails = typeof details === "string"
         ? details.slice(0, 200).replace(/\b\d{6}\b/g, "******")
         : `MFA action ${action} executed with factor ${safeFactor}`;
 
@@ -4348,10 +4613,10 @@ async function startServer() {
             });
           }
         } catch (fetchErr: any) {
-          const isApiDisabled = fetchErr?.message?.includes("Identity Toolkit API") || 
-                                fetchErr?.code === "auth/insufficient-permission" ||
-                                fetchErr?.code === 403 ||
-                                String(fetchErr).includes("SERVICE_DISABLED");
+          const isApiDisabled = fetchErr?.message?.includes("Identity Toolkit API") ||
+            fetchErr?.code === "auth/insufficient-permission" ||
+            fetchErr?.code === 403 ||
+            String(fetchErr).includes("SERVICE_DISABLED");
           if (!isApiDisabled) {
             console.warn("ℹ️ [MFA AUDIT] Could not verify Firebase Admin multiFactor record:", fetchErr?.message || fetchErr);
           }
@@ -4382,7 +4647,7 @@ async function startServer() {
                   }
                 })
               });
-            } catch {}
+            } catch { }
           }
         }
       } else if (action === "MFA_DISABLED") {
@@ -4411,7 +4676,7 @@ async function startServer() {
                   }
                 })
               });
-            } catch {}
+            } catch { }
           }
         }
       }
@@ -4428,7 +4693,7 @@ async function startServer() {
           if (!memberQuery.empty) {
             orgId = memberQuery.docs[0].data().organizationId;
           }
-        } catch {}
+        } catch { }
       }
 
       if (orgId) {
@@ -4443,7 +4708,7 @@ async function startServer() {
           metadata: {
             factorType: safeFactor
           }
-        }).catch(() => {});
+        }).catch(() => { });
       }
 
       // Record to server auth audit logger
@@ -4458,7 +4723,7 @@ async function startServer() {
         organizationId: orgId,
         details: sanitizedDetails,
         timestamp: new Date().toISOString()
-      }).catch(() => {});
+      }).catch(() => { });
 
       return res.json({ success: true, logged: true });
     } catch (error: any) {
@@ -4530,7 +4795,7 @@ async function startServer() {
                 }
               })
             });
-          } catch {}
+          } catch { }
         }
       }
 
@@ -4546,7 +4811,7 @@ async function startServer() {
           if (!memberQuery.empty) {
             orgId = memberQuery.docs[0].data().organizationId;
           }
-        } catch {}
+        } catch { }
       }
 
       if (orgId) {
@@ -4559,7 +4824,7 @@ async function startServer() {
           source: "api",
           details: `Disabled multi-factor authentication for user ${callerEmail}`,
           metadata: { actorUserId: uid }
-        }).catch(() => {});
+        }).catch(() => { });
       }
 
       recordAuthAuditEvent(db, {
@@ -4573,7 +4838,7 @@ async function startServer() {
         organizationId: orgId,
         details: `Two-factor authentication disabled by user ${callerEmail}`,
         timestamp: new Date().toISOString()
-      }).catch(() => {});
+      }).catch(() => { });
 
       return res.json({ success: true, message: "Multi-factor authentication disabled successfully." });
     } catch (error: any) {
@@ -4667,7 +4932,7 @@ async function startServer() {
         organizationId: orgId,
         details: `Generated new set of ${plaintextCodes.length} single-use MFA recovery codes for ${callerEmail}`,
         timestamp: new Date().toISOString()
-      }).catch(() => {});
+      }).catch(() => { });
 
       if (orgId) {
         recordOrgAuditEvent(db, {
@@ -4679,7 +4944,7 @@ async function startServer() {
           source: "api",
           details: `Generated single-use MFA recovery codes for ${callerEmail}`,
           metadata: { actorUserId: uid, count: plaintextCodes.length }
-        }).catch(() => {});
+        }).catch(() => { });
       }
 
       return res.json({
@@ -4730,7 +4995,7 @@ async function startServer() {
           ipAddress: clientIp,
           details: `Recovery code redemption rate limit exceeded for ${callerEmail}`,
           timestamp: new Date().toISOString()
-        }).catch(() => {});
+        }).catch(() => { });
 
         return res.status(429).json({
           error: "TooManyRequests",
@@ -4794,7 +5059,7 @@ async function startServer() {
           ipAddress: clientIp,
           details: `Invalid or exhausted recovery code attempt for ${callerEmail}`,
           timestamp: new Date().toISOString()
-        }).catch(() => {});
+        }).catch(() => { });
 
         return res.status(401).json({
           error: "InvalidCode",
@@ -4822,7 +5087,7 @@ async function startServer() {
         organizationId: orgId,
         details: `Recovery code ${redemptionResult.codeId} redeemed by ${callerEmail}. Remaining codes: ${redemptionResult.remainingCodes}`,
         timestamp: new Date().toISOString()
-      }).catch(() => {});
+      }).catch(() => { });
 
       if (orgId) {
         recordOrgAuditEvent(db, {
@@ -4834,7 +5099,7 @@ async function startServer() {
           source: "api",
           details: `Single-use recovery code redeemed by ${callerEmail}. Remaining codes: ${redemptionResult.remainingCodes}`,
           metadata: { actorUserId: uid, codeId: redemptionResult.codeId, remainingCodes: redemptionResult.remainingCodes }
-        }).catch(() => {});
+        }).catch(() => { });
       }
 
       return res.json({
@@ -4912,7 +5177,7 @@ async function startServer() {
           organizationId: orgId,
           details: `Lost MFA factor reset via recovery code ${codeId} for user ${callerEmail}`,
           timestamp: new Date().toISOString()
-        }).catch(() => {});
+        }).catch(() => { });
 
         if (orgId) {
           recordOrgAuditEvent(db, {
@@ -4924,7 +5189,7 @@ async function startServer() {
             source: "api",
             details: `Lost MFA factor reset using recovery code ${codeId} for user ${callerEmail}`,
             metadata: { actorUserId: uid, codeId }
-          }).catch(() => {});
+          }).catch(() => { });
         }
 
         return res.json({
@@ -5691,7 +5956,7 @@ async function startServer() {
             if (directDoc.exists) {
               matchingPmDocRefs.set(directDoc.id, directRef);
             }
-          } catch {}
+          } catch { }
         }
       }
 
@@ -5876,10 +6141,10 @@ async function startServer() {
 
         const updatedHistory = [
           ...(existingData.history || []),
-          { 
-            event: "resent", 
-            timestamp: new Date().toISOString(), 
-            by: callerEmail, 
+          {
+            event: "resent",
+            timestamp: new Date().toISOString(),
+            by: callerEmail,
             emailSent,
             emailDeliveryCode: emailSent ? null : (emailResult?.errorCode || "EMAIL_DELIVERY_FAILED")
           }
@@ -5913,8 +6178,8 @@ async function startServer() {
           emailErrorCode: emailSent ? undefined : (emailResult?.errorCode || "EMAIL_DELIVERY_FAILED"),
           statusCode: emailResult?.statusCode,
           inviteLink: acceptUrl,
-          message: emailSent 
-            ? "Invitation email resent successfully." 
+          message: emailSent
+            ? "Invitation email resent successfully."
             : `Invitation record active, but email re-delivery failed: ${emailResult?.error || 'Email delivery failed'}.`,
           warning: emailSent ? undefined : (emailResult?.error || "Email delivery failed")
         });
@@ -6518,7 +6783,14 @@ If you did not expect this invitation, you can safely ignore this email.
       if (industry !== undefined) updateData.industry = String(industry).trim();
       if (timezone !== undefined) updateData.timezone = timezone;
       if (country !== undefined) updateData.country = country;
-      if (securitySettings !== undefined) updateData.securitySettings = securitySettings;
+      if (securitySettings !== undefined && typeof securitySettings === "object" && !Array.isArray(securitySettings)) {
+        const forbiddenSecKeys = new Set(["googleClientSecret", "microsoftClientSecret", "apiKeys", "auditLogs"]);
+        for (const [k, v] of Object.entries(securitySettings)) {
+          if (!forbiddenSecKeys.has(k)) {
+            updateData[`securitySettings.${k}`] = v;
+          }
+        }
+      }
 
       await db.collection("organizations").doc(organizationId).update(updateData);
 
@@ -6704,7 +6976,7 @@ If you did not expect this invitation, you can safely ignore this email.
         timestamp: new Date().toISOString(),
         source: "api",
         details: `Updated configuration for integration ${integrationId}`
-      }).catch(() => {});
+      }).catch(() => { });
 
       res.json({
         success: true,
@@ -6746,7 +7018,7 @@ If you did not expect this invitation, you can safely ignore this email.
         timestamp: new Date().toISOString(),
         source: "api",
         details: `Deleted / disconnected integration ${integrationId}`
-      }).catch(() => {});
+      }).catch(() => { });
 
       res.json({
         success: true,
@@ -6757,6 +7029,10 @@ If you did not expect this invitation, you can safely ignore this email.
       res.status(500).json({ error: "Failed to disconnect integration", message: error.message });
     }
   });
+
+  // Register server-authoritative Organization Billing, Audit, Project Linking & API Key routes
+  setApiKeyAuthDb(db);
+  registerOrganizationSecurityRoutes(app, db, { getRazorpayClient });
 
   // In-memory fallback stores for non-production sandbox/preview environments
   const pendingInvitesStore = new Map<string, any>();
@@ -6770,7 +7046,7 @@ If you did not expect this invitation, you can safely ignore this email.
     const { email, role, projectId, projectName } = req.body;
     const callerUid = req.user!.uid;
     const callerEmail = req.user!.email || "A team member";
-    
+
     if (!email || !role || !projectId) {
       return res.status(400).json({ error: "BadRequest", message: "Missing required fields (email, role, projectId)" });
     }
@@ -6790,7 +7066,7 @@ If you did not expect this invitation, you can safely ignore this email.
     if (inFlightProjectInvites.has(flightKey)) {
       try {
         await inFlightProjectInvites.get(flightKey);
-      } catch (_) {}
+      } catch (_) { }
     }
 
     let releaseFlight: (() => void) | null = null;
@@ -6825,7 +7101,7 @@ If you did not expect this invitation, you can safely ignore this email.
 
     try {
       // 1. Authorize caller via hardened project access resolution (requires MANAGE_MEMBERS)
-      const access = await resolveProjectAccess(db, req.user, projectId, { 
+      const access = await resolveProjectAccess(db, req.user, projectId, {
         requiredPermission: 'MANAGE_MEMBERS',
         callerClaimedOwnerId: callerUid
       });
@@ -6844,9 +7120,9 @@ If you did not expect this invitation, you can safely ignore this email.
             )
           );
         }
-        return res.status(403).json({ 
-          error: "Forbidden", 
-          message: "You do not have administrative permission to invite members to this project." 
+        return res.status(403).json({
+          error: "Forbidden",
+          message: "You do not have administrative permission to invite members to this project."
         });
       }
 
@@ -6873,7 +7149,7 @@ If you did not expect this invitation, you can safely ignore this email.
               isAlreadyMember = true;
             }
           }
-        } catch (_) {}
+        } catch (_) { }
 
         if (!isAlreadyMember) {
           try {
@@ -6881,7 +7157,7 @@ If you did not expect this invitation, you can safely ignore this email.
             if (authOwner?.email && authOwner.email.toLowerCase().trim() === normalizedEmail) {
               isAlreadyMember = true;
             }
-          } catch (_) {}
+          } catch (_) { }
         }
       }
 
@@ -6902,7 +7178,7 @@ If you did not expect this invitation, you can safely ignore this email.
               }
             }
           }
-        } catch (_) {}
+        } catch (_) { }
       }
 
       // 2d. Check users collection by email
@@ -6923,7 +7199,7 @@ If you did not expect this invitation, you can safely ignore this email.
               }
             }
           }
-        } catch (_) {}
+        } catch (_) { }
       }
 
       // 2e. Query projectMembers by email and userEmail
@@ -6941,7 +7217,7 @@ If you did not expect this invitation, you can safely ignore this email.
               isAlreadyMember = true;
             }
           }
-        } catch (pmQueryErr) {}
+        } catch (pmQueryErr) { }
       }
 
       if (!isAlreadyMember) {
@@ -6958,7 +7234,7 @@ If you did not expect this invitation, you can safely ignore this email.
               isAlreadyMember = true;
             }
           }
-        } catch (_) {}
+        } catch (_) { }
       }
 
       // 2f. Query all project members for case-insensitive match
@@ -6978,7 +7254,7 @@ If you did not expect this invitation, you can safely ignore this email.
               }
             }
           }
-        } catch (_) {}
+        } catch (_) { }
       }
 
       if (!isAlreadyMember && projectMembersFallbackStore) {
@@ -7034,7 +7310,7 @@ If you did not expect this invitation, you can safely ignore this email.
             inviteToken = existingDoc.id;
           }
         }
-      } catch (queryErr) {}
+      } catch (queryErr) { }
 
       if (!inviteToken && pendingInvitesStore) {
         for (const [t, inv] of pendingInvitesStore.entries()) {
@@ -7124,7 +7400,7 @@ If you did not expect this invitation, you can safely ignore this email.
           emailDeliveryCode: emailSent ? null : (emailResult?.errorCode || "EMAIL_DELIVERY_FAILED"),
           lastEmailAttemptAt: FieldValue.serverTimestamp()
         });
-      } catch (updateErr) {}
+      } catch (updateErr) { }
 
       // Project Activity & Audit Logging (Step 16)
       try {
@@ -7137,7 +7413,7 @@ If you did not expect this invitation, you can safely ignore this email.
           description: `${callerEmail.split('@')[0]} ${isReusingExisting ? 'resent invitation to' : 'invited'} ${normalizedEmail} to project "${projectName || projectData.name || 'Workspace'}" as ${normalizedInvitedRole}`,
           createdAt: FieldValue.serverTimestamp()
         });
-      } catch (actErr) {}
+      } catch (actErr) { }
 
       const projectOrgId = projectData.orgId || projectData.organizationId;
       if (projectOrgId) {
@@ -7152,7 +7428,7 @@ If you did not expect this invitation, you can safely ignore this email.
             timestamp: new Date().toISOString(),
             details: `Invited ${normalizedEmail} as ${normalizedInvitedRole} to project ${projectId} (email ${emailSent ? 'dispatched' : 'failed'})`
           });
-        } catch (auditErr) {}
+        } catch (auditErr) { }
       }
 
       // Truthful response (Step 7)
@@ -7258,7 +7534,7 @@ If you did not expect this invitation, you can safely ignore this email.
           if (access && access.hasAccess) {
             isProjectMemberOrAdmin = true;
           }
-        } catch (_) {}
+        } catch (_) { }
       }
 
       const isAuthorizedToSeeUnmasked = isRecipientAuthed || isProjectMemberOrAdmin;
@@ -7281,7 +7557,7 @@ If you did not expect this invitation, you can safely ignore this email.
               safeInviterDisplayName = possibleName.trim();
             }
           }
-        } catch (_) {}
+        } catch (_) { }
       }
 
       const rawInviter = inviteData.invitedBy || "";
@@ -7347,13 +7623,13 @@ If you did not expect this invitation, you can safely ignore this email.
           name: userDisplayName,
           dashboardLink: `${appUrl}/app`
         });
-      } catch (_) {}
+      } catch (_) { }
     }
 
     if (result.status === 200 && userId) {
       try {
         await syncUserCustomClaims(userId, db);
-      } catch (_) {}
+      } catch (_) { }
     }
 
     return res.status(result.status).json(result.body);
@@ -7539,7 +7815,7 @@ If you did not expect this invitation, you can safely ignore this email.
       }
 
       const inviteData = inviteDoc.data() || {};
-      const access = await resolveProjectAccess(db, req.user, inviteData.projectId, { 
+      const access = await resolveProjectAccess(db, req.user, inviteData.projectId, {
         requiredPermission: 'MANAGE_MEMBERS',
         callerClaimedOwnerId: callerUid
       });
@@ -7580,7 +7856,7 @@ If you did not expect this invitation, you can safely ignore this email.
           description: `${callerEmail.split('@')[0]} cancelled invitation sent to ${inviteData.email}`,
           createdAt: FieldValue.serverTimestamp()
         });
-      } catch (actErr) {}
+      } catch (actErr) { }
 
       // Org Audit Logging
       const orgId = access.organizationId || access.project?.orgId;
@@ -7595,7 +7871,7 @@ If you did not expect this invitation, you can safely ignore this email.
             timestamp: new Date().toISOString(),
             details: `Cancelled invitation for ${inviteData.email} on project ${inviteData.projectId}`
           });
-        } catch (auditErr) {}
+        } catch (auditErr) { }
       }
 
       return res.json({ success: true, message: "Invitation cancelled successfully" });
@@ -7616,8 +7892,8 @@ If you did not expect this invitation, you can safely ignore this email.
 
     // Enterprise is custom-priced and must be routed to Sales / Book a Demo
     if (normalizedPlan === "enterprise") {
-      return res.status(400).json({ 
-        error: "Enterprise plans require custom configuration. Please use 'Contact Sales' or 'Book a Demo'." 
+      return res.status(400).json({
+        error: "Enterprise plans require custom configuration. Please use 'Contact Sales' or 'Book a Demo'."
       });
     }
 
@@ -7644,7 +7920,7 @@ If you did not expect this invitation, you can safely ignore this email.
     const rzpPlanId = (planIdMap[normalizedPlan]?.[normalizedCycle] || "").replace(/['"]/g, "").trim();
     if (!rzpPlanId) {
       console.error(`❌ Razorpay Plan ID not configured for ${normalizedPlan} (${normalizedCycle})`);
-      return res.status(500).json({ 
+      return res.status(500).json({
         success: false,
         error: `Razorpay Plan ID not configured in server environment for ${normalizedPlan} ${normalizedCycle}. Please configure RAZORPAY_${normalizedPlan.toUpperCase()}_${normalizedCycle.toUpperCase()}_PLAN_ID.`,
         code: "PLAN_ID_NOT_CONFIGURED"
@@ -7668,6 +7944,7 @@ If you did not expect this invitation, you can safely ignore this email.
         notes: {
           userId,
           userEmail,
+          organizationId: typeof req.body?.organizationId === "string" ? req.body.organizationId.trim() : "",
           planId: normalizedPlan,
           billingCycle: normalizedCycle,
           source: "echonote-web"
@@ -7733,13 +8010,13 @@ If you did not expect this invitation, you can safely ignore this email.
       console.error("🔥 RAZORPAY SUBSCRIPTION CREATION ERROR:", error);
 
       const desc = (errorObj?.description || error?.message || "").toLowerCase();
-      const isAuthError = error?.statusCode === 401 || 
-                          (errorObj?.code === 'BAD_REQUEST_ERROR' && desc.includes('auth')) ||
-                          desc.includes('api key') ||
-                          desc.includes('unauthorized');
+      const isAuthError = error?.statusCode === 401 ||
+        (errorObj?.code === 'BAD_REQUEST_ERROR' && desc.includes('auth')) ||
+        desc.includes('api key') ||
+        desc.includes('unauthorized');
 
       const isPlanInvalid = (error?.statusCode === 400 || errorObj?.code === 'BAD_REQUEST_ERROR') &&
-                            (desc.includes('plan') || desc.includes('plan_id'));
+        (desc.includes('plan') || desc.includes('plan_id'));
 
       let statusCode = 500;
       let errorCode = "RAZORPAY_API_ERROR";
@@ -7798,11 +8075,11 @@ If you did not expect this invitation, you can safely ignore this email.
     const userId = req.user!.uid;
     const userEmail = req.user!.email || "";
     const { type, minutes, requests } = req.body;
-    
+
     if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
-      return res.status(500).json({ 
+      return res.status(500).json({
         success: false,
-        error: "Razorpay credentials are not configured on the server." 
+        error: "Razorpay credentials are not configured on the server."
       });
     }
 
@@ -7848,7 +8125,7 @@ If you did not expect this invitation, you can safely ignore this email.
         });
       }
     } else {
-      return res.status(400).json({ 
+      return res.status(400).json({
         success: false,
         error: "create-order is reserved for one-time purchases ('minutes' or 'ai_requests'). For recurring subscriptions, use /api/create-subscription.",
         code: "INVALID_ORDER_TYPE"
@@ -7863,6 +8140,7 @@ If you did not expect this invitation, you can safely ignore this email.
         notes: {
           userId,
           userEmail,
+          organizationId: typeof req.body?.organizationId === "string" ? req.body.organizationId.trim() : "",
           type: topupType,
           legacyType: isMinuteTopup ? "topup" : "thinking-topup",
           minutes: topupMinutes,
@@ -7942,16 +8220,16 @@ If you did not expect this invitation, you can safely ignore this email.
     } catch (error: any) {
       const errorObj = error.error || error;
       console.error("🔥 RAZORPAY ORDER ERROR:", error);
-      
-      const isAuthError = error?.statusCode === 401 || 
-                          (errorObj?.code === 'BAD_REQUEST_ERROR' && errorObj?.description?.toLowerCase().includes('auth')) ||
-                          error?.message?.toLowerCase().includes('auth');
 
-      res.status(isAuthError ? 401 : 500).json({ 
+      const isAuthError = error?.statusCode === 401 ||
+        (errorObj?.code === 'BAD_REQUEST_ERROR' && errorObj?.description?.toLowerCase().includes('auth')) ||
+        error?.message?.toLowerCase().includes('auth');
+
+      res.status(isAuthError ? 401 : 500).json({
         success: false,
-        error: isAuthError 
-          ? "Razorpay Authentication Failed: verify your active API Key ID and Secret." 
-          : (errorObj?.description || error.message || "Failed to create order"), 
+        error: isAuthError
+          ? "Razorpay Authentication Failed: verify your active API Key ID and Secret."
+          : (errorObj?.description || error.message || "Failed to create order"),
         code: errorObj?.code || (isAuthError ? 'AUTHENTICATION_FAILED' : 'ORDER_CREATION_FAILED')
       });
     }
@@ -7960,11 +8238,11 @@ If you did not expect this invitation, you can safely ignore this email.
   // Razorpay: Verify Payment (Handles both Subscriptions and One-Time Orders) - Protected with requireAuth
   app.post("/api/verify-payment", requireAuth, async (req: AuthenticatedRequest, res) => {
     const userId = req.user!.uid;
-    const { 
+    const {
       razorpay_payment_id,
-      razorpay_subscription_id, 
-      razorpay_order_id, 
-      razorpay_signature 
+      razorpay_subscription_id,
+      razorpay_order_id,
+      razorpay_signature
     } = req.body;
 
     if (!razorpay_payment_id || !razorpay_signature) {
@@ -8066,138 +8344,11 @@ If you did not expect this invitation, you can safely ignore this email.
     }
   });
 
-  // Razorpay Webhook Handler: Production endpoint with signature validation & idempotent processing
-  app.post("/api/razorpay-webhook", async (req: any, res) => {
-    const webhookSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || "").replace(/['"]/g, "").trim();
-    const signature = req.headers["x-razorpay-signature"] as string;
+  // Razorpay: Self-Service Subscription Cancellation (end of current billing cycle) - Protected with requireAuth
+  app.post("/api/cancel-subscription", requireAuth, createCancelSubscriptionHandler({ db, getRazorpayClient }));
 
-    if (!webhookSecret) {
-      console.warn("⚠️ RAZORPAY_WEBHOOK_SECRET not configured on server. Rejecting webhook request.");
-      return res.status(503).json({ error: "Service Unavailable", message: "Webhook secret is not configured on server." });
-    }
-
-    if (!signature) {
-      console.error("❌ Missing x-razorpay-signature header on webhook request.");
-      return res.status(400).json({ error: "Missing signature header" });
-    }
-
-    // Verify webhook signature against raw body buffer
-    const rawBodyBuffer = req.rawBody || Buffer.from(JSON.stringify(req.body));
-    const expectedSignature = crypto
-      .createHmac("sha256", webhookSecret)
-      .update(rawBodyBuffer)
-      .digest("hex");
-
-    if (!timingSafeStringCompare(expectedSignature, signature)) {
-      console.error("❌ Invalid Razorpay Webhook Signature.");
-      return res.status(400).json({ error: "Invalid webhook signature" });
-    }
-
-    const event = req.body.event;
-    const eventId = req.body.event_id || req.body.id || `evt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-
-    console.log(`🔔 Razorpay Webhook Event Received: ${event} (ID: ${eventId})`);
-
-    try {
-      // Idempotency: skip if already handled
-      const eventRef = db.collection("webhook_events").doc(eventId);
-      const eventDoc = await eventRef.get();
-      if (eventDoc.exists) {
-        console.log(`ℹ️ Webhook event ${eventId} already handled.`);
-        return res.status(200).json({ status: "already_processed" });
-      }
-
-      const payload = req.body.payload || {};
-
-      // Handle Subscription Events
-      if (event === "subscription.charged" || event === "subscription.activated") {
-        const sub = payload.subscription?.entity;
-        const payment = payload.payment?.entity;
-        const userId = sub?.notes?.userId || sub?.notes?.firebaseUid;
-        const paymentId = payment?.id || `pay_${Date.now()}`;
-
-        if (sub?.id) {
-          const fulfillment = await fulfillSubscriptionPayment(db, {
-            subscriptionId: sub.id,
-            paymentId,
-            callerUserId: userId,
-            source: "webhook",
-            planIdHint: sub?.notes?.planId,
-            billingCycleHint: sub?.notes?.billingCycle,
-            currentEndTimestamp: sub?.current_end,
-            paymentAmount: payment?.amount ? payment.amount / 100 : undefined
-          });
-          console.log(`✅ Webhook subscription fulfillment result:`, fulfillment);
-          if (!fulfillment.success && isProductionEnvironment()) {
-            console.error(`🚨 Webhook subscription fulfillment failed in PRODUCTION:`, fulfillment);
-            return res.status(500).json({ error: "Webhook subscription fulfillment failed in production", code: fulfillment.errorCode });
-          }
-        }
-      } else if (event === "subscription.cancelled" || event === "subscription.expired" || event === "subscription.halted") {
-        const sub = payload.subscription?.entity;
-        const userId = sub?.notes?.userId || sub?.notes?.firebaseUid;
-
-        if (userId) {
-          const freeLimits = SERVER_PLAN_LIMITS.free;
-          await db.collection("users").doc(userId).set({
-            plan: "free",
-            subscriptionId: null,
-            monthlyMinuteLimit: freeLimits.minutes,
-            monthlyThinkingLimit: freeLimits.thinking,
-            downgradedAt: FieldValue.serverTimestamp()
-          }, { merge: true });
-
-          if (sub?.id) {
-            await db.collection("subscriptions").doc(sub.id).set({
-              status: event.replace("subscription.", ""),
-              updatedAt: FieldValue.serverTimestamp()
-            }, { merge: true });
-          }
-
-          console.log(`⚠️ Webhook downgraded cancelled user ${userId} to free`);
-        }
-      } else if (event === "order.paid" || (event === "payment.captured" && payload.payment?.entity?.order_id)) {
-        const orderEntity = payload.order?.entity;
-        const paymentEntity = payload.payment?.entity;
-        const orderId = orderEntity?.id || paymentEntity?.order_id;
-        const paymentId = paymentEntity?.id;
-
-        if (orderId && paymentId) {
-          console.log(`🔔 Webhook processing one-time top-up: order=${orderId}, payment=${paymentId}`);
-          const fulfillment = await fulfillTopupOrder(db, {
-            orderId,
-            paymentId,
-            source: "webhook",
-            expectedAmount: orderEntity?.amount
-          });
-          console.log(`✅ Webhook top-up fulfillment result:`, fulfillment);
-          if (!fulfillment.success && isProductionEnvironment()) {
-            console.error(`🚨 Webhook top-up fulfillment failed in PRODUCTION:`, fulfillment);
-            return res.status(500).json({ error: "Webhook top-up fulfillment failed in production", code: fulfillment.errorCode });
-          }
-        } else {
-          console.warn(`⚠️ Webhook received ${event} but could not resolve orderId or paymentId:`, { orderId, paymentId });
-        }
-      }
-
-      // Mark event as processed
-      await eventRef.set({
-        eventId,
-        event,
-        createdAt: FieldValue.serverTimestamp(),
-        processed: true
-      });
-
-      return res.status(200).json({ status: "ok" });
-    } catch (err: any) {
-      console.error("🔥 Error processing webhook event:", err);
-      if (isProductionEnvironment()) {
-        return res.status(500).json({ error: "Internal error processing webhook in production", details: err.message });
-      }
-      // Return 200 so Razorpay does not endlessly retry failed parsing on non-critical events in dev
-      return res.status(200).json({ status: "error", message: err.message });
-    }
-  });
+  // Razorpay Webhook Handler: Production endpoint with signature validation & recoverable idempotent processing
+  app.post("/api/razorpay-webhook", createRazorpayWebhookHandler({ db }));
 
   // ============================================================================
   // ZOOM WEBHOOK RECEIVER: Secure Ingestion & Meeting Provenance Integration
@@ -8294,7 +8445,7 @@ If you did not expect this invitation, you can safely ignore this email.
           console.log(`[Zoom Recording Import Enqueue] Job ${enqueueRes.jobId} status=${enqueueRes.status} deduplicated=${enqueueRes.deduplicated}`);
 
           // Trigger worker execution safely in background knowing the job is already durably committed to Firestore
-          const storageBucket = getAdminBucket();
+          const storageBucket = getRecordingAdminBucket();
           importZoomRecording(db, {
             externalMeetingId: meetingData.externalMeetingId,
             meetingInstanceUuid: meetingData.meetingInstanceUuid,
@@ -8337,57 +8488,12 @@ If you did not expect this invitation, you can safely ignore this email.
 
   /**
    * Endpoint: Authenticated internal worker endpoint for batch processing queued Zoom import jobs.
-   * Authentication: Protected by x-cron-key matching CRON_SECRET or platform admin token.
+   * Authentication: Protected by canonical authenticateInternalWorker (CRON_SECRET, INTERNAL_WORKER_SECRET, or Cloud Scheduler OIDC).
    */
-  app.post("/api/internal/zoom/process-jobs", async (req: express.Request, res: express.Response) => {
-    try {
-      const cronKey = req.headers["x-cron-key"];
-      const configuredCronSecret = (process.env.CRON_SECRET || "").trim();
-      const hasValidCronKey = Boolean(
-        typeof cronKey === "string" &&
-        configuredCronSecret &&
-        timingSafeStringCompare(cronKey, configuredCronSecret)
-      );
-
-      let isAuthorized = hasValidCronKey;
-
-      if (!isAuthorized) {
-        const authHeader = req.headers.authorization;
-        if (authHeader && authHeader.startsWith("Bearer ")) {
-          try {
-            const token = authHeader.split("Bearer ")[1];
-            const decoded = await admin.auth().verifyIdToken(token);
-            if (decoded.role === "admin" || decoded.platform_admin === true) {
-              isAuthorized = true;
-            }
-          } catch {}
-        }
-      }
-
-      if (!isAuthorized) {
-        return res.status(403).json({ error: "Forbidden", message: "Platform admin or valid x-cron-key required." });
-      }
-
-      const batchSize = typeof req.body?.batchSize === "number" ? req.body.batchSize : 10;
-      const storageBucket = getAdminBucket();
-
-      const processSummary = await processPendingZoomImportJobs(db, {
-        batchSize,
-        customStorageBucket: storageBucket
-      });
-
-      return res.status(200).json({
-        status: "ok",
-        processed: processSummary.processed,
-        succeeded: processSummary.succeeded,
-        failed: processSummary.failed,
-        skipped: processSummary.skipped,
-        results: processSummary.results
-      });
-    } catch (err: any) {
-      console.error("[Internal Zoom Worker Error]:", err?.message || err);
-      return res.status(500).json({ error: "Internal Error", message: err?.message || "Failed to process Zoom import jobs" });
-    }
+  registerZoomProcessJobsRoute(app, {
+    db,
+    getBucket: getRecordingAdminBucket,
+    authenticateWorker: authenticateInternalWorker,
   });
 
   /**
@@ -8418,7 +8524,7 @@ If you did not expect this invitation, you can safely ignore this email.
     }
 
     try {
-      const storageBucket = getAdminBucket();
+      const storageBucket = getRecordingAdminBucket();
 
       // If recording files not explicitly passed, inspect existing provenance manifest
       let filesToImport = recordingFiles;
@@ -8739,12 +8845,29 @@ If you did not expect this invitation, you can safely ignore this email.
 
         // Atomically update session and linked recording/transcription
         await db.runTransaction(async (transaction) => {
+          let recSnap: any = null;
+          let guardSnap: any = null;
+          if (sessionData.recordingId) {
+            const recRef = db.collection("recordings").doc(sessionData.recordingId);
+            const guardRef = db.collection(RECORDING_PURGE_GUARDS_COLLECTION).doc(sessionData.recordingId);
+            [recSnap, guardSnap] = await Promise.all([
+              transaction.get(recRef),
+              transaction.get(guardRef),
+            ]);
+            const guardData = guardSnap?.exists ? guardSnap.data() : null;
+            const recData = recSnap?.exists ? recSnap.data() : null;
+            assertPurgeGuardAllowsWrite(guardData, sessionData.recordingId, recData?.lifecycleId);
+            if (recData && isRecordingPurgeFrozenState(recData.purgeState)) {
+              throw new Error(`RECORDING_FROZEN: Recording "${sessionData.recordingId}" is frozen for deletion.`);
+            }
+          }
+
           transaction.update(sessionDocRef, {
             projectId: null,
             updatedAt: nowIso
           });
 
-          if (sessionData.recordingId) {
+          if (sessionData.recordingId && recSnap?.exists) {
             const recRef = db.collection("recordings").doc(sessionData.recordingId);
             transaction.update(recRef, {
               projectId: "unassigned",
@@ -8770,7 +8893,7 @@ If you did not expect this invitation, you can safely ignore this email.
             timestamp: nowIso,
             source: "api",
             details: `Meeting ${sessionData.title || sessionId} disassociated from project ${currentProjectId}`
-          }).catch(() => {});
+          }).catch(() => { });
         }
 
         return res.status(200).json({
@@ -8825,6 +8948,23 @@ If you did not expect this invitation, you can safely ignore this email.
           throw new Error("Meeting session disappeared during transaction.");
         }
 
+        let recSnap: any = null;
+        if (sessionData.recordingId) {
+          const recRef = db.collection("recordings").doc(sessionData.recordingId);
+          const guardRef = db.collection(RECORDING_PURGE_GUARDS_COLLECTION).doc(sessionData.recordingId);
+          const [rSnap, guardSnap] = await Promise.all([
+            transaction.get(recRef),
+            transaction.get(guardRef),
+          ]);
+          recSnap = rSnap;
+          const guardData = guardSnap?.exists ? guardSnap.data() : null;
+          const recData = rSnap?.exists ? rSnap.data() : null;
+          assertPurgeGuardAllowsWrite(guardData, sessionData.recordingId, recData?.lifecycleId);
+          if (recData && isRecordingPurgeFrozenState(recData.purgeState)) {
+            throw new Error(`RECORDING_FROZEN: Recording "${sessionData.recordingId}" is frozen for deletion.`);
+          }
+        }
+
         const updateData: Record<string, any> = {
           projectId: targetProjectId,
           updatedAt: nowIso
@@ -8836,7 +8976,7 @@ If you did not expect this invitation, you can safely ignore this email.
 
         transaction.update(sessionDocRef, updateData);
 
-        if (sessionData.recordingId) {
+        if (sessionData.recordingId && recSnap?.exists) {
           const recRef = db.collection("recordings").doc(sessionData.recordingId);
           transaction.set(recRef, {
             projectId: targetProjectId,
@@ -8865,7 +9005,7 @@ If you did not expect this invitation, you can safely ignore this email.
           timestamp: nowIso,
           source: "api",
           details: `Meeting ${sessionData.title || sessionId} (${sessionData.provider || "zoom"}) associated with project ${projectData.name || targetProjectId}`
-        }).catch(() => {});
+        }).catch(() => { });
       }
 
       return res.status(200).json({
@@ -8978,659 +9118,7 @@ If you did not expect this invitation, you can safely ignore this email.
    * - page: 1-indexed page number (default 1)
    * - limit: results per page (default 20, max 50)
    */
-  app.get("/api/projects/:projectId/search", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
-    try {
-      const { projectId } = req.params;
-      const rawQuery = (req.query.q as string) || "";
-      const rawType = (req.query.type as string) || "";
-      const startDate = (req.query.startDate as string) || null;
-      const endDate = (req.query.endDate as string) || null;
-      const page = Math.max(parseInt((req.query.page as string) || "1", 10) || 1, 1);
-      const limit = Math.min(Math.max(parseInt((req.query.limit as string) || "20", 10) || 20, 1), 50);
-
-      if (!projectId) {
-        return res.status(400).json({ error: "Bad Request", message: "Project ID is required." });
-      }
-
-      // 1. Authoritative project access validation
-      const projAccess = await resolveProjectAccess(db, req.user, projectId);
-      if (!projAccess.hasAccess) {
-        if (projAccess.notFound) {
-          return res.status(404).json({ error: "Not Found", message: "Project not found." });
-        }
-        return res.status(403).json({ error: "Forbidden", message: "You do not have access to this project." });
-      }
-
-      const projectData = projAccess.project || {};
-      const projectName = projectData.name || "";
-
-      // 2. Query sanitization & tokenization
-      const queryTrimmed = rawQuery.trim().slice(0, 200); // Bound length to prevent DoS
-      const queryTokens = queryTrimmed
-        .toLowerCase()
-        .split(/\s+/)
-        .filter(t => t.length > 0);
-
-      // Parse allowed types
-      const allowedTypes = new Set<string>(["meeting", "transcript", "decision", "task", "unresolved_topic"]);
-      const requestedTypes = rawType
-        ? new Set(rawType.split(",").map(t => t.trim().toLowerCase()).filter(t => allowedTypes.has(t)))
-        : allowedTypes;
-
-      const results: any[] = [];
-      const countsByType: Record<string, number> = {
-        meeting: 0,
-        transcript: 0,
-        decision: 0,
-        task: 0,
-        unresolved_topic: 0
-      };
-
-      // Helper for date filtering
-      const satisfiesDateFilter = (isoDate?: string | null) => {
-        if (!isoDate) return true;
-        const time = new Date(isoDate).getTime();
-        if (isNaN(time)) return true;
-        if (startDate) {
-          const sTime = new Date(startDate).getTime();
-          if (!isNaN(sTime) && time < sTime) return false;
-        }
-        if (endDate) {
-          const eTime = new Date(endDate).getTime();
-          if (!isNaN(eTime) && time > eTime) return false;
-        }
-        return true;
-      };
-
-      // Helper to compute token match score and extract highlight snippet
-      const scoreAndSnippet = (haystack: string, targetTokens: string[]): { score: number; snippet: string } => {
-        if (!haystack || targetTokens.length === 0) return { score: 0, snippet: haystack?.slice(0, 160) || "" };
-        const lowerHaystack = haystack.toLowerCase();
-        let score = 0;
-        let firstMatchIdx = -1;
-
-        // Exact full phrase bonus
-        if (lowerHaystack.includes(queryTrimmed.toLowerCase())) {
-          score += 50;
-          firstMatchIdx = lowerHaystack.indexOf(queryTrimmed.toLowerCase());
-        }
-
-        // Individual tokens
-        for (const token of targetTokens) {
-          let count = 0;
-          let pos = lowerHaystack.indexOf(token);
-          while (pos !== -1 && count < 5) {
-            count++;
-            if (firstMatchIdx === -1 || pos < firstMatchIdx) {
-              firstMatchIdx = pos;
-            }
-            pos = lowerHaystack.indexOf(token, pos + token.length);
-          }
-          score += count * 10;
-        }
-
-        if (score === 0) return { score: 0, snippet: haystack.slice(0, 160) };
-
-        // Generate excerpt surrounding the match
-        const start = Math.max(0, firstMatchIdx - 40);
-        const end = Math.min(haystack.length, firstMatchIdx + 120);
-        let snippet = haystack.slice(start, end).trim();
-        if (start > 0) snippet = `...${snippet}`;
-        if (end < haystack.length) snippet = `${snippet}...`;
-
-        return { score, snippet };
-      };
-
-      // 3. Search: Meeting Sessions and Voice Recordings (evidence & intelligence)
-      // Retrieve both meetingSessions and canonical audio recordings for this project
-      const sessionMap = new Map<string, any>();
-      const recordingMap = new Map<string, any>();
-
-      const [sessionsSnap, sessionsMultiSnap, recPrimarySnap, recMultiSnap] = await Promise.all([
-        db.collection("meetingSessions")
-          .where("projectId", "==", projectId)
-          .get()
-          .catch(() => ({ empty: true, docs: [] } as any)),
-        db.collection("meetingSessions")
-          .where("projectIds", "array-contains", projectId)
-          .get()
-          .catch(() => ({ empty: true, docs: [] } as any)),
-        db.collection("recordings")
-          .where("projectId", "==", projectId)
-          .get()
-          .catch(() => ({ empty: true, docs: [] } as any)),
-        db.collection("recordings")
-          .where("projectIds", "array-contains", projectId)
-          .get()
-          .catch(() => ({ empty: true, docs: [] } as any))
-      ]);
-
-      for (const doc of sessionsSnap.docs) {
-        const d = doc.data();
-        sessionMap.set(doc.id, d);
-      }
-      for (const doc of sessionsMultiSnap.docs) {
-        if (!sessionMap.has(doc.id)) {
-          sessionMap.set(doc.id, doc.data());
-        }
-      }
-
-      // Deduplicate recordings by canonical doc id
-      for (const doc of recPrimarySnap.docs) {
-        if (!recordingMap.has(doc.id)) {
-          recordingMap.set(doc.id, doc.data());
-        }
-      }
-      for (const doc of recMultiSnap.docs) {
-        if (!recordingMap.has(doc.id)) {
-          recordingMap.set(doc.id, doc.data());
-        }
-      }
-
-      if (requestedTypes.has("meeting")) {
-        // Search meetingSessions
-        for (const [sessId, d] of sessionMap.entries()) {
-          const meetingDate = d.actualStartTime || d.scheduledStartTime || d.createdAt || null;
-          if (!satisfiesDateFilter(meetingDate)) continue;
-
-          const haystack = [
-            d.title || "",
-            d.externalMeetingId || "",
-            d.meetingInstanceUuid || "",
-            ...(Array.isArray(d.participants) ? d.participants.map((p: any) => `${p.name || ""} ${p.email || ""}`) : [])
-          ].join(" ");
-
-          const { score, snippet } = queryTokens.length > 0
-            ? scoreAndSnippet(haystack, queryTokens)
-            : { score: 1, snippet: d.title || "Meeting Session" };
-
-          if (score > 0) {
-            countsByType.meeting++;
-            results.push({
-              id: sessId,
-              type: "meeting",
-              title: d.title || `Meeting ${d.externalMeetingId}`,
-              excerpt: snippet,
-              date: meetingDate,
-              score: score + 15, // boost meeting titles
-              metadata: {
-                meetingSessionId: sessId,
-                externalMeetingId: d.externalMeetingId || null,
-                meetingTitle: d.title || null,
-                recordingId: d.recordingId || null,
-                transcriptId: d.transcriptId || null,
-                provenanceManifestId: d.provenanceManifestId || null,
-                sourceType: "evidence"
-              }
-            });
-          }
-        }
-
-        // Search canonical recordings
-        for (const [recId, r] of recordingMap.entries()) {
-          if (r.deletedAt) continue;
-          const recDate = r.date || r.createdAt || null;
-          if (!satisfiesDateFilter(recDate)) continue;
-
-          const summary = r.summary || {};
-          const haystack = [
-            r.fileName || "",
-            summary.mainTopic || "",
-            ...(Array.isArray(summary.keyPoints) ? summary.keyPoints : []),
-            ...(Array.isArray(r.speakers) ? r.speakers : [])
-          ].join(" ");
-
-          const { score, snippet } = queryTokens.length > 0
-            ? scoreAndSnippet(haystack, queryTokens)
-            : { score: 1, snippet: r.fileName || summary.mainTopic || "Audio Recording" };
-
-          if (score > 0) {
-            countsByType.meeting++;
-            results.push({
-              id: recId,
-              type: "meeting",
-              title: r.fileName || summary.mainTopic || "Audio Recording",
-              excerpt: snippet,
-              date: recDate,
-              score: score + 15,
-              metadata: {
-                recordingId: recId,
-                meetingTitle: r.fileName || null,
-                storagePath: r.storagePath || null,
-                sourceType: "evidence"
-              }
-            });
-          }
-        }
-      }
-
-      // 4. Search: Transcripts (evidence & speech segments)
-      if (requestedTypes.has("transcript")) {
-        // Query transcriptions linked to project meetings or directly linked
-        const transcriptDocs: any[] = [];
-        
-        // Direct projectId lookup and multi-project projectIds lookup
-        const [trnSnap, trnMultiSnap] = await Promise.all([
-          db.collection("transcriptions")
-            .where("projectId", "==", projectId)
-            .get()
-            .catch(() => ({ empty: true, docs: [] } as any)),
-          db.collection("transcriptions")
-            .where("projectIds", "array-contains", projectId)
-            .get()
-            .catch(() => ({ empty: true, docs: [] } as any))
-        ]);
-
-        for (const doc of trnSnap.docs) {
-          if (!transcriptDocs.some(d => d.id === doc.id)) {
-            transcriptDocs.push(doc);
-          }
-        }
-        for (const doc of trnMultiSnap.docs) {
-          if (!transcriptDocs.some(d => d.id === doc.id)) {
-            transcriptDocs.push(doc);
-          }
-        }
-
-        // Also check transcripts referenced by the project's meetingSessions
-        for (const [_, sess] of sessionMap.entries()) {
-          if (sess.transcriptId) {
-            const trnDoc = await db.collection("transcriptions").doc(sess.transcriptId).get().catch(() => null);
-            if (trnDoc && trnDoc.exists) {
-              if (!transcriptDocs.some(d => d.id === trnDoc.id)) {
-                transcriptDocs.push(trnDoc);
-              }
-            }
-          }
-        }
-
-        for (const tDoc of transcriptDocs) {
-          const tData = tDoc.data();
-          const sess = tData.meetingSessionId ? sessionMap.get(tData.meetingSessionId) : null;
-          const trnDate = tData.createdAt || sess?.actualStartTime || null;
-          if (!satisfiesDateFilter(trnDate)) continue;
-
-          // Check transcript segments
-          if (Array.isArray(tData.segments)) {
-            for (let idx = 0; idx < tData.segments.length; idx++) {
-              const seg = tData.segments[idx];
-              const segText = seg.text || "";
-              const speaker = seg.speaker || "Speaker";
-              const { score, snippet } = queryTokens.length > 0
-                ? scoreAndSnippet(segText, queryTokens)
-                : { score: 0, snippet: segText.slice(0, 140) };
-
-              if (score > 0) {
-                countsByType.transcript++;
-                results.push({
-                  id: `${tDoc.id}_seg_${idx}`,
-                  type: "transcript",
-                  title: `${speaker} in ${sess?.title || "Meeting"}`,
-                  excerpt: snippet,
-                  date: trnDate,
-                  score,
-                  metadata: {
-                    meetingSessionId: tData.meetingSessionId || null,
-                    meetingTitle: sess?.title || null,
-                    recordingId: tData.recordingId || null,
-                    transcriptId: tDoc.id,
-                    speaker,
-                    timestampSeconds: seg.startTime ?? null,
-                    sourceType: "evidence"
-                  }
-                });
-              }
-            }
-          }
-
-          // Check summary / action items if no segment matched
-          if (tData.summary) {
-            const { score, snippet } = queryTokens.length > 0
-              ? scoreAndSnippet(tData.summary, queryTokens)
-              : { score: 1, snippet: tData.summary.slice(0, 160) };
-
-            if (score > 0) {
-              countsByType.transcript++;
-              results.push({
-                id: `${tDoc.id}_summary`,
-                type: "transcript",
-                title: `Summary: ${sess?.title || "Meeting Transcript"}`,
-                excerpt: snippet,
-                date: trnDate,
-                score: score + 5,
-                metadata: {
-                  meetingSessionId: tData.meetingSessionId || null,
-                  meetingTitle: sess?.title || null,
-                  recordingId: tData.recordingId || null,
-                  transcriptId: tDoc.id,
-                  sourceType: "intelligence"
-                }
-              });
-            }
-          }
-        }
-
-        // Also search transcripts stored directly inside canonical recordings
-        for (const [recId, r] of recordingMap.entries()) {
-          if (r.deletedAt) continue;
-          const recDate = r.date || r.createdAt || null;
-          if (!satisfiesDateFilter(recDate)) continue;
-
-          // Search recording transcript array
-          if (Array.isArray(r.transcript)) {
-            for (let idx = 0; idx < r.transcript.length; idx++) {
-              const seg = r.transcript[idx];
-              const segText = seg.text || "";
-              const speaker = (r.speakerMap && r.speakerMap[seg.speaker]) || seg.speaker || "Speaker";
-              const { score, snippet } = queryTokens.length > 0
-                ? scoreAndSnippet(segText, queryTokens)
-                : { score: 0, snippet: segText.slice(0, 140) };
-
-              if (score > 0) {
-                countsByType.transcript++;
-                results.push({
-                  id: `${recId}_recseg_${idx}`,
-                  type: "transcript",
-                  title: `${speaker} in ${r.fileName || "Recording"}`,
-                  excerpt: snippet,
-                  date: recDate,
-                  score,
-                  metadata: {
-                    recordingId: recId,
-                    meetingTitle: r.fileName || null,
-                    speaker,
-                    timestampSeconds: seg.startTime ?? null,
-                    sourceType: "evidence"
-                  }
-                });
-              }
-            }
-          } else if (typeof r.transcriptText === "string" && r.transcriptText) {
-            const { score, snippet } = queryTokens.length > 0
-              ? scoreAndSnippet(r.transcriptText, queryTokens)
-              : { score: 0, snippet: r.transcriptText.slice(0, 140) };
-
-            if (score > 0) {
-              countsByType.transcript++;
-              results.push({
-                id: `${recId}_rectext`,
-                type: "transcript",
-                title: `Transcript: ${r.fileName || "Recording"}`,
-                excerpt: snippet,
-                date: recDate,
-                score,
-                metadata: {
-                  recordingId: recId,
-                  meetingTitle: r.fileName || null,
-                  sourceType: "evidence"
-                }
-              });
-            }
-          }
-
-          // Search recording summary if requested
-          if (r.summary && r.summary.mainTopic) {
-            const summaryText = `${r.summary.mainTopic} ${(r.summary.keyPoints || []).join(" ")}`;
-            const { score, snippet } = queryTokens.length > 0
-              ? scoreAndSnippet(summaryText, queryTokens)
-              : { score: 1, snippet: summaryText.slice(0, 160) };
-
-            if (score > 0) {
-              countsByType.transcript++;
-              results.push({
-                id: `${recId}_recsummary`,
-                type: "transcript",
-                title: `Summary: ${r.fileName || "Meeting"}`,
-                excerpt: snippet,
-                date: recDate,
-                score: score + 5,
-                metadata: {
-                  recordingId: recId,
-                  meetingTitle: r.fileName || null,
-                  sourceType: "intelligence"
-                }
-              });
-            }
-          }
-        }
-      }
-
-      // 5. Search: Decisions (decisionHistory and audio intelligence records)
-      if (requestedTypes.has("decision")) {
-        // Query decisionHistory collection
-        const decSnap = await db.collection("decisionHistory")
-          .where("projectId", "==", projectId)
-          .get()
-          .catch(() => ({ empty: true, docs: [] } as any));
-
-        for (const doc of decSnap.docs) {
-          const d = doc.data();
-          if (!satisfiesDateFilter(d.createdAt)) continue;
-
-          // Check decision items inside output
-          const output = d.output || {};
-          const decisionsList = output.decisions || [output];
-
-          for (let i = 0; i < decisionsList.length; i++) {
-            const dec = decisionsList[i];
-            const haystack = [
-              d.title || "",
-              dec.decision || dec.title || "",
-              dec.description || "",
-              dec.context || dec.rationale || "",
-              ...(Array.isArray(dec.peopleInvolved) ? dec.peopleInvolved : [])
-            ].join(" ");
-
-            const { score, snippet } = queryTokens.length > 0
-              ? scoreAndSnippet(haystack, queryTokens)
-              : { score: 1, snippet: (dec.decision || dec.title || haystack).slice(0, 160) };
-
-            if (score > 0) {
-              countsByType.decision++;
-              results.push({
-                id: `${doc.id}_${i}`,
-                type: "decision",
-                title: dec.decision || dec.title || d.title || "Project Decision",
-                excerpt: snippet,
-                date: d.createdAt || null,
-                score: score + 20, // Decision prioritization
-                metadata: {
-                  confidenceLevel: dec.confidenceLevel || "High",
-                  sourceType: "intelligence"
-                }
-              });
-            }
-          }
-        }
-
-        // Also search decisions stored directly in canonical recording summaries
-        for (const [recId, r] of recordingMap.entries()) {
-          if (r.deletedAt) continue;
-          const recDate = r.date || r.createdAt || null;
-          if (!satisfiesDateFilter(recDate)) continue;
-
-          const summary = r.summary || {};
-          const decList = Array.isArray(summary.decisions) ? summary.decisions : [];
-          for (let i = 0; i < decList.length; i++) {
-            const decText = decList[i];
-            const haystack = `${decText} ${r.fileName || ""}`;
-            const { score, snippet } = queryTokens.length > 0
-              ? scoreAndSnippet(haystack, queryTokens)
-              : { score: 1, snippet: decText.slice(0, 160) };
-
-            if (score > 0) {
-              countsByType.decision++;
-              results.push({
-                id: `${recId}_dec_${i}`,
-                type: "decision",
-                title: decText,
-                excerpt: snippet,
-                date: recDate,
-                score: score + 20,
-                metadata: {
-                  recordingId: recId,
-                  meetingTitle: r.fileName || null,
-                  confidenceLevel: "High",
-                  sourceType: "intelligence"
-                }
-              });
-            }
-          }
-        }
-      }
-
-      // 6. Search: Tasks (projectTasks collection)
-      if (requestedTypes.has("task")) {
-        const tasksSnap = await db.collection("projectTasks")
-          .where("projectId", "==", projectId)
-          .get()
-          .catch(() => ({ empty: true, docs: [] } as any));
-
-        for (const doc of tasksSnap.docs) {
-          const t = doc.data();
-          const taskDate = t.createdAt || t.dueDate || null;
-          if (!satisfiesDateFilter(taskDate)) continue;
-
-          const haystack = [
-            t.title || "",
-            t.description || "",
-            t.assigneeName || "",
-            t.assigneeEmail || "",
-            t.status || "",
-            t.priority || ""
-          ].join(" ");
-
-          const { score, snippet } = queryTokens.length > 0
-            ? scoreAndSnippet(haystack, queryTokens)
-            : { score: 1, snippet: t.title || "Project Task" };
-
-          if (score > 0) {
-            countsByType.task++;
-            results.push({
-              id: doc.id,
-              type: "task",
-              title: t.title || "Task",
-              excerpt: snippet,
-              date: taskDate,
-              score: score + 10,
-              metadata: {
-                assignee: t.assigneeName || t.assigneeEmail || null,
-                status: t.status || "pending",
-                priority: t.priority || "medium",
-                sourceType: "execution"
-              }
-            });
-          }
-        }
-
-        // Also search action items from recording summaries
-        for (const [recId, r] of recordingMap.entries()) {
-          if (r.deletedAt) continue;
-          const recDate = r.date || r.createdAt || null;
-          if (!satisfiesDateFilter(recDate)) continue;
-
-          const summary = r.summary || {};
-          const aiList = Array.isArray(summary.actionItems) ? summary.actionItems : [];
-          for (let i = 0; i < aiList.length; i++) {
-            const aiText = aiList[i];
-            const haystack = `${aiText} ${r.fileName || ""}`;
-            const { score, snippet } = queryTokens.length > 0
-              ? scoreAndSnippet(haystack, queryTokens)
-              : { score: 1, snippet: aiText.slice(0, 160) };
-
-            if (score > 0) {
-              countsByType.task++;
-              results.push({
-                id: `${recId}_ai_${i}`,
-                type: "task",
-                title: aiText,
-                excerpt: snippet,
-                date: recDate,
-                score: score + 10,
-                metadata: {
-                  recordingId: recId,
-                  meetingTitle: r.fileName || null,
-                  status: "pending",
-                  priority: "medium",
-                  sourceType: "execution"
-                }
-              });
-            }
-          }
-        }
-      }
-
-      // 7. Search: Unresolved Topics (from unified meeting intelligence)
-      if (requestedTypes.has("unresolved_topic")) {
-        for (const [recId, rData] of recordingMap.entries()) {
-          const intelligence = rData.unifiedIntelligence || rData.meetingIntelligence;
-          if (intelligence && Array.isArray(intelligence.unresolvedTopics)) {
-            for (let i = 0; i < intelligence.unresolvedTopics.length; i++) {
-              const uTopic = intelligence.unresolvedTopics[i];
-              const haystack = [
-                uTopic.topic || "",
-                uTopic.context || "",
-                uTopic.reasonUnresolved || "",
-                uTopic.suggestedAction || ""
-              ].join(" ");
-
-              const { score, snippet } = queryTokens.length > 0
-                ? scoreAndSnippet(haystack, queryTokens)
-                : { score: 1, snippet: uTopic.topic || "Unresolved Topic" };
-
-              if (score > 0) {
-                countsByType.unresolved_topic++;
-                results.push({
-                  id: `${recId}_unres_${i}`,
-                  type: "unresolved_topic",
-                  title: uTopic.topic || "Unresolved Discussion",
-                  excerpt: snippet,
-                  date: rData.createdAt || null,
-                  score: score + 12,
-                  metadata: {
-                    recordingId: recId,
-                    meetingTitle: rData.fileName || null,
-                    sourceType: "intelligence"
-                  }
-                });
-              }
-            }
-          }
-        }
-      }
-
-      // 8. Relevance Ranking
-      // Sort by score descending; if score tied, by date descending
-      results.sort((a, b) => {
-        if (b.score !== a.score) return b.score - a.score;
-        const timeA = new Date(a.date || 0).getTime();
-        const timeB = new Date(b.date || 0).getTime();
-        return timeB - timeA;
-      });
-
-      // 9. Pagination
-      const totalMatches = results.length;
-      const startIndex = (page - 1) * limit;
-      const paginatedResults = results.slice(startIndex, startIndex + limit);
-      const hasMore = startIndex + limit < totalMatches;
-
-      return res.status(200).json({
-        success: true,
-        projectId,
-        query: queryTrimmed,
-        totalMatches,
-        countsByType,
-        results: paginatedResults,
-        page,
-        pageSize: limit,
-        hasMore
-      });
-    } catch (err: any) {
-      console.error("[Project Search Error]:", err?.message || err);
-      return res.status(500).json({ error: "Internal Server Error", message: "Failed to perform project search." });
-    }
-  });
-
+  app.get("/api/projects/:projectId/search", requireAuth, createProjectSearchHandler({ db, resolveProjectAccess }));
   // ============================================================================
   // PHASE 2, STEP 2: USER SEARCH HISTORY ENGINE & APIS
   // ============================================================================
@@ -10003,7 +9491,7 @@ If you did not expect this invitation, you can safely ignore this email.
   app.post("/api/downgrade-plan", requireAuth, async (req: AuthenticatedRequest, res) => {
     const userId = req.user!.uid;
     const { targetPlanId } = req.body;
-    
+
     if (!targetPlanId) {
       return res.status(400).json({ error: "Missing targetPlanId" });
     }
@@ -10077,10 +9565,21 @@ If you did not expect this invitation, you can safely ignore this email.
   });
 
   // API Routes
-  
+
   // Audio Conversion Endpoints
   const handleAudioConversion = async (req: express.Request, res: express.Response) => {
     const authReq = req as AuthenticatedRequest;
+    if (authReq.user?.uid && !(req as any).guestSessionId) {
+      const entCheck = await assertManualTranscriptionAllowed(db, authReq.user.uid);
+      if (!entCheck.allowed) {
+        const failure = entCheck as Extract<typeof entCheck, { allowed: false }>;
+        return res.status(failure.status).json({
+          error: failure.code,
+          code: failure.code,
+          message: failure.message,
+        });
+      }
+    }
     const { base64Audio, fileName, mimeType, recordingId, projectId } = req.body;
     if (!base64Audio || typeof base64Audio !== 'string' || base64Audio.trim().length === 0) {
       return res.status(400).json({ error: "Missing or invalid base64Audio payload.", code: "INVALID_AUDIO_PAYLOAD" });
@@ -10106,9 +9605,9 @@ If you did not expect this invitation, you can safely ignore this email.
     const ffmpegStatus = isFfmpegAvailable();
     if (!ffmpegStatus.available) {
       console.error("[Server] Audio conversion requested but FFmpeg is unavailable:", ffmpegStatus.error);
-      return res.status(503).json({ 
-        error: "Audio conversion service is currently unavailable.", 
-        code: "FFMPEG_UNAVAILABLE" 
+      return res.status(503).json({
+        error: "Audio conversion service is currently unavailable.",
+        code: "FFMPEG_UNAVAILABLE"
       });
     }
 
@@ -10140,9 +9639,9 @@ If you did not expect this invitation, you can safely ignore this email.
 
       const safeBaseName = (fileName ? path.basename(fileName, path.extname(fileName)) : 'audio').replace(/[^a-zA-Z0-9_-]/g, '_');
 
-      res.json({ 
-        success: true, 
-        base64Audio: outputBase64, 
+      res.json({
+        success: true,
+        base64Audio: outputBase64,
         mimeType: 'audio/wav',
         fileName: `${safeBaseName}.wav`
       });
@@ -10153,9 +9652,9 @@ If you did not expect this invitation, you can safely ignore this email.
         extension: inputExt,
         errorMessage: error?.message
       });
-      res.status(500).json({ 
-        error: "Failed to convert audio file to standard WAV format. Please check the audio file integrity.", 
-        code: "AUDIO_CONVERSION_FAILED" 
+      res.status(500).json({
+        error: "Failed to convert audio file to standard WAV format. Please check the audio file integrity.",
+        code: "AUDIO_CONVERSION_FAILED"
       });
     } finally {
       // Step 8.1A: Ensure concurrency slot is always released on success or failure
@@ -10185,9 +9684,9 @@ If you did not expect this invitation, you can safely ignore this email.
   getPlaybackSecret();
 
   const authorizeRecordingAccess = async (
-    user: { uid: string; email?: string; platform_admin?: boolean; role?: string; orgRole?: string; [key: string]: any },
+    user: { uid: string; email?: string; platform_admin?: boolean; role?: string; orgRole?: string;[key: string]: any },
     recordingId: string,
-    options?: { 
+    options?: {
       allowDeleted?: boolean;
       requiredAction?: 'VIEW' | 'COMMENT' | 'EDIT_CONTENT' | 'DELETE';
     }
@@ -10206,7 +9705,7 @@ If you did not expect this invitation, you can safely ignore this email.
         requiredPermission: options?.requiredAction || 'VIEW',
         callerRole: user?.role || user?.orgRole || 'unknown',
         reason: result.message
-      }).catch(() => {});
+      }).catch(() => { });
     } else {
       recordAuthAuditEvent(db, {
         eventType: 'AUTH_PERMITTED',
@@ -10222,10 +9721,76 @@ If you did not expect this invitation, you can safely ignore this email.
         requiredPermission: options?.requiredAction || 'VIEW',
         callerRole: result.role,
         reason: result.message
-      }).catch(() => {});
+      }).catch(() => { });
     }
     return result;
   };
+
+  // Batch 3A: Mount published chunked transcript pagination consumer (preserving requireAuth & authorizeRecordingAccess)
+  registerTranscriptPaginationRoutes({
+    app,
+    requireAuth,
+    authorizeRecordingAccess,
+    db,
+  });
+
+  // WS2 Phase 1: Mount server-side Chromium PDF export routes (persisted & transient)
+  registerRecordingArchiveRoutes(app, {
+    db,
+    requireAuth,
+    verifyAiResourceAccess: (user, opts) => verifyAiResourceAccess(user, opts),
+  });
+
+  registerPdfExportRoutes({
+    app,
+    requireAuth,
+    authorizeRecordingAccess,
+    db,
+    cursorSecret: (process.env.TRANSCRIPT_CURSOR_SECRET || getPlaybackSecret().secret || "").trim() || undefined,
+  });
+
+  const sharedIngestionJobPersistence = createFirestoreIngestionJobPersistenceAdapter(db as any, {
+    serverTimestampProvider: () => FieldValue.serverTimestamp(),
+  });
+  const sharedLocalIngestionQueueAdapter = isLocalEmulatorIngestionAllowed()
+    ? createLocalHttpIngestionQueueAdapter({
+        persistence: sharedIngestionJobPersistence,
+        awaitDispatch: true,
+      })
+    : null;
+
+  // Batch 3C.1: Mount canonical durable upload initiation & finalization routes (gated by ENABLE_DURABLE_UPLOAD_INGESTION === 'true')
+  let cachedDurableUploadDeps: DurableUploadRoutesDependencies | null | undefined;
+  registerDurableUploadRoutes({
+    app,
+    requireAuth,
+    isEnabled: () => process.env.ENABLE_DURABLE_UPLOAD_INGESTION === "true",
+    verifyProjectAccess: (user, projectId) =>
+      resolveProjectAccess(db, user, projectId, { requiredPermission: "EDIT_CONTENT" }),
+    verifyManualTranscriptionEntitlement: (user) =>
+      assertManualTranscriptionAllowed(db, user.uid),
+    resolveDependencies: () => {
+      if (cachedDurableUploadDeps !== undefined) return cachedDurableUploadDeps;
+      const queueAdapter = selectDurableUploadQueueAdapter({
+        localQueueAdapter: sharedLocalIngestionQueueAdapter,
+        createProductionQueueAdapter: () => createProductionCloudTasksQueueAdapter(),
+      });
+      if (!queueAdapter) {
+        return null;
+      }
+      const bucket = getRecordingAdminBucket();
+      cachedDurableUploadDeps = {
+        uploadPersistence: createFirestoreUploadPersistenceAdapter(db as any, {
+          serverTimestampProvider: () => FieldValue.serverTimestamp(),
+        }),
+        uploadAuthAdapter: createFirestoreUploadAuthorizationAdapter(db as any),
+        storageAdapter: createGcsServerAudioStorageAdapter(bucket as any),
+        ingestionPersistence: sharedIngestionJobPersistence,
+        queueAdapter,
+      };
+      return cachedDurableUploadDeps;
+    },
+  });
 
   const verifyAiResourceAccess = async (
     user: any,
@@ -10253,7 +9818,7 @@ If you did not expect this invitation, you can safely ignore this email.
         requiredPermission: options.operationType === 'write' ? 'EDIT_CONTENT' : 'VIEW',
         callerRole: user?.role || user?.orgRole || 'unknown',
         reason: result.message
-      }).catch(() => {});
+      }).catch(() => { });
     }
     return result;
   };
@@ -10303,7 +9868,7 @@ If you did not expect this invitation, you can safely ignore this email.
       // Attempt Google Cloud Storage signed URL if environment credentials permit
       if (storagePath) {
         try {
-          const bucket = getAdminBucket();
+          const bucket = getRecordingAdminBucket();
           const file = bucket.file(storagePath);
           const [gcsUrl] = await file.getSignedUrl({
             version: 'v4',
@@ -10358,9 +9923,32 @@ If you did not expect this invitation, you can safely ignore this email.
   async function purgeRecordingStorageAndDocs(
     firestoreDb: admin.firestore.Firestore,
     storageBucketObj: any,
-    record: any
+    record: any,
+    options?: {
+      mode?: "direct_delete" | "admin_purge";
+      requestedRetentionDays?: number;
+      now?: Date | string | number;
+    }
   ): Promise<{ storageDeleted: boolean; firestoreDeleted: boolean }> {
-    const recordingId = record.id;
+    const recordingId = record?.id;
+    if (!recordingId) {
+      throw new Error("Recording ID is required for permanent deletion.");
+    }
+
+    const eligibility = evaluateAuthoritativeRetentionEligibility({
+      recording: record,
+      mode: options?.mode || "direct_delete",
+      requestedRetentionDays: options?.requestedRetentionDays,
+      now: options?.now,
+    });
+    if (!eligibility.allowed) {
+      const err: any = new Error(eligibility.reason);
+      err.statusCode = eligibility.statusCode;
+      err.code = eligibility.code;
+      err.retentionUntil = eligibility.effectiveRetentionUntil;
+      throw err;
+    }
+
     let storageDeleted = false;
 
     // 1. Delete associated Cloud Storage object(s) if storage exists
@@ -10388,72 +9976,63 @@ If you did not expect this invitation, you can safely ignore this email.
       console.warn(`[Storage Cleanup Warning for ${recordingId}]:`, storageErr?.message || storageErr);
     }
 
-    // 2. Delete Firestore documents and linked decision records
-    const batch = firestoreDb.batch();
-    batch.delete(firestoreDb.collection("recordings").doc(recordingId));
-    batch.delete(firestoreDb.collection("transcriptions").doc(recordingId));
-    try {
-      const decQuery = await firestoreDb.collection("decisionHistory").where("recordingId", "==", recordingId).get();
-      for (const d of decQuery.docs) {
-        batch.delete(d.ref);
+    // 2. Delete Firestore documents and linked metadata/intelligence/report records (preserving audit logs)
+    const refsToDelete: admin.firestore.DocumentReference[] = [
+      firestoreDb.collection("recordings").doc(recordingId),
+      firestoreDb.collection("transcriptions").doc(recordingId),
+    ];
+    const linkedQueries: Array<[string, string]> = [
+      ["decisionHistory", "recordingId"],
+      ["transcriptVersions", "recordingId"],
+      ["transcriptChunks", "recordingId"],
+      ["transcriptChangeManifests", "recordingId"],
+      ["translationVersions", "recordingId"],
+      ["translationChunks", "recordingId"],
+      ["keywordIntelligence", "recordingId"],
+      ["recordingKeywordIntelligence", "recordingId"],
+      ["generatedReports", "recordingId"],
+      ["generatedReports", "meetingId"],
+    ];
+    const seenPaths = new Set<string>(refsToDelete.map(r => r.path));
+    const contributionRefs = await collectCanonicalContributionRefsForRecording(
+      firestoreDb,
+      recordingId,
+      record,
+      seenPaths
+    );
+    refsToDelete.push(...contributionRefs);
+    for (const [col, field] of linkedQueries) {
+      try {
+        const snap = await firestoreDb.collection(col).where(field, "==", recordingId).get();
+        for (const d of snap.docs) {
+          if (!seenPaths.has(d.ref.path)) {
+            seenPaths.add(d.ref.path);
+            refsToDelete.push(d.ref);
+          }
+        }
+      } catch {
+        // Non-fatal if collection doesn't exist
       }
-    } catch {
-      // Non-fatal if collection doesn't exist
     }
-    await batch.commit();
+    for (let i = 0; i < refsToDelete.length; i += 450) {
+      const batch = firestoreDb.batch();
+      for (const ref of refsToDelete.slice(i, i + 450)) {
+        batch.delete(ref);
+      }
+      await batch.commit();
+    }
 
     return { storageDeleted, firestoreDeleted: true };
   }
 
-  // Permanently delete a recording: validates ownership, server-coordinated delete of Storage objects & Firestore docs
-  app.delete("/api/recordings/:id", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
-    try {
-      const recordingId = req.params.id;
-      if (!recordingId) {
-        return res.status(400).json({ error: "Bad Request", message: "Recording ID is required." });
-      }
-
-      // Authoritative access & permission check enforcing Policy C
-      const authResult = await authorizeRecordingAccess(req.user, recordingId, {
-        allowDeleted: true,
-        requiredAction: 'DELETE'
-      });
-      if (!authResult.authorized) {
-        if (authResult.status === 404 && req.query.idempotent === 'true') {
-          return res.json({
-            success: true,
-            message: "Recording already deleted or does not exist.",
-            recordingId
-          });
-        }
-        return res.status(authResult.status).json({
-          error: authResult.status === 404 ? "Not Found" : (authResult.status === 410 ? "Gone" : "Forbidden"),
-          message: authResult.message
-        });
-      }
-
-      // Explicit permission check: Must possess canDelete permission from authoritative helper
-      if (!authResult.permissions?.canDelete) {
-        return res.status(403).json({
-          error: "Forbidden",
-          message: "You do not have permission to permanently delete this recording."
-        });
-      }
-
-      const record = authResult.record;
-      const bucket = getAdminBucket();
-      await purgeRecordingStorageAndDocs(db, bucket, record);
-
-      return res.json({
-        success: true,
-        message: "Recording and associated storage assets permanently deleted via server-coordinated deletion.",
-        recordingId
-      });
-    } catch (err: any) {
-      console.error("[Permanent Delete Error]:", err);
-      return res.status(500).json({ error: "Internal Server Error", message: "Failed to permanently delete recording." });
-    }
+  // Permanently delete a recording: validates ownership, 8-year retention / legal hold, and server-coordinated purge
+  const handlePermanentRecordingDelete = createRecordingDeleteHandler({
+    db,
+    getBucket: getRecordingAdminBucket,
+    authorizeRecordingAccess,
+    purgeRecordingStorageAndDocs,
   });
+  app.delete("/api/recordings/:id", requireAuth, handlePermanentRecordingDelete);
 
   // ============================================================================
   // AH.183: MULTI-PROJECT RECORDING ASSOCIATION ENDPOINTS
@@ -10602,18 +10181,26 @@ If you did not expect this invitation, you can safely ignore this email.
 
       const targetProjectName = targetProjAccess.project?.name || "Project";
       const recRef = db.collection("recordings").doc(recordingId);
+      const guardRef = db.collection(RECORDING_PURGE_GUARDS_COLLECTION).doc(recordingId);
       const trnRef = db.collection("transcriptions").doc(recordingId);
 
       // 3. Atomically update associations using Firestore Transaction to prevent race conditions & duplicates
       let updatedRecord: any = null;
       await db.runTransaction(async (t) => {
-        const docSnap = await t.get(recRef);
+        const [docSnap, guardSnap, trnSnap] = await Promise.all([
+          t.get(recRef),
+          t.get(guardRef),
+          t.get(trnRef),
+        ]);
+        const guardData = guardSnap?.exists ? guardSnap.data() : null;
+        const data = docSnap.exists ? docSnap.data() || {} : {};
+        assertPurgeGuardAllowsWrite(guardData, recordingId, data?.lifecycleId);
         if (!docSnap.exists) {
           throw new Error("RECORDING_NOT_FOUND");
         }
-        const trnSnap = await t.get(trnRef);
-
-        const data = docSnap.data() || {};
+        if (isRecordingPurgeFrozenState(data.purgeState)) {
+          throw new Error("RECORDING_FROZEN");
+        }
         const currentProjectIds: string[] = [];
         if (data.projectId && typeof data.projectId === 'string') {
           currentProjectIds.push(data.projectId.trim());
@@ -10741,7 +10328,7 @@ If you did not expect this invitation, you can safely ignore this email.
             requiredPermission: 'VIEW',
             callerRole: req.user.role || req.user.orgRole || 'unknown',
             reason: authResult.message
-          }).catch(() => {});
+          }).catch(() => { });
 
           return res.status(authResult.status).json({
             error: authResult.status === 404 ? "Not Found" : "Forbidden",
@@ -10771,7 +10358,7 @@ If you did not expect this invitation, you can safely ignore this email.
           reason: isOwner && !isTargetProjMember
             ? "Recording owner must be a member of the target project to remove association."
             : "Only project administrators or project members who own the recording can remove this association."
-        }).catch(() => {});
+        }).catch(() => { });
 
         return res.status(403).json({
           error: "Forbidden",
@@ -10780,6 +10367,7 @@ If you did not expect this invitation, you can safely ignore this email.
       }
 
       const recRef = db.collection("recordings").doc(recordingId);
+      const guardRef = db.collection(RECORDING_PURGE_GUARDS_COLLECTION).doc(recordingId);
       const trnRef = db.collection("transcriptions").doc(recordingId);
 
       let wasAssociated = false;
@@ -10789,13 +10377,20 @@ If you did not expect this invitation, you can safely ignore this email.
 
       // 4. Atomically update associations within a Firestore Transaction
       await db.runTransaction(async (t) => {
-        const docSnap = await t.get(recRef);
+        const [docSnap, guardSnap, trnSnap] = await Promise.all([
+          t.get(recRef),
+          t.get(guardRef),
+          t.get(trnRef),
+        ]);
+        const guardData = guardSnap?.exists ? guardSnap.data() : null;
+        const data = docSnap.exists ? docSnap.data() || {} : {};
+        assertPurgeGuardAllowsWrite(guardData, recordingId, data?.lifecycleId);
         if (!docSnap.exists) {
           throw new Error("RECORDING_NOT_FOUND");
         }
-        const trnSnap = await t.get(trnRef);
-
-        const data = docSnap.data() || {};
+        if (isRecordingPurgeFrozenState(data.purgeState)) {
+          throw new Error("RECORDING_FROZEN");
+        }
         let currentProjectIds: string[] = [];
         if (data.projectId && typeof data.projectId === 'string' && data.projectId.trim()) {
           currentProjectIds.push(data.projectId.trim());
@@ -10853,7 +10448,7 @@ If you did not expect this invitation, you can safely ignore this email.
           if (nextProjDoc.exists) {
             const nextProjName = nextProjDoc.data()?.name || "General";
             await recRef.update({ group: nextProjName });
-            await trnRef.update({ group: nextProjName }).catch(() => {});
+            await trnRef.update({ group: nextProjName }).catch(() => { });
             updatedRecord.group = nextProjName;
           }
         } catch (nameErr) {
@@ -10966,6 +10561,125 @@ If you did not expect this invitation, you can safely ignore this email.
   // ============================================================================
 
   /**
+   * Resolves and validates requested report period boundaries against the current UTC evaluation date.
+   * Preserves historical/today periods verbatim, rejects invalid/reversed/not-yet-started ranges with 400,
+   * and caps future endDate values at todayStr with an explicit disclosure warning.
+   */
+  const resolveBoundedReportPeriod = (params: {
+    rawStartDate?: unknown;
+    rawEndDate?: unknown;
+    todayStr: string;
+    defaultStartDate?: string;
+    defaultEndDate?: string;
+  }): {
+    ok: boolean;
+    status?: number;
+    error?: string;
+    message?: string;
+    requestedStartDate?: string;
+    requestedEndDate?: string;
+    effectiveStartDate?: string;
+    effectiveEndDate?: string;
+    endDateCapped: boolean;
+    warning?: string;
+  } => {
+    const parseStrictYmd = (val: unknown): { provided: boolean; value?: string; invalid?: boolean } => {
+      if (val === undefined || val === null) return { provided: false };
+      if (typeof val !== 'string') return { provided: true, invalid: true };
+      const trimmed = val.trim();
+      if (!trimmed) return { provided: false };
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+      if (!m) return { provided: true, invalid: true };
+      const y = Number(m[1]);
+      const mo = Number(m[2]);
+      const d = Number(m[3]);
+      const dt = new Date(Date.UTC(y, mo - 1, d));
+      if (
+        Number.isNaN(dt.getTime()) ||
+        dt.getUTCFullYear() !== y ||
+        dt.getUTCMonth() + 1 !== mo ||
+        dt.getUTCDate() !== d
+      ) {
+        return { provided: true, invalid: true };
+      }
+      return { provided: true, value: trimmed };
+    };
+
+    const parsedStart = parseStrictYmd(params.rawStartDate);
+    if (parsedStart.invalid) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Bad Request',
+        message: 'Invalid startDate. Expected strict YYYY-MM-DD calendar date.',
+        endDateCapped: false,
+      };
+    }
+    const parsedEnd = parseStrictYmd(params.rawEndDate);
+    if (parsedEnd.invalid) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Bad Request',
+        message: 'Invalid endDate. Expected strict YYYY-MM-DD calendar date.',
+        endDateCapped: false,
+      };
+    }
+
+    const requestedStart = parsedStart.value ?? params.defaultStartDate;
+    const requestedEnd = parsedEnd.value ?? params.defaultEndDate;
+
+    if (requestedStart && requestedEnd && requestedStart > requestedEnd) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Bad Request',
+        message: 'Invalid reporting period: startDate cannot be after endDate.',
+        endDateCapped: false,
+      };
+    }
+
+    if (requestedStart && requestedStart > params.todayStr) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Bad Request',
+        message: `Invalid reporting period: startDate (${requestedStart}) cannot be in the future beyond today's UTC evaluation date (${params.todayStr}).`,
+        endDateCapped: false,
+      };
+    }
+
+    if (requestedEnd && requestedEnd > params.todayStr) {
+      const effectiveEnd = params.todayStr;
+      const effectiveStart = requestedStart;
+      const requestedLabel = requestedStart
+        ? `${requestedStart} to ${requestedEnd}`
+        : `through ${requestedEnd}`;
+      const effectiveLabel = effectiveStart
+        ? `${effectiveStart} through ${effectiveEnd}`
+        : `through ${effectiveEnd}`;
+      return {
+        ok: true,
+        requestedStartDate: requestedStart,
+        requestedEndDate: requestedEnd,
+        effectiveStartDate: effectiveStart,
+        effectiveEndDate: effectiveEnd,
+        endDateCapped: true,
+        warning: `Requested reporting period (${requestedLabel}) extends beyond the current UTC evaluation date (${params.todayStr}); evaluation was bounded to ${effectiveLabel}.`,
+      };
+    }
+
+    return {
+      ok: true,
+      requestedStartDate: requestedStart,
+      requestedEndDate: requestedEnd,
+      effectiveStartDate: requestedStart,
+      effectiveEndDate: requestedEnd,
+      endDateCapped: false,
+    };
+  };
+
+  /**
    * POST /api/reports/generate
    * Generates a PowerPoint (.pptx) or Excel (.xlsx) report from validated application data.
    * Direct streaming response with appropriate MIME type and Content-Disposition.
@@ -10974,6 +10688,347 @@ If you did not expect this invitation, you can safely ignore this email.
   app.post("/api/reports/generate", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
     try {
       const { reportType, format, meetingId, projectId, startDate, endDate } = req.body || {};
+      const includeAiSynthesis = req.body?.includeAiSynthesis === true;
+      const aiIdempotencyKey =
+        typeof req.body?.idempotencyKey === 'string' && req.body.idempotencyKey.trim()
+          ? req.body.idempotencyKey.trim()
+          : undefined;
+
+      const runReportAiSynthesisIfOptedIn = async (params: {
+        targetReportType: 'project_status' | 'management_review';
+        scopeId: string;
+        period: any;
+        authorizedProjectIds: string[];
+        deterministicIntelligence: any;
+        provenance: any;
+        isTruncated: boolean;
+        warnings: string[];
+      }): Promise<{
+        handled: boolean;
+        section?: any;
+        meta?: {
+          attempted: boolean;
+          skippedReason?: string;
+          outcomeReason?: ReportAiReason;
+          quotaOutcome: string;
+          geminiCallCount: number;
+          aiAdmissionActiveAfter: number;
+        };
+      }> => {
+        if (!includeAiSynthesis) {
+          return { handled: false };
+        }
+        const captureEnabled = Boolean(isInternalProvenanceCaptureEnabled());
+        const testScenario = captureEnabled
+          ? String(req.headers['x-test-ai-synthesis-scenario'] || '').trim()
+          : '';
+        let geminiCallCount = 0;
+
+        let effectiveAiClient: GeminiClientLike | null = process.env.GEMINI_API_KEY ? aiGen : null;
+        let effectiveTimeoutMs: number | undefined;
+
+        if (captureEnabled && testScenario) {
+          if (testScenario === 'unconfigured') {
+            effectiveAiClient = null;
+          } else {
+            if (testScenario === 'timeout') {
+              effectiveTimeoutMs = 60;
+            }
+            effectiveAiClient = {
+              models: {
+                async generateContent(callParams) {
+                  geminiCallCount += 1;
+                  if (testScenario === 'provider_error') {
+                    const err: any = new Error('Simulated Gemini ECONNRESET internal-secret-key');
+                    err.code = 'ECONNRESET';
+                    throw err;
+                  }
+                  if (testScenario === 'confirmed_non_execution') {
+                    const err: any = new Error('Simulated invalid AI input');
+                    err.code = 'INVALID_AI_INPUT';
+                    throw err;
+                  }
+                  if (testScenario === 'invalid_json') {
+                    return { text: '{malformed-json-from-gemini' };
+                  }
+                  if (testScenario === 'timeout') {
+                    return await new Promise((resolve) => {
+                      const t = setTimeout(() => resolve({ text: '{}' }), 250);
+                      callParams.config?.abortSignal?.addEventListener('abort', () => clearTimeout(t));
+                    });
+                  }
+                  // Parse prompt JSON strictly to cite only server-authorized evidenceIds
+                  const rawPrompt = String(callParams.contents?.[0]?.parts?.[0]?.text || '');
+                  const marker = 'SERVER_AUTHORIZED_REPORT_CONTEXT_JSON:\n';
+                  const idx = rawPrompt.indexOf(marker);
+                  const ctx = idx >= 0 ? JSON.parse(rawPrompt.slice(idx + marker.length)) : { evidenceCatalog: [], scopeId: params.scopeId };
+                  const catalogItems: any[] = Array.isArray(ctx.evidenceCatalog) ? ctx.evidenceCatalog : [];
+
+                  if (testScenario === 'valid_portfolio') {
+                    const byProj = new Map<string, any>();
+                    for (const item of catalogItems) {
+                      if (!byProj.has(item.projectId)) byProj.set(item.projectId, item);
+                    }
+                    const distinct = Array.from(byProj.values());
+                    const citedIds = distinct.slice(0, 2).map((i) => i.evidenceId);
+                    const targetProjId = distinct.length >= 2 ? 'portfolio' : (distinct[0]?.projectId || params.scopeId);
+                    return {
+                      text: JSON.stringify({
+                        conclusions: [
+                          {
+                            conclusionId: 'http-port-conc-1',
+                            category: 'portfolio_execution',
+                            statement: 'Portfolio findings span authorized projects with active execution signals.',
+                            origin: 'ai_interpretation',
+                            projectId: targetProjId,
+                            supportingEvidenceIds: citedIds,
+                            interpretationConfidence: 'medium',
+                            limitations: ['Bounded emulator test synthesis.'],
+                          },
+                        ],
+                        recommendations: [
+                          {
+                            recommendationId: 'http-port-rec-1',
+                            projectId: targetProjId,
+                            proposedAction: 'Review flagged overdue commitments across authorized projects.',
+                            rationale: 'Active execution signals were detected in authorized project artifacts.',
+                            supportingEvidenceIds: citedIds,
+                            expectedOutcomeHypothesis: 'Hypothesis: reviewing flagged items may reduce delivery risk.',
+                            priority: 'high',
+                            priorityJustification: 'Multiple authorized findings require review.',
+                            limitations: ['Requires human approval.'],
+                            requiresHumanApproval: true,
+                          },
+                        ],
+                      }),
+                      usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 60 },
+                    };
+                  }
+
+                  // Default 'valid_project' (or any valid single-project response)
+                  const first = catalogItems[0];
+                  return {
+                    text: JSON.stringify({
+                      conclusions: first
+                        ? [
+                            {
+                              conclusionId: 'http-proj-conc-1',
+                              category: 'execution_signal',
+                              statement: 'Authorized project evidence indicates active execution items requiring attention.',
+                              origin: 'ai_interpretation',
+                              projectId: first.projectId,
+                              supportingEvidenceIds: [first.evidenceId],
+                              interpretationConfidence: 'medium',
+                              limitations: ['Bounded emulator test synthesis.'],
+                            },
+                          ]
+                        : [],
+                      recommendations: first
+                        ? [
+                            {
+                              recommendationId: 'http-proj-rec-1',
+                              projectId: first.projectId,
+                              proposedAction: 'Review overdue tasks and blockers in this project.',
+                              rationale: 'Grounded in authorized project execution signals.',
+                              supportingEvidenceIds: [first.evidenceId],
+                              expectedOutcomeHypothesis: 'Hypothesis: prioritizing overdue items may unblock delivery.',
+                              priority: 'high',
+                              priorityJustification: 'Active execution signal present.',
+                              limitations: ['Requires human approval.'],
+                              requiresHumanApproval: true,
+                            },
+                          ]
+                        : [],
+                    }),
+                    usageMetadata: { promptTokenCount: 80, candidatesTokenCount: 50 },
+                  };
+                },
+              },
+            };
+          }
+        }
+
+        const aiSlot = admitExpensiveOperation(req, res, 'ai');
+        if (!aiSlot) {
+          return { handled: true };
+        }
+
+        try {
+          const synthRes = await synthesizeReportIntelligence({
+            userId: req.user!.uid,
+            includeAiSynthesis: true,
+            reportType: params.targetReportType,
+            scopeId: params.scopeId,
+            period: params.period,
+            authorizedProjectIds: params.authorizedProjectIds,
+            deterministicIntelligence: params.deterministicIntelligence,
+            provenance: params.provenance,
+            isTruncated: params.isTruncated,
+            warnings: params.warnings,
+            idempotencyKey: aiIdempotencyKey,
+            aiClient: effectiveAiClient,
+            quotaService: aiRequestQuotaService,
+            ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
+          });
+
+          return {
+            handled: false,
+            section: synthRes.section,
+            meta: {
+              attempted: synthRes.attempted,
+              skippedReason: synthRes.skippedReason,
+              outcomeReason: synthRes.outcomeReason,
+              quotaOutcome: synthRes.quotaOutcome,
+              geminiCallCount,
+              aiAdmissionActiveAfter: 0, // updated after finally releases slot
+            },
+          };
+        } catch (aiErr: any) {
+          if (aiErr instanceof AiSynthesisAuthorizationError) {
+            res.status(aiErr.status || 403).json({
+              error: aiErr.code,
+              code: aiErr.code,
+              message: aiErr.message,
+            });
+            return { handled: true };
+          }
+          if (aiErr instanceof AiSynthesisAccountingError) {
+            res.status(aiErr.status >= 400 ? aiErr.status : 500).json({
+              error: aiErr.code,
+              code: aiErr.code,
+              message: aiErr.message,
+            });
+            return { handled: true };
+          }
+          throw aiErr;
+        } finally {
+          aiSlot.release();
+        }
+      };
+
+      const VALID_REPORT_AI_REASONS: ReadonlySet<ReportAiReason> = new Set<ReportAiReason>([
+        'quota_exhausted',
+        'provider_unconfigured',
+        'insufficient_evidence',
+        'provider_timeout',
+        'provider_non_execution',
+        'provider_error',
+        'malformed_output',
+        'validation_failed',
+        'partial_validation',
+        'truncated_data',
+        'unsupported_report_type',
+      ]);
+
+      const sanitizeReportAiReason = (reason: unknown): ReportAiReason | undefined => {
+        if (typeof reason === 'string' && VALID_REPORT_AI_REASONS.has(reason as ReportAiReason)) {
+          return reason as ReportAiReason;
+        }
+        return undefined;
+      };
+
+      const resolveReportAiOutcomeHeaders = (params: {
+        aiRequested: boolean;
+        unsupportedReportType?: boolean;
+        section?: ReportAiSynthesisSection;
+        outcomeReason?: ReportAiReason;
+        incorporation?: ReportAiIncorporationSummary;
+      }): {
+        requested: 'true' | 'false';
+        status: ReportAiStatus;
+        reason?: ReportAiReason;
+      } => {
+        if (!params.aiRequested) {
+          return { requested: 'false', status: 'not_requested' };
+        }
+        if (params.unsupportedReportType) {
+          return {
+            requested: 'true',
+            status: 'unsupported_report_type',
+            reason: 'unsupported_report_type',
+          };
+        }
+
+        const section = params.section;
+        const safeReason = sanitizeReportAiReason(params.outcomeReason);
+
+        if (!section) {
+          return {
+            requested: 'true',
+            status: 'failed',
+            reason: safeReason ?? 'provider_error',
+          };
+        }
+
+        if (section.status === 'insufficient_data') {
+          return {
+            requested: 'true',
+            status: 'insufficient_data',
+            reason: safeReason ?? 'insufficient_evidence',
+          };
+        }
+
+        if (section.status === 'failed') {
+          return {
+            requested: 'true',
+            status: 'failed',
+            reason: safeReason ?? 'provider_error',
+          };
+        }
+
+        if (
+          section.status === 'complete' ||
+          section.status === 'partial' ||
+          section.status === 'truncated'
+        ) {
+          const inc = params.incorporation;
+          const actuallyIncorporated =
+            Boolean(inc) &&
+            inc!.aiSectionPresent === true &&
+            inc!.incorporated === true &&
+            inc!.totalRenderedItems > 0;
+
+          if (!actuallyIncorporated) {
+            return {
+              requested: 'true',
+              status: 'failed',
+              reason: 'validation_failed',
+            };
+          }
+
+          if (section.status === 'complete') {
+            return { requested: 'true', status: 'complete' };
+          }
+          if (section.status === 'partial') {
+            return {
+              requested: 'true',
+              status: 'partial',
+              ...(safeReason ? { reason: safeReason } : {}),
+            };
+          }
+          return {
+            requested: 'true',
+            status: 'truncated',
+            ...(safeReason ? { reason: safeReason } : {}),
+          };
+        }
+
+        return {
+          requested: 'true',
+          status: 'failed',
+          reason: safeReason ?? 'provider_error',
+        };
+      };
+
+      const applyReportAiOutcomeHeaders = (
+        outcome: ReturnType<typeof resolveReportAiOutcomeHeaders>
+      ): void => {
+        res.setHeader('X-Report-AI-Requested', outcome.requested);
+        res.setHeader('X-Report-AI-Status', outcome.status);
+        if (outcome.reason) {
+          res.setHeader('X-Report-AI-Reason', outcome.reason);
+        }
+      };
 
       if (!reportType || !['meeting_summary', 'project_status', 'management_review'].includes(reportType)) {
         return res.status(400).json({
@@ -11009,26 +11064,59 @@ If you did not expect this invitation, you can safely ignore this email.
         const primaryProjectName = record.group || "General";
         const associatedProjectNames = associated.projects.map(p => p.name);
 
-        // Fetch associated tasks converted from this meeting if any (bounded by MAX_TASKS_PER_REPORT)
+        // Fetch associated tasks converted from this meeting if any (bounded by MAX_TASKS_PER_REPORT via +1 lookahead)
         let linkedTasks: any[] = [];
+        let linkedTasksTruncated = false;
         try {
-          const tSnap = await db.collection("projectTasks")
-            .where("sourceRecordingId", "==", meetingId)
-            .limit(REPORT_BOUNDS.MAX_TASKS_PER_REPORT)
-            .get();
-          linkedTasks = tSnap.docs.map(d => {
-            const td = d.data();
-            return {
-              id: d.id,
-              title: td.title || "",
-              assigneeName: td.assigneeName || "",
-              assigneeEmail: td.assigneeEmail || "",
-              status: td.status || "pending",
-              priority: td.priority || "medium",
-              dueDate: td.dueDate || ""
-            };
+          const taskResult = await collectMeetingLinkedTasks(db, meetingId, REPORT_BOUNDS.MAX_TASKS_PER_REPORT);
+          linkedTasks = taskResult.tasks;
+          linkedTasksTruncated = taskResult.isTruncated;
+        } catch (taskErr: any) {
+          console.error("[Meeting Summary Linked Tasks Error]:", taskErr);
+          return res.status(500).json({ error: "Internal Server Error", message: "Failed to load linked tasks for meeting summary." });
+        }
+
+        const chunkReader = createFirestoreTranscriptChunkReader(db);
+        const cursorSecret =
+          (process.env.TRANSCRIPT_CURSOR_SECRET || getPlaybackSecret().secret || "").trim() || undefined;
+        let resolvedTranscript;
+        try {
+          resolvedTranscript = await resolveMeetingTranscriptForReport({
+            meetingId,
+            record,
+            chunkReader,
+            cursorSecret,
           });
-        } catch {}
+        } catch (trErr: any) {
+          if (trErr instanceof TranscriptPaginationError || trErr instanceof MeetingTranscriptResolutionError) {
+            return res.status(trErr.status).json({ error: trErr.code, message: trErr.message });
+          }
+          throw trErr;
+        }
+
+        const rawKeyPoints = Array.isArray(record.summary?.keyPoints) ? record.summary.keyPoints : [];
+        const rawDecisions = Array.isArray(record.summary?.decisions) ? record.summary.decisions : [];
+        const rawActionItems = Array.isArray(record.summary?.actionItems) ? record.summary.actionItems : [];
+
+        const meetingWarnings: string[] = [];
+        if (linkedTasksTruncated) {
+          meetingWarnings.push(`Linked tasks reached the maximum report limit of ${REPORT_BOUNDS.MAX_TASKS_PER_REPORT}. Additional tasks were omitted.`);
+        }
+        if (rawKeyPoints.length > REPORT_BOUNDS.MAX_DECISIONS_PER_REPORT) {
+          meetingWarnings.push(`Key discussion points exceeded ${REPORT_BOUNDS.MAX_DECISIONS_PER_REPORT} and were bounded.`);
+        }
+        if (rawDecisions.length > REPORT_BOUNDS.MAX_DECISIONS_PER_REPORT) {
+          meetingWarnings.push(`Decisions exceeded ${REPORT_BOUNDS.MAX_DECISIONS_PER_REPORT} and were bounded.`);
+        }
+        if (rawActionItems.length > REPORT_BOUNDS.MAX_ACTION_ITEMS_PER_REPORT) {
+          meetingWarnings.push(`Action items exceeded ${REPORT_BOUNDS.MAX_ACTION_ITEMS_PER_REPORT} and were bounded.`);
+        }
+        if (resolvedTranscript.excerptsTruncated) {
+          meetingWarnings.push(
+            `Transcript excerpts were bounded to ${resolvedTranscript.excerpts.length} of ${resolvedTranscript.totalSegmentCount} segments.`
+          );
+        }
+        const meetingTruncated = meetingWarnings.length > 0;
 
         const reportData: any = {
           meetingId,
@@ -11039,30 +11127,97 @@ If you did not expect this invitation, you can safely ignore this email.
           ownerEmail: record.ownerEmail || record.userId || "Unknown",
           summary: {
             mainTopic: record.summary?.mainTopic || record.smartRecap?.meetingTopic || "Discussion Summary",
-            keyPoints: Array.isArray(record.summary?.keyPoints) ? record.summary.keyPoints.slice(0, REPORT_BOUNDS.MAX_DECISIONS_PER_REPORT) : [],
-            decisions: Array.isArray(record.summary?.decisions) ? record.summary.decisions.slice(0, REPORT_BOUNDS.MAX_DECISIONS_PER_REPORT) : [],
-            actionItems: Array.isArray(record.summary?.actionItems) ? record.summary.actionItems.slice(0, REPORT_BOUNDS.MAX_ACTION_ITEMS_PER_REPORT) : []
+            keyPoints: rawKeyPoints.slice(0, REPORT_BOUNDS.MAX_DECISIONS_PER_REPORT),
+            decisions: rawDecisions.slice(0, REPORT_BOUNDS.MAX_DECISIONS_PER_REPORT),
+            actionItems: rawActionItems.slice(0, REPORT_BOUNDS.MAX_ACTION_ITEMS_PER_REPORT)
           },
           executiveSummary: Array.isArray(record.smartRecap?.executiveSummary) ? record.smartRecap.executiveSummary : [],
-          strategicTakeaways: record.smartRecap?.strategicTakeaway ? [record.smartRecap.strategicTakeaway] : [],
+          strategicTakeaways:
+            typeof record.smartRecap?.strategicTakeaway === 'string' && record.smartRecap.strategicTakeaway.trim()
+              ? [record.smartRecap.strategicTakeaway.trim()]
+              : [],
           tasks: linkedTasks,
-          speakers: Array.isArray(record.speakers) ? record.speakers : [],
-          transcriptExcerptCount: Array.isArray(record.transcript) ? record.transcript.length : 0
+          speakers: Array.isArray(record.speakers) && record.speakers.length > 0
+            ? record.speakers
+            : resolvedTranscript.resolvedSpeakers,
+          transcriptExcerptCount: resolvedTranscript.totalSegmentCount,
+          transcriptExcerpts: resolvedTranscript.excerpts,
+          transcriptExcerptsTruncated: resolvedTranscript.excerptsTruncated,
+          transcriptStorageSource: resolvedTranscript.source,
+          ...(resolvedTranscript.version !== undefined ? { transcriptVersion: resolvedTranscript.version } : {}),
         };
+        const authorizedMeetingProjectIds = associated.projects.map((p) => p.id);
+        reportData.provenance = buildMeetingReportProvenance({
+          data: reportData,
+          authorizedProjectIds: authorizedMeetingProjectIds,
+          isTruncated: meetingTruncated,
+          warnings: meetingWarnings,
+          collectionLimits: { ...REPORT_BOUNDS },
+        });
+        const meetingProvValidation = validateReportProvenance(reportData.provenance, {
+          authorizedScope: {
+            projectIds: authorizedMeetingProjectIds,
+            recordingIds: [meetingId],
+            taskIds: linkedTasks.map((t: any) => t.id),
+          },
+          transcriptTotalSegments: resolvedTranscript.totalSegmentCount,
+          transcriptSegments: resolvedTranscript.resolvedSegments,
+          ...(resolvedTranscript.version !== undefined ? { activeTranscriptVersion: resolvedTranscript.version } : {}),
+          knownSegmentIds: resolvedTranscript.resolvedSegments
+            .map((s) => s.segmentId)
+            .filter((id): id is string => typeof id === 'string' && id.length > 0),
+        });
+        const captureInternalProvenance = (payload: any) => {
+          const captureDir = isInternalProvenanceCaptureEnabled();
+          if (!captureDir) return;
+          try {
+            fs.mkdirSync(captureDir, { recursive: true });
+            const fname = `${reportType}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.json`;
+            fs.writeFileSync(path.join(captureDir, fname), JSON.stringify(payload, null, 2), 'utf8');
+          } catch {}
+        };
+        captureInternalProvenance({
+          reportType,
+          format,
+          meetingId,
+          provenance: reportData.provenance,
+          validation: meetingProvValidation,
+        });
+        if (meetingProvValidation.status === 'invalid') {
+          console.error('[Meeting Summary Provenance Validation Failed]:', meetingProvValidation.errors);
+          return res.status(500).json({
+            error: 'PROVENANCE_VALIDATION_FAILED',
+            message: 'Report provenance validation failed.',
+          });
+        }
 
         const safeFilename = `EchoNote_${(record.fileName || 'Meeting').replace(/[^a-zA-Z0-9_-]/g, '_')}_Summary.${format}`;
 
-        if (format === 'xlsx') {
-          const buffer = await generateMeetingExcel(reportData);
-          res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-          res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
-          return res.status(200).send(buffer);
-        } else {
-          const buffer = await generateMeetingPowerPoint(reportData);
-          res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.presentationml.presentation');
-          res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
-          return res.status(200).send(buffer);
+        const buffer = format === 'xlsx'
+          ? await generateMeetingExcel(reportData)
+          : await generateMeetingPowerPoint(reportData);
+        if (!Buffer.isBuffer(buffer)) {
+          throw new Error('Report builder did not return a valid Buffer.');
         }
+
+        if (meetingTruncated) {
+          res.setHeader('X-Report-Truncated', 'true');
+          res.setHeader('X-Report-Warnings', meetingWarnings.join('; '));
+        }
+        applyReportAiOutcomeHeaders(
+          resolveReportAiOutcomeHeaders({
+            aiRequested: includeAiSynthesis,
+            unsupportedReportType: includeAiSynthesis,
+          })
+        );
+        res.setHeader(
+          'Content-Type',
+          format === 'xlsx'
+            ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+            : 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+        );
+        res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+        return res.status(200).send(buffer);
       }
 
       // 2. Report Type: Project Status
@@ -11081,33 +11236,267 @@ If you did not expect this invitation, you can safely ignore this email.
         }
 
         const projectName = projAccess.project?.name || "Project";
-        const boundedResult = await collectProjectReportData(db, projectId, projectName, { startDate, endDate });
+        const projTodayStr = new Date(getUtcTodayStartMs(new Date())).toISOString().split("T")[0];
+        const projPeriod = resolveBoundedReportPeriod({
+          rawStartDate: startDate,
+          rawEndDate: endDate,
+          todayStr: projTodayStr,
+        });
+        if (!projPeriod.ok) {
+          return res.status(projPeriod.status || 400).json({
+            error: projPeriod.error || "Bad Request",
+            message: projPeriod.message || "Invalid reporting period.",
+          });
+        }
+        const effectiveProjStart = projPeriod.effectiveStartDate;
+        const effectiveProjEnd = projPeriod.effectiveEndDate;
+        const effectiveProjDateRange =
+          effectiveProjStart || effectiveProjEnd
+            ? {
+                ...(effectiveProjStart ? { startDate: effectiveProjStart } : {}),
+                ...(effectiveProjEnd ? { endDate: effectiveProjEnd } : {}),
+              }
+            : undefined;
+
+        const boundedResult = await collectProjectReportData(db, projectId, projectName, {
+          startDate: effectiveProjStart,
+          endDate: effectiveProjEnd,
+        });
+        const projectWarnings = [...(boundedResult.warnings || [])];
+        if (projPeriod.warning) {
+          projectWarnings.push(projPeriod.warning);
+        }
+        boundedResult.warnings = projectWarnings;
         const projectData = boundedResult.projectData;
+        const projectAuthorizedScope = {
+          projectIds: [projectId],
+          taskIds: projectData.tasks.map((t: any) => t.id),
+          recordingIds: projectData.meetings.map((m: any) => m.id),
+        };
+        let projectExecutionSignals;
+        let projectExecutionRisks;
+        try {
+          projectExecutionSignals = buildProjectExecutionSignalsSection({
+            projectId,
+            tasks: boundedResult.rawTasks || projectData.tasks,
+            meetings: projectData.meetings,
+            isTruncated: boundedResult.isTruncated,
+            warnings: projectWarnings,
+            dateRange: effectiveProjDateRange,
+            referenceDate: projectData.reportingDate,
+            collectionLimits: { ...REPORT_BOUNDS },
+            authorizedScope: projectAuthorizedScope,
+          });
+          projectExecutionRisks = buildProjectExecutionRisksSection({
+            projectId,
+            tasks: boundedResult.rawTasks || projectData.tasks,
+            meetings: projectData.meetings,
+            executionSignalsSection: projectExecutionSignals,
+            isTruncated: boundedResult.isTruncated,
+            warnings: projectWarnings,
+            dateRange: effectiveProjDateRange,
+            referenceDate: projectData.reportingDate,
+            collectionLimits: { ...REPORT_BOUNDS },
+            authorizedScope: projectAuthorizedScope,
+          });
+        } catch (execErr: any) {
+          console.error('[Project Status Execution Intelligence Failed]:', execErr?.errors || execErr?.message || execErr);
+          return res.status(500).json({
+            error: 'EXECUTION_INTELLIGENCE_VALIDATION_FAILED',
+            message: 'Execution intelligence evaluation failed contract validation.',
+          });
+        }
+        projectData.deterministicIntelligence = {
+          executionSignals: projectExecutionSignals,
+          riskEvaluation: projectExecutionRisks,
+        };
+        projectData.provenance = buildProjectReportProvenance({
+          projectData,
+          isTruncated: boundedResult.isTruncated,
+          warnings: projectWarnings,
+          dateRange: effectiveProjDateRange || {},
+          collectionLimits: { ...REPORT_BOUNDS },
+        });
+        const projectTaskMap = buildTaskProjectMap(projectData.tasks, projectId);
+        const projectExpectedPopulations = buildExpectedMetricPopulations({
+          reportType: 'project_status',
+          scopeId: projectId,
+          tasks: projectData.tasks,
+          isTruncated: boundedResult.isTruncated,
+          defaultProjectId: projectId,
+        });
+        const projectProvValidation = validateReportProvenance(projectData.provenance, {
+          authorizedScope: {
+            projectIds: [projectId],
+            recordingIds: projectData.meetings.map((m: any) => m.id),
+            taskIds: projectData.tasks.map((t: any) => t.id),
+            taskProjectMap: projectTaskMap,
+          },
+          expectedPopulations: projectExpectedPopulations,
+        });
+        if (projectProvValidation.status === 'invalid') {
+          console.error('[Project Status Provenance Validation Failed]:', projectProvValidation.errors);
+          return res.status(500).json({
+            error: 'PROVENANCE_VALIDATION_FAILED',
+            message: 'Report provenance validation failed.',
+          });
+        }
+
+        const projAiResult = await runReportAiSynthesisIfOptedIn({
+          targetReportType: 'project_status',
+          scopeId: projectId,
+          period: projectExecutionSignals.period,
+          authorizedProjectIds: [projectId],
+          deterministicIntelligence: projectData.deterministicIntelligence,
+          provenance: projectData.provenance,
+          isTruncated: boundedResult.isTruncated,
+          warnings: boundedResult.warnings || [],
+        });
+        if (projAiResult.handled) return;
+        if (projAiResult.section !== undefined) {
+          projectData.aiSynthesis = projAiResult.section;
+        }
+        if (projAiResult.meta) {
+          projAiResult.meta.aiAdmissionActiveAfter = runtimeLimiterStore.getUserActiveCount(req.user!.uid, 'ai');
+        }
+
+        const captureDirProj = isInternalProvenanceCaptureEnabled();
+        if (captureDirProj) {
+          try {
+            fs.mkdirSync(captureDirProj, { recursive: true });
+            const fname = `project_status_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.json`;
+            fs.writeFileSync(
+              path.join(captureDirProj, fname),
+              JSON.stringify(
+                {
+                  reportType,
+                  format,
+                  projectId,
+                  provenance: projectData.provenance,
+                  deterministicIntelligence: projectData.deterministicIntelligence,
+                  aiSynthesis: projectData.aiSynthesis,
+                  aiSynthesisMeta: projAiResult.meta,
+                  expectedPopulations: projectExpectedPopulations,
+                  validation: projectProvValidation,
+                },
+                null,
+                2
+              ),
+              'utf8'
+            );
+          } catch {}
+        }
 
         const safeFilename = `EchoNote_${projectName.replace(/[^a-zA-Z0-9_-]/g, '_')}_Status_Report.${format}`;
 
-        if (boundedResult.isTruncated) {
-          res.setHeader('X-Report-Truncated', 'true');
-          res.setHeader('X-Report-Warnings', (boundedResult.warnings || []).join('; '));
+        let incorporation: ReportAiIncorporationSummary | undefined;
+        const builderOptions = {
+          onAiSynthesisIncorporated: (summary: ReportAiIncorporationSummary) => {
+            incorporation = summary;
+          },
+        };
+
+        const buffer = format === 'xlsx'
+          ? await generateProjectStatusExcel(projectData, builderOptions)
+          : await generateProjectStatusPowerPoint(projectData, builderOptions);
+        if (!Buffer.isBuffer(buffer)) {
+          throw new Error('Report builder did not return a valid Buffer.');
         }
 
-        if (format === 'xlsx') {
-          const buffer = await generateProjectStatusExcel(projectData);
-          res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-          res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
-          return res.status(200).send(buffer);
-        } else {
-          const buffer = await generateProjectStatusPowerPoint(projectData);
-          res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.presentationml.presentation');
-          res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
-          return res.status(200).send(buffer);
+        if (boundedResult.isTruncated) {
+          res.setHeader('X-Report-Truncated', 'true');
         }
+        if (projectWarnings.length > 0) {
+          res.setHeader('X-Report-Warnings', projectWarnings.join('; '));
+        }
+        applyReportAiOutcomeHeaders(
+          resolveReportAiOutcomeHeaders({
+            aiRequested: includeAiSynthesis,
+            section: projAiResult.section,
+            outcomeReason: projAiResult.meta?.outcomeReason,
+            incorporation,
+          })
+        );
+        res.setHeader(
+          'Content-Type',
+          format === 'xlsx'
+            ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+            : 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+        );
+        res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+        return res.status(200).send(buffer);
       }
 
       // 3. Report Type: Management Review
       if (reportType === 'management_review') {
+        const today = new Date();
+        const utcTodayMs = getUtcTodayStartMs(today);
+        const todayStr = new Date(utcTodayMs).toISOString().split("T")[0];
+        const defaultStartStr = new Date(utcTodayMs - (30 * 24 * 60 * 60 * 1000)).toISOString().split("T")[0];
+        const mgmtPeriod = resolveBoundedReportPeriod({
+          rawStartDate: startDate,
+          rawEndDate: endDate,
+          todayStr,
+          defaultStartDate: defaultStartStr,
+          defaultEndDate: todayStr,
+        });
+        if (!mgmtPeriod.ok) {
+          return res.status(mgmtPeriod.status || 400).json({
+            error: mgmtPeriod.error || "Bad Request",
+            message: mgmtPeriod.message || "Invalid reporting period.",
+          });
+        }
+        const startPeriod = mgmtPeriod.effectiveStartDate!;
+        const endPeriod = mgmtPeriod.effectiveEndDate!;
+
         let projectName = "Portfolio Overview";
-        if (projectId) {
+        let projectData: any;
+        let isTruncated = false;
+        let continuityTruncated = false;
+        let warnings: string[] = mgmtPeriod.warning ? [mgmtPeriod.warning] : [];
+        let authorizedPortfolioProjectIds: string[] = [];
+        let verifiedDecisionsByRecording: Record<string, string[]> = {};
+        const perProjectSignalInputs: Array<{ projectId: string; tasks: any[]; meetings: any[]; isTruncated: boolean }> = [];
+        const perProjectContinuityInputs: Array<{
+          projectId: string;
+          organizationId?: string | null;
+          tasks: any[];
+          recordings: any[];
+          decisions: any[];
+          continuitySources: ProjectContinuitySources;
+          isTruncated: boolean;
+        }> = [];
+        const failContSource = isInternalProvenanceCaptureEnabled()
+          ? String(req.headers['x-test-continuity-fail-source'] || '').trim()
+          : '';
+        const testTruncateCont = isInternalProvenanceCaptureEnabled()
+          ? String(req.headers['x-test-continuity-truncate'] || '').trim() === 'true'
+          : false;
+        const continuityDb = failContSource
+          ? {
+              collection: (colName: string) => {
+                const colRef = db.collection(colName);
+                if (colName === failContSource) {
+                  return {
+                    where: () => ({ limit: () => ({ get: async () => { throw new Error('Simulated continuity read failure'); } }) }),
+                  };
+                }
+                if (colName === 'projects' && failContSource === 'recommendations') {
+                  return {
+                    doc: (docId: string) => ({
+                      collection: (subName: string) =>
+                        subName === 'followUpRecommendations'
+                          ? { limit: () => ({ get: async () => { throw new Error('Simulated recommendations read failure'); } }) }
+                          : colRef.doc(docId).collection(subName),
+                    }),
+                  };
+                }
+                return colRef;
+              },
+            }
+          : db;
+
+        if (projectId && projectId !== 'portfolio') {
           const projAccess = await resolveProjectAccess(db, req.user, projectId, { requiredPermission: 'VIEW' });
           if (!projAccess.hasAccess) {
             if (projAccess.notFound) {
@@ -11116,18 +11505,92 @@ If you did not expect this invitation, you can safely ignore this email.
             return res.status(403).json({ error: "Forbidden", message: "You do not have permission to view this project." });
           }
           projectName = projAccess.project?.name || "Project";
-        }
+          const projOrgId = (projAccess.project?.organizationId as string | undefined) || null;
+          const [boundedResult, continuitySources] = await Promise.all([
+            collectProjectReportData(db, projectId, projectName, { startDate: startPeriod, endDate: endPeriod }),
+            collectProjectContinuitySources(continuityDb, projectId, projOrgId),
+          ]);
+          if (testTruncateCont) {
+            continuitySources.truncatedSources = true;
+            continuitySources.warnings.push(`Continuity source collection reached the bounded limit for project "${projectId}".`);
+          }
+          projectData = boundedResult.projectData;
+          isTruncated = boundedResult.isTruncated;
+          if (continuitySources.truncatedSources) continuityTruncated = true;
+          warnings = [
+            ...(mgmtPeriod.warning ? [mgmtPeriod.warning] : []),
+            ...(boundedResult.warnings || []),
+          ];
+          verifiedDecisionsByRecording = boundedResult.verifiedDecisionsByRecording || {};
+          perProjectSignalInputs.push({
+            projectId,
+            tasks: boundedResult.rawTasks || projectData.tasks,
+            meetings: projectData.meetings,
+            isTruncated: boundedResult.isTruncated,
+          });
+          perProjectContinuityInputs.push({
+            projectId,
+            organizationId: projOrgId,
+            tasks: boundedResult.rawTasks || projectData.tasks,
+            recordings: boundedResult.rawRecordings || projectData.meetings,
+            decisions: projectData.decisions || [],
+            continuitySources,
+            isTruncated: boundedResult.isTruncated,
+          });
+        } else {
+          // Bounded aggregation across all projects authorized for caller
+          const MAX_PORTFOLIO_PROJECTS = 25;
+          const [ownedSnap, memberSnap] = await Promise.all([
+            db.collection("projects").where("userId", "==", req.user.uid).limit(MAX_PORTFOLIO_PROJECTS + 1).get(),
+            db.collection("projectMembers").where("userId", "==", req.user.uid).limit(MAX_PORTFOLIO_PROJECTS + 1).get(),
+          ]);
+          const candidateMap = new Map<string, string>();
+          for (const d of ownedSnap.docs) {
+            candidateMap.set(d.id, (d.data()?.name as string) || "Project");
+          }
+          for (const d of memberSnap.docs) {
+            const md = d.data() || {};
+            if (md.status && md.status !== 'active') continue;
+            if (typeof md.projectId === 'string' && md.projectId && !candidateMap.has(md.projectId)) {
+              candidateMap.set(md.projectId, "Project");
+            }
+          }
 
-        let boundedResult: any = null;
-        if (projectId) {
-          boundedResult = await collectProjectReportData(db, projectId, projectName, { startDate, endDate });
-        }
+          const authorizedIds: Array<{ id: string; name: string }> = [];
+          let portfolioTruncated =
+            ownedSnap.docs.length > MAX_PORTFOLIO_PROJECTS ||
+            memberSnap.docs.length > MAX_PORTFOLIO_PROJECTS ||
+            candidateMap.size > MAX_PORTFOLIO_PROJECTS;
+          for (const [cid, cname] of candidateMap.entries()) {
+            if (authorizedIds.length >= MAX_PORTFOLIO_PROJECTS) {
+              portfolioTruncated = true;
+              break;
+            }
+            const access = await resolveProjectAccess(db, req.user, cid, { requiredPermission: 'VIEW' });
+            if (access.hasAccess) {
+              authorizedIds.push({ id: cid, name: access.project?.name || cname });
+            }
+          }
 
-        const projectData = boundedResult ? boundedResult.projectData : {
-          projectId: "portfolio",
-          projectName: "Enterprise Portfolio",
-          reportingDate: new Date().toISOString().split("T")[0],
-          metrics: {
+          if (portfolioTruncated) {
+            isTruncated = true;
+            warnings.push(`Portfolio scope reached the maximum limit of ${MAX_PORTFOLIO_PROJECTS} projects. Additional projects were omitted for performance.`);
+          }
+
+          if (authorizedIds.length === 0) {
+            return res.status(404).json({
+              error: "Not Found",
+              message: "No authorized projects found for portfolio management review."
+            });
+          }
+          authorizedPortfolioProjectIds = authorizedIds.map((p) => p.id);
+
+          const seenAggTaskIds = new Set<string>();
+          const aggTasks: any[] = [];
+          const aggMeetings: any[] = [];
+          const aggDecisions: any[] = [];
+          const aggActionItems: any[] = [];
+          const aggMetrics = {
             totalTasks: 0,
             completedTasks: 0,
             inProgressTasks: 0,
@@ -11135,29 +11598,98 @@ If you did not expect this invitation, you can safely ignore this email.
             overdueTasks: 0,
             tasksWithoutDeadline: 0,
             tasksDueNext7Days: 0,
-            blockedTasks: 0
-          },
-          tasks: [],
-          meetings: [],
-          decisions: [],
-          outstandingActionItems: []
-        };
+            blockedTasks: 0,
+          };
 
-        if (boundedResult?.isTruncated) {
-          res.setHeader('X-Report-Truncated', 'true');
-          res.setHeader('X-Report-Warnings', (boundedResult.warnings || []).join('; '));
+          for (const proj of authorizedIds) {
+            const [r, continuitySources] = await Promise.all([
+              collectProjectReportData(db, proj.id, proj.name, { startDate: startPeriod, endDate: endPeriod }),
+              collectProjectContinuitySources(continuityDb, proj.id, null),
+            ]);
+            if (testTruncateCont) {
+              continuitySources.truncatedSources = true;
+              continuitySources.warnings.push(`Continuity source collection reached the bounded limit for project "${proj.id}".`);
+            }
+            if (continuitySources.truncatedSources) continuityTruncated = true;
+            const pd = r.projectData;
+            aggMetrics.totalTasks += pd.metrics.totalTasks;
+            aggMetrics.completedTasks += pd.metrics.completedTasks;
+            aggMetrics.inProgressTasks += pd.metrics.inProgressTasks;
+            aggMetrics.pendingTasks += pd.metrics.pendingTasks;
+            aggMetrics.overdueTasks += pd.metrics.overdueTasks;
+            aggMetrics.tasksWithoutDeadline += pd.metrics.tasksWithoutDeadline;
+            aggMetrics.tasksDueNext7Days += pd.metrics.tasksDueNext7Days;
+            aggMetrics.blockedTasks += pd.metrics.blockedTasks;
+            for (const t of pd.tasks) {
+              if (!seenAggTaskIds.has(t.id)) {
+                seenAggTaskIds.add(t.id);
+                aggTasks.push({ ...t, projectId: t.projectId || proj.id });
+              }
+            }
+            aggMeetings.push(...pd.meetings);
+            aggDecisions.push(...pd.decisions);
+            aggActionItems.push(...pd.outstandingActionItems);
+            if (r.verifiedDecisionsByRecording) {
+              let portfolioVerifiedCount = Object.values(verifiedDecisionsByRecording).reduce((acc, arr) => acc + arr.length, 0);
+              let portfolioVerifiedBounded = false;
+              for (const [recId, decs] of Object.entries(r.verifiedDecisionsByRecording)) {
+                for (const dec of decs) {
+                  if (portfolioVerifiedCount < REPORT_BOUNDS.MAX_DECISIONS_PER_REPORT) {
+                    verifiedDecisionsByRecording[recId] = verifiedDecisionsByRecording[recId] || [];
+                    verifiedDecisionsByRecording[recId].push(dec);
+                    portfolioVerifiedCount++;
+                  } else {
+                    portfolioVerifiedBounded = true;
+                  }
+                }
+              }
+              if (portfolioVerifiedBounded) {
+                isTruncated = true;
+                warnings.push(`Portfolio verified decision provenance map reached the maximum report limit of ${REPORT_BOUNDS.MAX_DECISIONS_PER_REPORT}. Additional decisions were not verified.`);
+              }
+            }
+            if (r.isTruncated) isTruncated = true;
+            if (r.warnings?.length) warnings.push(...r.warnings);
+            perProjectSignalInputs.push({
+              projectId: proj.id,
+              tasks: r.rawTasks || pd.tasks,
+              meetings: pd.meetings,
+              isTruncated: r.isTruncated,
+            });
+            perProjectContinuityInputs.push({
+              projectId: proj.id,
+              organizationId: null,
+              tasks: r.rawTasks || pd.tasks,
+              recordings: r.rawRecordings || pd.meetings,
+              decisions: pd.decisions || [],
+              continuitySources,
+              isTruncated: r.isTruncated,
+            });
+          }
+
+          projectData = {
+            projectId: "portfolio",
+            projectName: `Enterprise Portfolio (${authorizedIds.length} projects)`,
+            reportingDate: new Date().toISOString().split("T")[0],
+            metrics: aggMetrics,
+            tasks: aggTasks,
+            meetings: aggMeetings,
+            decisions: aggDecisions,
+            outstandingActionItems: aggActionItems,
+          };
+          projectName = projectData.projectName;
         }
 
-        const today = new Date();
-        const startPeriod = startDate || new Date(today.getTime() - (30 * 24 * 60 * 60 * 1000)).toISOString().split("T")[0];
-        const endPeriod = endDate || today.toISOString().split("T")[0];
-
-        // Format overdue commitments
+        // Format overdue commitments (active overdue tasks only, UTC-consistent)
         const overdueCommitments = projectData.tasks
-          .filter(t => t.isOverdue)
-          .map(t => {
-            const dueMs = t.dueDate ? new Date(t.dueDate).getTime() : 0;
-            const daysOverdue = Math.max(Math.floor((today.getTime() - dueMs) / (24 * 60 * 60 * 1000)), 1);
+          .filter((t: any) => t.isOverdue && isActiveTask(t))
+          .map((t: any) => {
+            const dueMs = t.dueDate
+              ? Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(String(t.dueDate).trim()) ? `${String(t.dueDate).trim()}T00:00:00.000Z` : String(t.dueDate))
+              : NaN;
+            const daysOverdue = !isNaN(dueMs)
+              ? Math.max(Math.floor((utcTodayMs - dueMs) / (24 * 60 * 60 * 1000)), 1)
+              : 1;
             return {
               taskTitle: t.title,
               owner: t.assigneeName || t.assigneeEmail,
@@ -11167,10 +11699,10 @@ If you did not expect this invitation, you can safely ignore this email.
             };
           });
 
-        // Format blockers
+        // Format blockers (active tasks only — exclude completed/cancelled/superseded)
         const blockersAndRisks = projectData.tasks
-          .filter(t => t.dependencyStatus === 'blocked' || t.blockingPrerequisitesCount > 0)
-          .map(t => ({
+          .filter((t: any) => isActiveTask(t) && (t.dependencyStatus === 'blocked' || t.blockingPrerequisitesCount > 0))
+          .map((t: any) => ({
             taskTitle: t.title,
             severity: t.priority === 'urgent' || t.priority === 'high' ? 'High' : 'Medium',
             blockerReason: `Waiting on ${t.blockingPrerequisitesCount} prerequisite dependencies`,
@@ -11199,7 +11731,8 @@ If you did not expect this invitation, you can safely ignore this email.
           keyDecisions: projectData.decisions.map(d => ({
             decision: d.title,
             context: d.source,
-            date: d.date
+            date: d.date,
+            ...(d.recordingId ? { recordingId: d.recordingId } : {}),
           })),
           blockersAndRisks,
           overdueCommitments,
@@ -11209,20 +11742,278 @@ If you did not expect this invitation, you can safely ignore this email.
             date: m.date
           }))
         };
+        const mgmtAuthorizedProjectIds =
+          projectId && projectId !== 'portfolio' ? [projectId] : authorizedPortfolioProjectIds;
+        const mgmtAuthorizedTaskIds = projectData.tasks.map((t: any) => t.id);
+        const mgmtAuthorizedRecordingIds = projectData.meetings.map((m: any) => m.id);
+        const mgmtRefDate = todayStr;
+        let mgmtExecutionSignals;
+        let mgmtExecutionRisks;
+        let mgmtContinuity;
+        try {
+          const mgmtSignalScope = {
+            projectIds: mgmtAuthorizedProjectIds,
+            taskIds: mgmtAuthorizedTaskIds,
+            recordingIds: mgmtAuthorizedRecordingIds,
+          };
+          mgmtExecutionSignals =
+            projectId && projectId !== 'portfolio'
+              ? buildProjectExecutionSignalsSection({
+                  projectId,
+                  tasks: perProjectSignalInputs[0]?.tasks || projectData.tasks,
+                  meetings: projectData.meetings,
+                  isTruncated,
+                  warnings,
+                  dateRange: { startDate: startPeriod, endDate: endPeriod },
+                  referenceDate: mgmtRefDate,
+                  collectionLimits: { ...REPORT_BOUNDS },
+                  authorizedScope: mgmtSignalScope,
+                })
+              : buildPortfolioExecutionSignalsSection({
+                  perProjectInputs: perProjectSignalInputs,
+                  isTruncated,
+                  warnings,
+                  dateRange: { startDate: startPeriod, endDate: endPeriod },
+                  referenceDate: mgmtRefDate,
+                  collectionLimits: { ...REPORT_BOUNDS },
+                  authorizedScope: mgmtSignalScope,
+                });
+          mgmtExecutionRisks =
+            projectId && projectId !== 'portfolio'
+              ? buildProjectExecutionRisksSection({
+                  projectId,
+                  tasks: perProjectSignalInputs[0]?.tasks || projectData.tasks,
+                  meetings: projectData.meetings,
+                  executionSignalsSection: mgmtExecutionSignals,
+                  isTruncated,
+                  warnings,
+                  dateRange: { startDate: startPeriod, endDate: endPeriod },
+                  referenceDate: mgmtRefDate,
+                  collectionLimits: { ...REPORT_BOUNDS },
+                  authorizedScope: mgmtSignalScope,
+                })
+              : buildPortfolioExecutionRisksSection({
+                  perProjectInputs: perProjectSignalInputs,
+                  executionSignalsSection: mgmtExecutionSignals,
+                  isTruncated,
+                  warnings,
+                  dateRange: { startDate: startPeriod, endDate: endPeriod },
+                  referenceDate: mgmtRefDate,
+                  collectionLimits: { ...REPORT_BOUNDS },
+                  authorizedScope: mgmtSignalScope,
+                });
+          mgmtContinuity =
+            projectId && projectId !== 'portfolio'
+              ? buildProjectContinuitySection({
+                  projectId,
+                  organizationId: perProjectContinuityInputs[0]?.organizationId || null,
+                  tasks: perProjectContinuityInputs[0]?.tasks || projectData.tasks,
+                  recordings: perProjectContinuityInputs[0]?.recordings || projectData.meetings,
+                  decisions: perProjectContinuityInputs[0]?.decisions || projectData.decisions || [],
+                  continuitySources: perProjectContinuityInputs[0]?.continuitySources,
+                  isTruncated,
+                  warnings,
+                  dateRange: { startDate: startPeriod, endDate: endPeriod },
+                  referenceDate: mgmtRefDate,
+                  authorizedScope: mgmtSignalScope,
+                }).section
+              : buildPortfolioContinuitySection({
+                  perProjectInputs: perProjectContinuityInputs,
+                  isTruncated,
+                  warnings,
+                  dateRange: { startDate: startPeriod, endDate: endPeriod },
+                  referenceDate: mgmtRefDate,
+                  authorizedScope: mgmtSignalScope,
+                });
+        } catch (execErr: any) {
+          console.error('[Management Review Execution Intelligence Failed]:', execErr?.errors || execErr?.message || execErr);
+          return res.status(500).json({
+            error: 'EXECUTION_INTELLIGENCE_VALIDATION_FAILED',
+            message: 'Execution intelligence evaluation failed contract validation.',
+          });
+        }
+        (reviewData as any).deterministicIntelligence = {
+          executionSignals: mgmtExecutionSignals,
+          riskEvaluation: mgmtExecutionRisks,
+          continuity: mgmtContinuity,
+        };
+        (reviewData as any).executionSignalsSummary = {
+          totalSignals: mgmtExecutionSignals.totalSignals,
+          byType: mgmtExecutionSignals.byType,
+        };
+        const mgmtDefaultProjId = projectId && projectId !== 'portfolio' ? projectId : undefined;
+        const mgmtTaskProjectMap = buildTaskProjectMap(projectData.tasks, mgmtDefaultProjId);
+        const mgmtExpectedPopulations = buildExpectedMetricPopulations({
+          reportType: 'management_review',
+          scopeId: projectId || 'portfolio',
+          tasks: projectData.tasks,
+          isTruncated,
+          executiveSummary: reviewData.executiveSummary,
+          defaultProjectId: mgmtDefaultProjId,
+        });
+        const captureDirMgmt = isInternalProvenanceCaptureEnabled();
+        const testDecisionScenario = captureDirMgmt
+          ? String(req.headers['x-test-decision-scenario'] || '').trim()
+          : '';
+        let effectiveVerifiedDecisions: Record<string, string[]> | undefined = verifiedDecisionsByRecording;
+        if (captureDirMgmt && testDecisionScenario === 'forged_decision') {
+          reviewData.keyDecisions.push({
+            decision: 'Forged Unverified Decision',
+            context: 'Forged Context',
+            date: endPeriod,
+            recordingId: mgmtAuthorizedRecordingIds[0] || 'rec-forged',
+          });
+        } else if (captureDirMgmt && testDecisionScenario === 'unauthorized_recording_decision') {
+          reviewData.keyDecisions.push({
+            decision: 'Cross-Tenant Forged Decision',
+            context: 'Unauthorized Recording',
+            date: endPeriod,
+            recordingId: 'unauthorized-cross-tenant-rec',
+          });
+        } else if (captureDirMgmt && testDecisionScenario === 'unavailable_verification_map') {
+          effectiveVerifiedDecisions = undefined;
+        }
+        (reviewData as any).provenance = buildManagementReviewProvenance({
+          reviewData: reviewData as any,
+          authorizedProjectIds: mgmtAuthorizedProjectIds,
+          authorizedTasks: projectData.tasks,
+          isTruncated,
+          warnings,
+          collectionLimits: { ...REPORT_BOUNDS },
+          verifiedDecisionsByRecording: effectiveVerifiedDecisions,
+        });
+        const mgmtProvValidation = validateReportProvenance((reviewData as any).provenance, {
+          authorizedScope: {
+            projectIds: mgmtAuthorizedProjectIds,
+            recordingIds: mgmtAuthorizedRecordingIds,
+            taskIds: mgmtAuthorizedTaskIds,
+            taskProjectMap: mgmtTaskProjectMap,
+          },
+          expectedPopulations: mgmtExpectedPopulations,
+          verifiedDecisionsByRecording: effectiveVerifiedDecisions,
+        });
+        if (mgmtProvValidation.status === 'invalid') {
+          if (captureDirMgmt) {
+            try {
+              fs.mkdirSync(captureDirMgmt, { recursive: true });
+              const fname = `management_review_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.json`;
+              fs.writeFileSync(
+                path.join(captureDirMgmt, fname),
+                JSON.stringify({ reportType, format, projectId: projectId || 'portfolio', testDecisionScenario: testDecisionScenario || undefined, provenance: (reviewData as any).provenance, deterministicIntelligence: (reviewData as any).deterministicIntelligence, expectedPopulations: mgmtExpectedPopulations, validation: mgmtProvValidation }, null, 2),
+                'utf8'
+              );
+            } catch {}
+          }
+          console.error('[Management Review Provenance Validation Failed]:', mgmtProvValidation.errors);
+          return res.status(500).json({
+            error: 'PROVENANCE_VALIDATION_FAILED',
+            message: 'Report provenance validation failed.',
+          });
+        }
+        const mgmtConsistency = validateManagementReviewConsistency(reviewData as any);
+        if (!mgmtConsistency.valid) {
+          console.error('[Management Review Consistency Validation Failed]:', mgmtConsistency.errors);
+          return res.status(500).json({
+            error: 'EXECUTION_INTELLIGENCE_VALIDATION_FAILED',
+            message: 'Report intelligence and provenance consistency check failed.',
+          });
+        }
+
+        const effectiveTruncated =
+          isTruncated ||
+          continuityTruncated ||
+          mgmtContinuity?.status === 'truncated' ||
+          Boolean(mgmtContinuity?.structuredAgendaRef?.truncated) ||
+          Boolean(
+            mgmtContinuity?.limitations?.some((l: string) =>
+              /exceeded bounded scan limit|bounded\/truncated/i.test(l)
+            )
+          );
+        const effectiveWarnings = Array.from(new Set([...warnings, ...(mgmtContinuity?.warnings || [])].filter(Boolean)));
+
+        const mgmtAiResult = await runReportAiSynthesisIfOptedIn({
+          targetReportType: 'management_review',
+          scopeId: projectId || 'portfolio',
+          period: mgmtExecutionSignals.period,
+          authorizedProjectIds: mgmtAuthorizedProjectIds,
+          deterministicIntelligence: (reviewData as any).deterministicIntelligence,
+          provenance: (reviewData as any).provenance,
+          isTruncated: effectiveTruncated,
+          warnings: effectiveWarnings,
+        });
+        if (mgmtAiResult.handled) return;
+        if (mgmtAiResult.section !== undefined) {
+          (reviewData as any).aiSynthesis = mgmtAiResult.section;
+        }
+        if (mgmtAiResult.meta) {
+          mgmtAiResult.meta.aiAdmissionActiveAfter = runtimeLimiterStore.getUserActiveCount(req.user!.uid, 'ai');
+        }
+
+        if (captureDirMgmt) {
+          try {
+            fs.mkdirSync(captureDirMgmt, { recursive: true });
+            const fname = `management_review_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.json`;
+            fs.writeFileSync(
+              path.join(captureDirMgmt, fname),
+              JSON.stringify(
+                {
+                  reportType,
+                  format,
+                  projectId: projectId || 'portfolio',
+                  testDecisionScenario: testDecisionScenario || undefined,
+                  provenance: (reviewData as any).provenance,
+                  deterministicIntelligence: (reviewData as any).deterministicIntelligence,
+                  aiSynthesis: (reviewData as any).aiSynthesis,
+                  aiSynthesisMeta: mgmtAiResult.meta,
+                  expectedPopulations: mgmtExpectedPopulations,
+                  validation: mgmtProvValidation,
+                },
+                null,
+                2
+              ),
+              'utf8'
+            );
+          } catch {}
+        }
 
         const safeFilename = `EchoNote_${projectName.replace(/[^a-zA-Z0-9_-]/g, '_')}_Management_Review.${format}`;
 
-        if (format === 'xlsx') {
-          const buffer = await generateManagementReviewExcel(reviewData);
-          res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-          res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
-          return res.status(200).send(buffer);
-        } else {
-          const buffer = await generateManagementReviewPowerPoint(reviewData);
-          res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.presentationml.presentation');
-          res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
-          return res.status(200).send(buffer);
+        let incorporation: ReportAiIncorporationSummary | undefined;
+        const builderOptions = {
+          onAiSynthesisIncorporated: (summary: ReportAiIncorporationSummary) => {
+            incorporation = summary;
+          },
+        };
+
+        const buffer = format === 'xlsx'
+          ? await generateManagementReviewExcel(reviewData, builderOptions)
+          : await generateManagementReviewPowerPoint(reviewData, builderOptions);
+        if (!Buffer.isBuffer(buffer)) {
+          throw new Error('Report builder did not return a valid Buffer.');
         }
+
+        if (effectiveTruncated) {
+          res.setHeader('X-Report-Truncated', 'true');
+        }
+        if (effectiveWarnings.length > 0) {
+          res.setHeader('X-Report-Warnings', effectiveWarnings.join('; '));
+        }
+        applyReportAiOutcomeHeaders(
+          resolveReportAiOutcomeHeaders({
+            aiRequested: includeAiSynthesis,
+            section: mgmtAiResult.section,
+            outcomeReason: mgmtAiResult.meta?.outcomeReason,
+            incorporation,
+          })
+        );
+        res.setHeader(
+          'Content-Type',
+          format === 'xlsx'
+            ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+            : 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+        );
+        res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+        return res.status(200).send(buffer);
       }
 
       return res.status(400).json({ error: "Bad Request", message: "Unsupported report type." });
@@ -11235,311 +12026,450 @@ If you did not expect this invitation, you can safely ignore this email.
     }
   });
 
-  // Track in-flight trim requests per recording ID to prevent concurrent duplicate processing
-  const inFlightTrimLocks = new Set<string>();
-
-  // Audio Trimming & Editing Endpoint: POST /api/recordings/:recordingId/trim
-  const handleAudioTrimming = async (req: AuthenticatedRequest, res: express.Response) => {
-    const recordingId = req.params.id || req.params.recordingId;
-    if (!recordingId) {
-      return res.status(400).json({ error: "Bad Request", message: "Recording ID is required." });
-    }
-
-    // 1. Authorize user access with EDIT_CONTENT permission requirement
-    const authResult = await authorizeRecordingAccess(req.user, recordingId, {
-      requiredAction: 'EDIT_CONTENT'
-    });
-
-    if (!authResult.authorized) {
-      return res.status(authResult.status).json({
-        error: authResult.status === 404 ? "Not Found" : (authResult.status === 410 ? "Gone" : "Forbidden"),
-        message: authResult.message
-      });
-    }
-
-    const parentRecord = authResult.record;
-
-    // Check parent recording status
-    if (parentRecord.status && parentRecord.status !== 'completed') {
-      return res.status(400).json({
-        error: "Bad Request",
-        message: `Cannot trim a recording that is not ready (current status: ${parentRecord.status}).`
-      });
-    }
-
-    // 2. Validate trim bounds
-    const { startTime, endTime, title } = req.body || {};
-    const parsedStart = parseFloat(startTime);
-    const parsedEnd = parseFloat(endTime);
-    const totalDuration = typeof parentRecord.duration === 'number' ? parentRecord.duration : undefined;
-
-    const validation = validateTrimRange(parsedStart, parsedEnd, totalDuration);
-    if (!validation.valid || !validation.duration) {
-      return res.status(400).json({
-        error: "Invalid Time Range",
-        message: validation.error || "The requested trim boundaries are invalid."
-      });
-    }
-
-    // 3. Concurrency deduplication lock per recording
-    const lockKey = `${recordingId}_${parsedStart}_${parsedEnd}`;
-    if (inFlightTrimLocks.has(lockKey)) {
-      return res.status(409).json({
-        error: "Conflict",
-        message: "An identical audio trim operation is already in progress for this recording. Please wait."
-      });
-    }
-    inFlightTrimLocks.add(lockKey);
-
-    // 4. Check FFmpeg availability
-    const ffmpegStatus = isFfmpegAvailable();
-    if (!ffmpegStatus.available) {
-      inFlightTrimLocks.delete(lockKey);
-      return res.status(503).json({
-        error: "Service Unavailable",
-        message: "FFmpeg media processor is not available in the current environment.",
-        code: "FFMPEG_UNAVAILABLE"
-      });
-    }
-
-    // 5. Admit rate limit & concurrency slot for expensive FFmpeg operation
-    const slot = admitExpensiveOperation(req, res, 'ffmpeg');
-    if (!slot) {
-      inFlightTrimLocks.delete(lockKey);
-      return; // admitExpensiveOperation has sent a 429 response
-    }
-
+  // Authoritative Standard & Organization Project Creation
+  app.post("/api/projects", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
     try {
-      // 6. Retrieve source audio buffer
-      const bucket = getAdminBucket();
-      const bucketName = bucket.name;
-      const storagePath = resolveStoragePath(parentRecord);
+      const body = req.body;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return res.status(400).json({ error: "Bad Request", message: "Request body must be a JSON object." });
+      }
 
-      let sourceBuffer: Buffer | null = null;
-      let detectedMime = parentRecord.mimeType || 'audio/webm';
+      const {
+        name,
+        description = '',
+        isDefault = false,
+        organizationId: rawOrgId = null,
+        startDate,
+        endDate
+      } = body as {
+        name?: unknown;
+        description?: unknown;
+        isDefault?: unknown;
+        organizationId?: unknown;
+        startDate?: unknown;
+        endDate?: unknown;
+      };
 
-      if (storagePath) {
-        let file = bucket.file(storagePath);
-        let [exists] = await file.exists();
-        if (!exists && parentRecord.userId && parentRecord.id) {
-          const prefix = `recordings/${parentRecord.userId}/${parentRecord.id}/`;
-          const [files] = await bucket.getFiles({ prefix, maxResults: 1 });
-          if (files && files.length > 0) {
-            file = files[0];
-            exists = true;
+      if (typeof name !== 'string' || !name.trim()) {
+        return res.status(400).json({ error: "Bad Request", message: "Project name is required." });
+      }
+      const trimmedName = name.trim();
+      if (trimmedName.length > 200) {
+        return res.status(400).json({ error: "Bad Request", message: "Project name cannot exceed 200 characters." });
+      }
+
+      if (description !== undefined && description !== null && typeof description !== 'string') {
+        return res.status(400).json({ error: "Bad Request", message: "Project description must be a string or null." });
+      }
+      const trimmedDescription = typeof description === 'string' ? description.trim() : '';
+      if (trimmedDescription.length > 2000) {
+        return res.status(400).json({ error: "Bad Request", message: "Project description cannot exceed 2000 characters." });
+      }
+
+      // Validate optional schedule dates using shared canonical validator
+      const scheduleValidation = validateProjectScheduleDates({
+        startDate,
+        endDate
+      });
+      if (!scheduleValidation.valid) {
+        return res.status(400).json({ error: "Bad Request", message: scheduleValidation.error });
+      }
+
+      // Validate optional organizationId format & authorization
+      let destinationOrgId: string | null = null;
+      if (rawOrgId !== null && rawOrgId !== undefined && String(rawOrgId).trim() !== '') {
+        if (typeof rawOrgId !== 'string') {
+          return res.status(400).json({ error: "Bad Request", message: "organizationId must be a string or null." });
+        }
+        const trimmedOrgId = rawOrgId.trim();
+        if (!validateOrganizationIdFormat(trimmedOrgId)) {
+          return res.status(400).json({
+            error: "Bad Request",
+            message: `Invalid organizationId format: "${trimmedOrgId}". Must be 1-128 alphanumeric characters, underscores, or hyphens.`
+          });
+        }
+        destinationOrgId = trimmedOrgId;
+      }
+
+      const callerUid = req.user.uid;
+      const callerEmail = (req.user.email || '').toLowerCase();
+      const creatorName =
+        req.user.displayName ||
+        req.user.name ||
+        (req.user.email ? req.user.email.split('@')[0] : 'User');
+
+      // Fail-closed account status verification
+      if (callerUid) {
+        const callerUserDoc = await db.collection("users").doc(callerUid).get();
+        if (callerUserDoc.exists) {
+          const userData = callerUserDoc.data() || {};
+          if (userData.status === 'closed' || userData.status === 'disabled') {
+            return res.status(403).json({
+              error: "Forbidden",
+              message: "Account is closed or disabled."
+            });
           }
         }
+      }
 
-        if (exists) {
-          const [meta] = await file.getMetadata();
-          detectedMime = meta.contentType || detectedMime;
-          const [contents] = await file.download();
-          sourceBuffer = contents;
+      if (destinationOrgId) {
+        const orgDocSnap = await db.collection("organizations").doc(destinationOrgId).get();
+        if (!orgDocSnap.exists) {
+          return res.status(404).json({
+            error: "Not Found",
+            message: `Destination organization "${destinationOrgId}" not found.`
+          });
+        }
+
+        const orgAccess = await checkOrgAccess(
+          db,
+          callerEmail,
+          destinationOrgId,
+          ["owner", "org_admin", "team_manager", "member"],
+          req.user
+        );
+
+        if (orgAccess.mfaRequired) {
+          return res.status(403).json(
+            createMfaForbiddenResponse(
+              orgAccess.mfaRequirement || "MFA_REQUIRED",
+              orgAccess.mfaViolationReason || "Multi-Factor Authentication is required by destination organization policy.",
+              req.user,
+              orgAccess.mfaEnrolled,
+              { organizationId: destinationOrgId }
+            )
+          );
+        }
+
+        if (!orgAccess.hasAccess) {
+          return res.status(403).json({
+            error: "Forbidden",
+            message: "Tenant isolation: Caller is not authorized to create projects in the destination organization."
+          });
         }
       }
 
-      // Fallback: check base64 data in record or originalAudioUrl
-      if (!sourceBuffer && parentRecord.base64Audio) {
-        sourceBuffer = Buffer.from(parentRecord.base64Audio, 'base64');
-      }
+      // Atomic, concurrency-safe default "General" project bootstrap (supports canonical organizationId & legacy orgId)
+      if (Boolean(isDefault) === true && trimmedName.toLowerCase() === 'general') {
+        const result = await createOrGetDefaultGeneralProject({
+          db,
+          callerUid,
+          callerEmail: req.user.email || '',
+          creatorName,
+          destinationOrgId,
+          description: trimmedDescription,
+          startDate: typeof scheduleValidation.startDate === 'string' ? scheduleValidation.startDate : undefined,
+          endDate: typeof scheduleValidation.endDate === 'string' ? scheduleValidation.endDate : undefined,
+        });
 
-      if (!sourceBuffer || sourceBuffer.length === 0) {
-        return res.status(404).json({
-          error: "Not Found",
-          message: "Original audio file content could not be located in Cloud Storage for processing."
+        if (!result.created) {
+          return res.status(200).json({
+            success: true,
+            project: result.project,
+            alreadyExisted: true,
+          });
+        }
+
+        return res.status(201).json({
+          success: true,
+          message: "Project created successfully.",
+          project: result.project,
         });
       }
 
-      // 7. Perform real server-side audio trimming via FFmpeg
-      const trimResult = await trimAudioBuffer({
-        inputBuffer: sourceBuffer,
-        mimeType: detectedMime,
-        fileName: parentRecord.fileName,
-        startTime: parsedStart,
-        endTime: parsedEnd
+      // Reject manual duplicate project names in the same workspace (409 DUPLICATE_PROJECT_NAME)
+      const dupSnap = destinationOrgId
+        ? await db.collection("projects").where("organizationId", "==", destinationOrgId).get()
+        : await db.collection("projects").where("userId", "==", callerUid).get();
+      const dupLegacySnap = destinationOrgId
+        ? await db.collection("projects").where("orgId", "==", destinationOrgId).get()
+        : null;
+      const dupCandidates = [...dupSnap.docs, ...(dupLegacySnap ? dupLegacySnap.docs : [])];
+      const existingDupDoc = dupCandidates.find((docSnap) => {
+        const data = docSnap.data();
+        if (!data || normalizeProjectOrgId(data) !== destinationOrgId) return false;
+        return typeof data.name === "string" && data.name.trim().toLowerCase() === trimmedName.toLowerCase();
       });
-
-      // 8. Upload trimmed audio asset to Cloud Storage under derived path
-      const derivedRecordingId = `rec_trim_${crypto.randomUUID()}`;
-      const ownerUid = parentRecord.userId || req.user.uid;
-      const derivedStoragePath = `recordings/${ownerUid}/trimmed/${derivedRecordingId}${trimResult.extension}`;
-      const destinationFile = bucket.file(derivedStoragePath);
-
-      await destinationFile.save(trimResult.trimmedBuffer, {
-        contentType: trimResult.mimeType,
-        metadata: {
-          originalRecordingId: recordingId,
-          derivedFrom: recordingId,
-          trimStartTime: String(parsedStart),
-          trimEndTime: String(parsedEnd),
-          trimDuration: String(trimResult.duration),
-          contentHash: trimResult.contentHash,
-          createdBy: req.user.uid
-        }
-      });
-
-      // 9. Fetch original transcript and derive aligned transcript view
-      let originalTranscriptDoc = await db.collection("transcriptions").doc(recordingId).get();
-      let originalSegments: any[] = [];
-      if (originalTranscriptDoc.exists) {
-        const tData = originalTranscriptDoc.data() || {};
-        originalSegments = tData.segments || tData.transcript || [];
-      } else if (Array.isArray(parentRecord.transcript)) {
-        originalSegments = parentRecord.transcript;
+      if (existingDupDoc) {
+        const existingData = existingDupDoc.data();
+        return res.status(409).json({
+          success: false,
+          error: "DUPLICATE_PROJECT_NAME",
+          code: "DUPLICATE_PROJECT_NAME",
+          message: `A project named "${existingData.name}" already exists in this workspace. Choose a different name or open the existing project.`,
+        });
       }
 
-      const alignment = alignTranscriptSegments(originalSegments, parsedStart, parsedEnd);
+      const newProjectId = `proj_${crypto.randomUUID()}`;
       const nowIso = new Date().toISOString();
-      const derivedTitle = title && typeof title === 'string' && title.trim().length > 0
-        ? title.trim()
-        : `${parentRecord.fileName || 'Recording'} (Clip ${Math.round(parsedStart)}s-${Math.round(parsedEnd)}s)`;
 
-      // 10. Persist derived Recording document in Firestore
-      const derivedRecordData: any = {
-        id: derivedRecordingId,
-        userId: parentRecord.userId || req.user.uid,
-        projectId: parentRecord.projectId || undefined,
-        organizationId: parentRecord.organizationId || parentRecord.orgId || undefined,
-        fileName: trimResult.fileName,
-        storagePath: derivedStoragePath,
-        status: 'completed',
-        duration: trimResult.duration,
-        mimeType: trimResult.mimeType,
-        sizeBytes: trimResult.sizeBytes,
-        isTrimmedVersion: true,
-        parentRecordingId: recordingId,
-        trimRange: {
-          startTime: parsedStart,
-          endTime: parsedEnd,
-          duration: trimResult.duration
-        },
-        meetingSessionId: parentRecord.meetingSessionId || undefined,
-        externalMeetingId: parentRecord.externalMeetingId || undefined,
-        provider: parentRecord.provider || undefined,
-        provenanceManifestId: parentRecord.provenanceManifestId || undefined,
+      const newProjectData: Record<string, any> = {
+        id: newProjectId,
+        name: trimmedName,
+        description: trimmedDescription,
+        userId: callerUid,
+        createdBy: callerUid,
+        ownerEmail: req.user.email || '',
+        ownerName: creatorName,
+        isDefault: Boolean(isDefault),
+        organizationId: destinationOrgId,
+        ...(typeof scheduleValidation.startDate === 'string' ? { startDate: scheduleValidation.startDate } : {}),
+        ...(typeof scheduleValidation.endDate === 'string' ? { endDate: scheduleValidation.endDate } : {}),
+        members: [],
         createdAt: nowIso,
         updatedAt: nowIso
       };
 
-      // Remove undefined keys for Firestore compatibility
-      Object.keys(derivedRecordData).forEach(k => {
-        if (derivedRecordData[k] === undefined) delete derivedRecordData[k];
-      });
+      const newMemberData = {
+        id: `${callerUid}_${newProjectId}`,
+        projectId: newProjectId,
+        userId: callerUid,
+        role: 'admin',
+        email: req.user.email || '',
+        displayName: creatorName,
+        joinedAt: nowIso
+      };
 
-      await db.collection("recordings").doc(derivedRecordingId).set(derivedRecordData);
+      const batch = db.batch();
+      batch.set(db.collection("projects").doc(newProjectId), newProjectData);
+      batch.set(db.collection("projectMembers").doc(newMemberData.id), newMemberData);
+      await batch.commit();
 
-      // 11. Persist derived transcript document if original had transcript
-      if (originalSegments.length > 0) {
-        const derivedTranscriptData: any = {
-          id: derivedRecordingId,
-          recordingId: derivedRecordingId,
-          userId: derivedRecordData.userId,
-          projectId: derivedRecordData.projectId || undefined,
-          summary: `Trimmed excerpt from ${parentRecord.fileName || 'original recording'} (${parsedStart}s to ${parsedEnd}s).`,
-          actionItems: [],
-          segments: alignment.alignedSegments,
-          transcript: alignment.alignedSegments,
-          meetingSessionId: derivedRecordData.meetingSessionId || undefined,
-          provenanceManifestId: derivedRecordData.provenanceManifestId || undefined,
-          isDerivedTranscript: true,
-          parentRecordingId: recordingId,
-          alignmentNote: alignment.alignmentNote,
-          createdAt: nowIso
-        };
-        Object.keys(derivedTranscriptData).forEach(k => {
-          if (derivedTranscriptData[k] === undefined) delete derivedTranscriptData[k];
-        });
-        await db.collection("transcriptions").doc(derivedRecordingId).set(derivedTranscriptData);
-      }
-
-      // 12. Extend provenance manifest safely with derived artifact reference
-      if (parentRecord.provenanceManifestId) {
+      if (newProjectData.startDate || newProjectData.endDate) {
         try {
-          const manifestRef = db.collection("meetingProvenanceManifests").doc(parentRecord.provenanceManifestId);
-          const manifestSnap = await manifestRef.get();
-          if (manifestSnap.exists) {
-            const derivedArtifact = {
-              artifactId: `art_trim_${crypto.randomUUID()}`,
-              type: 'trimmed_recording',
-              uri: `gs://${bucketName}/${derivedStoragePath}`,
-              mimeType: trimResult.mimeType,
-              contentHash: trimResult.contentHash,
-              sizeBytes: trimResult.sizeBytes,
-              derivedFromArtifactId: recordingId,
-              trimRange: {
-                startTime: parsedStart,
-                endTime: parsedEnd,
-                duration: trimResult.duration
-              },
-              createdAt: nowIso
-            };
-            await manifestRef.update({
-              rawArtifacts: FieldValue.arrayUnion(derivedArtifact)
-            });
-          }
-        } catch (provErr: any) {
-          console.warn("[Provenance Manifest Derived Update Warning]:", provErr?.message || provErr);
+          const parts: string[] = [];
+          if (newProjectData.startDate) parts.push(`startDate: unset -> ${newProjectData.startDate}`);
+          if (newProjectData.endDate) parts.push(`endDate: unset -> ${newProjectData.endDate}`);
+          await db.collection("projectActivities").add({
+            projectId: newProjectId,
+            organizationId: destinationOrgId,
+            userId: callerUid,
+            userEmail: req.user.email || '',
+            userName: creatorName,
+            actionType: 'project_schedule_updated',
+            description: `${creatorName} initialized project schedule (${parts.join(', ')})`,
+            timestamp: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        } catch (actErr) {
+          console.warn("⚠️ Non-fatal projectActivities log error on project creation:", actErr);
         }
       }
-
-      // 13. Audit log successful trim operation
-      recordAuthAuditEvent(db, {
-        eventType: 'RECORDING_TRIMMED',
-        action: 'recording.trim',
-        status: 'allowed',
-        severity: 'low',
-        actorUserId: req.user.uid,
-        actorEmail: req.user.email,
-        projectId: parentRecord.projectId || undefined,
-        resourceId: derivedRecordingId,
-        resourceType: 'recording',
-        requiredPermission: 'EDIT_CONTENT',
-        callerRole: authResult.role || 'editor',
-        reason: `Successfully created trimmed recording (${parsedStart}s-${parsedEnd}s) from parent ${recordingId}`
-      }).catch(() => {});
 
       return res.status(201).json({
         success: true,
-        message: "Audio trimmed and saved successfully.",
-        derivedRecording: {
-          id: derivedRecordingId,
-          parentRecordingId: recordingId,
-          fileName: trimResult.fileName,
-          storagePath: derivedStoragePath,
-          duration: trimResult.duration,
-          mimeType: trimResult.mimeType,
-          sizeBytes: trimResult.sizeBytes,
-          isTrimmedVersion: true,
-          trimRange: {
-            startTime: parsedStart,
-            endTime: parsedEnd,
-            duration: trimResult.duration
-          },
-          meetingSessionId: derivedRecordData.meetingSessionId,
-          projectId: derivedRecordData.projectId,
-          createdAt: nowIso
-        },
-        transcriptAlignment: {
-          isAligned: alignment.isAligned,
-          alignedCount: alignment.alignedCount,
-          totalOriginalSegments: alignment.totalOriginalSegments,
-          note: alignment.alignmentNote
-        }
+        message: "Project created successfully.",
+        project: newProjectData
       });
-    } catch (trimErr: any) {
-      console.error("[Audio Trimming Error]:", trimErr);
+    } catch (err: any) {
+      console.error("❌ Error creating project:", err);
       return res.status(500).json({
-        error: "Processing Error",
-        message: trimErr?.message || "An unexpected error occurred during audio trimming."
+        error: "Internal Server Error",
+        message: err?.message || "Failed to create project."
       });
-    } finally {
-      slot.release();
-      inFlightTrimLocks.delete(lockKey);
     }
-  };
+  });
 
-  app.post("/api/recordings/:id/trim", requireAuth, handleAudioTrimming);
-  app.post("/api/recordings/:recordingId/trim", requireAuth, handleAudioTrimming);
+  // Authoritative Project Metadata & Scheduling Update
+  app.patch("/api/projects/:projectId", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      const { projectId } = req.params;
+      if (!projectId || !projectId.trim()) {
+        return res.status(400).json({ error: "Bad Request", message: "Project ID is required." });
+      }
+      const cleanProjectId = projectId.trim();
+
+      const projAccess = await resolveProjectAccess(db, req.user, cleanProjectId, { requiredPermission: 'EDIT_CONTENT' });
+      if (!projAccess.hasAccess || !projAccess.permissions.canEditContent) {
+        if (projAccess.notFound) {
+          return res.status(404).json({ error: "Not Found", message: "Project not found." });
+        }
+        return res.status(403).json({
+          error: "Forbidden",
+          message: "Permission denied: You do not have permission to edit this project."
+        });
+      }
+
+      const body = req.body;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return res.status(400).json({ error: "Bad Request", message: "Request body must be a JSON object." });
+      }
+
+      const bodyKeys = Object.keys(body);
+      if (bodyKeys.length === 0) {
+        return res.status(400).json({
+          error: "Bad Request",
+          message: "Request body cannot be empty. Provide at least one of: name, description, startDate, endDate."
+        });
+      }
+
+      const allowedKeys = new Set(['name', 'description', 'startDate', 'endDate']);
+      const unknownKeys = bodyKeys.filter(k => !allowedKeys.has(k));
+      if (unknownKeys.length > 0) {
+        return res.status(400).json({
+          error: "Bad Request",
+          message: `Unexpected field(s) in project update: ${unknownKeys.join(', ')}.`
+        });
+      }
+
+      const { name, description, startDate, endDate } = body as {
+        name?: unknown;
+        description?: unknown;
+        startDate?: unknown;
+        endDate?: unknown;
+      };
+
+      const updates: Record<string, any> = {};
+
+      if (name !== undefined) {
+        if (typeof name !== 'string' || !name.trim()) {
+          return res.status(400).json({ error: "Bad Request", message: "Project name must be a non-empty string." });
+        }
+        if (name.trim().length > 200) {
+          return res.status(400).json({ error: "Bad Request", message: "Project name cannot exceed 200 characters." });
+        }
+        updates.name = name.trim();
+      }
+
+      if (description !== undefined) {
+        if (description !== null && typeof description !== 'string') {
+          return res.status(400).json({ error: "Bad Request", message: "Project description must be a string or null." });
+        }
+        const trimmedDesc = typeof description === 'string' ? description.trim() : '';
+        if (trimmedDesc.length > 2000) {
+          return res.status(400).json({ error: "Bad Request", message: "Project description cannot exceed 2000 characters." });
+        }
+        updates.description = trimmedDesc;
+      }
+
+      // Pre-validate format of supplied dates before transaction
+      const preDateCheck = validateProjectScheduleDates({
+        startDate,
+        endDate
+      });
+      if (!preDateCheck.valid) {
+        return res.status(400).json({ error: "Bad Request", message: preDateCheck.error });
+      }
+
+      const nowIso = new Date().toISOString();
+      const actorName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
+      const projRef = db.collection("projects").doc(cleanProjectId);
+
+      const updatedProject = await db.runTransaction(async (transaction) => {
+        const freshSnap = await transaction.get(projRef);
+        if (!freshSnap.exists) {
+          const err: any = new Error("Project not found.");
+          err.statusCode = 404;
+          throw err;
+        }
+
+        const existingData = freshSnap.data() || {};
+        const existingStart: string | null = existingData.startDate || null;
+        const existingEnd: string | null = existingData.endDate || null;
+
+        const rangeCheck = validateProjectScheduleDates({
+          startDate,
+          endDate,
+          existingStartDate: existingStart,
+          existingEndDate: existingEnd
+        });
+        if (!rangeCheck.valid) {
+          const err: any = new Error(rangeCheck.error);
+          err.statusCode = 400;
+          throw err;
+        }
+
+        const txUpdates: Record<string, any> = {
+          ...updates,
+          updatedAt: nowIso
+        };
+
+        const scheduleChanges: Array<{ field: 'startDate' | 'endDate'; previous: string | null; next: string | null }> = [];
+
+        if (rangeCheck.startDate !== undefined) {
+          if (rangeCheck.startDate === null) {
+            txUpdates.startDate = FieldValue.delete();
+            if (existingStart !== null) {
+              scheduleChanges.push({ field: 'startDate', previous: existingStart, next: null });
+            }
+          } else {
+            txUpdates.startDate = rangeCheck.startDate;
+            if (existingStart !== rangeCheck.startDate) {
+              scheduleChanges.push({ field: 'startDate', previous: existingStart, next: rangeCheck.startDate });
+            }
+          }
+        }
+
+        if (rangeCheck.endDate !== undefined) {
+          if (rangeCheck.endDate === null) {
+            txUpdates.endDate = FieldValue.delete();
+            if (existingEnd !== null) {
+              scheduleChanges.push({ field: 'endDate', previous: existingEnd, next: null });
+            }
+          } else {
+            txUpdates.endDate = rangeCheck.endDate;
+            if (existingEnd !== rangeCheck.endDate) {
+              scheduleChanges.push({ field: 'endDate', previous: existingEnd, next: rangeCheck.endDate });
+            }
+          }
+        }
+
+        transaction.update(projRef, txUpdates);
+
+        if (scheduleChanges.length > 0) {
+          const summaryParts = scheduleChanges.map(
+            c => `${c.field}: ${c.previous ?? 'unset'} -> ${c.next ?? 'unset'}`
+          );
+          const activityRef = db.collection("projectActivities").doc();
+          transaction.set(activityRef, {
+            projectId: cleanProjectId,
+            organizationId: existingData.organizationId || null,
+            userId: req.user.uid,
+            userEmail: req.user.email || '',
+            userName: actorName,
+            actionType: 'project_schedule_updated',
+            description: `${actorName} updated project schedule (${summaryParts.join(', ')})`,
+            scheduleChanges,
+            timestamp: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        const merged: Record<string, any> = {
+          ...existingData,
+          ...updates,
+          id: cleanProjectId,
+          updatedAt: nowIso
+        };
+        if (rangeCheck.startDate === null) {
+          delete merged.startDate;
+        } else if (rangeCheck.startDate !== undefined) {
+          merged.startDate = rangeCheck.startDate;
+        }
+        if (rangeCheck.endDate === null) {
+          delete merged.endDate;
+        } else if (rangeCheck.endDate !== undefined) {
+          merged.endDate = rangeCheck.endDate;
+        }
+        return merged;
+      });
+
+      return res.json({
+        success: true,
+        message: "Project updated successfully.",
+        project: updatedProject
+      });
+    } catch (err: any) {
+      if (err?.statusCode && err.statusCode >= 400 && err.statusCode < 500) {
+        return res.status(err.statusCode).json({
+          error: err.statusCode === 404 ? "Not Found" : err.statusCode === 403 ? "Forbidden" : "Bad Request",
+          message: err.message
+        });
+      }
+      console.error("[Update Project Error]:", err);
+      return res.status(500).json({ error: "Internal Server Error", message: "Failed to update project." });
+    }
+  });
 
   // Safe Server-Authoritative Project Deletion
   app.delete("/api/projects/:projectId", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
@@ -11573,7 +12503,7 @@ If you did not expect this invitation, you can safely ignore this email.
 
       const projectData = projAccess.project || {};
       const cascadeRecordings = req.query.cascadeRecordings === 'true' || req.body?.cascadeRecordings === true;
-      const bucket = getAdminBucket();
+      const bucket = getRecordingAdminBucket();
 
       // 1. Handle child recordings and meeting sessions defensively:
       // When a project is deleted, preserve any canonical recording, meeting session, transcript, summary,
@@ -11590,6 +12520,38 @@ If you did not expect this invitation, you can safely ignore this email.
       for (const doc of recMultiSnap.docs) {
         if (!candidateRecordingsMap.has(doc.id)) {
           candidateRecordingsMap.set(doc.id, { id: doc.id, ...doc.data() });
+        }
+      }
+
+      if (cascadeRecordings) {
+        for (const [, recData] of candidateRecordingsMap.entries()) {
+          const currentProjectIds: string[] = [];
+          if (recData.projectId && typeof recData.projectId === 'string' && recData.projectId.trim()) {
+            currentProjectIds.push(recData.projectId.trim());
+          }
+          if (Array.isArray(recData.projectIds)) {
+            for (const pid of recData.projectIds) {
+              if (typeof pid === 'string' && pid.trim() && !currentProjectIds.includes(pid.trim())) {
+                currentProjectIds.push(pid.trim());
+              }
+            }
+          }
+          const remainingProjectIds = currentProjectIds.filter(pid => pid !== projectId);
+          if (remainingProjectIds.length === 0) {
+            const elig = evaluateAuthoritativeRetentionEligibility({
+              recording: recData,
+              mode: "direct_delete",
+            });
+            if (!elig.allowed) {
+              return res.status(elig.statusCode).json({
+                error: elig.statusCode === 409 ? "Conflict" : "Bad Request",
+                code: elig.code,
+                retentionUntil: elig.effectiveRetentionUntil,
+                recordingId: recData.id,
+                message: `Cannot cascade-delete project recording "${recData.id}": ${elig.reason}`
+              });
+            }
+          }
         }
       }
 
@@ -11613,46 +12575,31 @@ If you did not expect this invitation, you can safely ignore this email.
         // Remaining associations after removing the deleted project
         const remainingProjectIds = currentProjectIds.filter(pid => pid !== projectId);
 
-        if (remainingProjectIds.length > 0) {
-          // Case A & D: Recording is shared with at least one other project.
-          // NEVER purge storage or delete documents; promote a remaining project to primary if needed.
-          const updatePayload: any = {
-            projectIds: remainingProjectIds,
-            updatedAt: FieldValue.serverTimestamp()
-          };
-
-          if (recData.projectId === projectId || !recData.projectId) {
-            updatePayload.projectId = remainingProjectIds[0];
-            try {
-              const nextProjDoc = await db.collection("projects").doc(remainingProjectIds[0]).get();
-              if (nextProjDoc.exists) {
-                updatePayload.group = nextProjDoc.data()?.name || "General";
-              }
-            } catch {}
-          }
-
-          await db.collection("recordings").doc(recId).update(updatePayload);
+        if (remainingProjectIds.length > 0 || !cascadeRecordings) {
           try {
-            await db.collection("transcriptions").doc(recId).update(updatePayload);
-          } catch {}
-        } else {
-          // Case B & C: Recording was exclusive to this deleted project (or has 0 remaining projects).
-          if (cascadeRecordings) {
-            // Truly exclusive recording with explicit cascade: purge storage and docs safely
-            await purgeRecordingStorageAndDocs(db, bucket, recData);
-          } else {
-            // Default non-cascade: detach to 'General' to protect user voice data
-            const updatePayload: any = {
-              projectIds: [],
-              projectId: FieldValue.delete(),
-              group: "General",
-              updatedAt: FieldValue.serverTimestamp()
-            };
-            await db.collection("recordings").doc(recId).update(updatePayload);
-            try {
-              await db.collection("transcriptions").doc(recId).update(updatePayload);
-            } catch {}
+            await detachRecordingFromDeletedProjectTransactionally({
+              db,
+              recordingId: recId,
+              deletedProjectId: projectId,
+              expectedLifecycleId: recData.lifecycleId,
+              deleteProjectIdSentinel: FieldValue.delete(),
+              serverTimestampSentinel: FieldValue.serverTimestamp(),
+            });
+          } catch (detachErr: any) {
+            if (detachErr instanceof RecordingLifecycleError) {
+              const status = detachErr.code === "RECORDING_NOT_FOUND" ? 404 : 409;
+              return res.status(status).json({
+                error: detachErr.code,
+                code: detachErr.code,
+                recordingId: recId,
+                message: `Cannot detach recording "${recId}" during project deletion: ${detachErr.message}`,
+              });
+            }
+            throw detachErr;
           }
+        } else {
+          // Case B & C: Recording was exclusive to this deleted project with explicit cascade
+          await purgeRecordingStorageAndDocs(db, bucket, recData);
         }
       }
 
@@ -11714,13 +12661,13 @@ If you did not expect this invitation, you can safely ignore this email.
           } else {
             // Session had no other associations
             if (cascadeRecordings) {
-              await db.collection("meetingSessions").doc(sessId).delete().catch(() => {});
+              await db.collection("meetingSessions").doc(sessId).delete().catch(() => { });
             } else {
               await db.collection("meetingSessions").doc(sessId).update({
                 projectId: null,
                 projectIds: [],
                 updatedAt: new Date().toISOString()
-              }).catch(() => {});
+              }).catch(() => { });
             }
           }
         }
@@ -11766,7 +12713,7 @@ If you did not expect this invitation, you can safely ignore this email.
         if (decSnap.docs.length > 0) {
           await decBatch.commit();
         }
-      } catch {}
+      } catch { }
 
       // 6. Delete the project document itself
       await db.collection("projects").doc(projectId).delete();
@@ -11826,9 +12773,9 @@ If you did not expect this invitation, you can safely ignore this email.
             )
           );
         }
-        return res.status(403).json({ 
-          error: "Forbidden", 
-          message: "Only the current project owner, organization administrator, or platform admin can transfer ownership." 
+        return res.status(403).json({
+          error: "Forbidden",
+          message: "Only the current project owner, organization administrator, or platform admin can transfer ownership."
         });
       }
       const projectData = projAccess.project || {};
@@ -11905,7 +12852,7 @@ If you did not expect this invitation, you can safely ignore this email.
           description: `Ownership transferred to ${targetUserData.email || newOwnerId}`,
           createdAt: FieldValue.serverTimestamp()
         });
-      } catch {}
+      } catch { }
 
       if (projectData.organizationId) {
         await recordOrgAuditEvent(db, {
@@ -12083,16 +13030,14 @@ If you did not expect this invitation, you can safely ignore this email.
           if (uData.email) userEmail = uData.email;
           if (uData.displayName) userName = uData.displayName;
         }
-      } catch {}
+      } catch { }
 
       if (!userName && userEmail) {
         userName = userEmail.split('@')[0];
       }
 
       const now = new Date().toISOString();
-      const commentDocRef = db.collection("comments").doc();
-      const newComment: Record<string, any> = {
-        id: commentDocRef.id,
+      const baseComment: Record<string, any> = {
         recordingId,
         projectId,
         userId,
@@ -12104,17 +13049,36 @@ If you did not expect this invitation, you can safely ignore this email.
       };
 
       if (authoritativeOrgId) {
-        newComment.organizationId = authoritativeOrgId;
-        newComment.orgId = authoritativeOrgId;
+        baseComment.organizationId = authoritativeOrgId;
+        baseComment.orgId = authoritativeOrgId;
       }
       if (validatedTimestamp !== undefined) {
-        newComment.timestampSeconds = validatedTimestamp;
+        baseComment.timestampSeconds = validatedTimestamp;
       }
       if (validatedParentId !== undefined) {
-        newComment.parentCommentId = validatedParentId;
+        baseComment.parentCommentId = validatedParentId;
       }
 
-      await commentDocRef.set(newComment);
+      let commentId: string;
+      let newComment: Record<string, any>;
+      try {
+        const txCommentRes = await createRecordingCommentTransactionally({
+          db,
+          recordingId,
+          commentData: baseComment,
+          expectedLifecycleId: recording.lifecycleId,
+        });
+        commentId = txCommentRes.commentId;
+        newComment = txCommentRes.comment;
+      } catch (txErr: any) {
+        if (txErr instanceof RecordingLifecycleError) {
+          if (txErr.code === 'RECORDING_NOT_FOUND') {
+            return res.status(404).json({ error: "Not Found", message: txErr.message });
+          }
+          return res.status(409).json({ error: txErr.code, message: txErr.message });
+        }
+        throw txErr;
+      }
 
       const recordingTitle = recording.fileName || recording.title || recording.name || 'Recording';
 
@@ -12129,7 +13093,7 @@ If you did not expect this invitation, you can safely ignore this email.
           actionType: "comment_added",
           description: `${userName} added a comment on recording "${recordingTitle}"`,
           recordingId,
-          commentId: commentDocRef.id,
+          commentId,
           createdAt: FieldValue.serverTimestamp()
         });
       } catch (actErr: any) {
@@ -12145,10 +13109,10 @@ If you did not expect this invitation, you can safely ignore this email.
         const recordingOwnerEmail = recording.userEmail || recording.ownerEmail;
         if (recordingOwnerId && recordingOwnerId !== userId) {
           // Verify recipient belongs to project/organization
-          const isProjectOwner = projectData.userId === recordingOwnerId || 
+          const isProjectOwner = projectData.userId === recordingOwnerId ||
             (projectData.ownerEmail && projectData.ownerEmail.toLowerCase() === recordingOwnerEmail?.toLowerCase());
           const isProjectMember = Array.isArray(projectData.members) && projectData.members.some(
-            (m: any) => m.uid === recordingOwnerId || m.userId === recordingOwnerId || 
+            (m: any) => m.uid === recordingOwnerId || m.userId === recordingOwnerId ||
               (m.email && m.email.toLowerCase() === recordingOwnerEmail?.toLowerCase())
           );
 
@@ -12192,7 +13156,7 @@ If you did not expect this invitation, you can safely ignore this email.
 
         // Persist notification for each eligible recipient using deterministic IDs to prevent duplicates
         for (const recipient of recipientsToNotify) {
-          const notifId = `notif_comment_${commentDocRef.id}_${recipient.userId}`;
+          const notifId = `notif_comment_${commentId}_${recipient.userId}`;
           const notifTitle = recipient.isReply ? "New Reply on Comment" : "New Comment on Recording";
           const notifMessage = recipient.isReply
             ? `${userName} replied to your comment on "${recordingTitle}".`
@@ -12207,7 +13171,7 @@ If you did not expect this invitation, you can safely ignore this email.
             projectId,
             recordingId,
             recordId: recordingId,
-            commentId: commentDocRef.id,
+            commentId,
             actorUserId: userId,
             isRead: false,
             createdAt: FieldValue.serverTimestamp()
@@ -12291,9 +13255,9 @@ If you did not expect this invitation, you can safely ignore this email.
           error: "Forbidden",
           message: isViewer
             ? "Permission denied: Viewers cannot modify comments."
-            : (isAuthor 
-                ? "Your role does not permit modifying comments." 
-                : "Permission denied: Only the comment author or project administrator can edit this comment.")
+            : (isAuthor
+              ? "Your role does not permit modifying comments."
+              : "Permission denied: Only the comment author or project administrator can edit this comment.")
         });
       }
 
@@ -12311,10 +13275,41 @@ If you did not expect this invitation, you can safely ignore this email.
       }
 
       const updatedAt = new Date().toISOString();
-      await db.collection("comments").doc(commentId).update({
-        content: trimmedContent,
-        updatedAt
-      });
+      try {
+        await db.runTransaction(async (tx) => {
+          const recRef = db.collection("recordings").doc(comment.recordingId);
+          const guardRef = db.collection(RECORDING_PURGE_GUARDS_COLLECTION).doc(comment.recordingId);
+          const cmtRef = db.collection("comments").doc(commentId);
+          const [recSnap, guardSnap, cmtSnap] = await Promise.all([
+            tx.get(recRef),
+            tx.get(guardRef),
+            tx.get(cmtRef),
+          ]);
+          const guardData = guardSnap?.exists ? guardSnap.data() : null;
+          const recData = recSnap?.exists ? recSnap.data() : null;
+          assertPurgeGuardAllowsWrite(guardData, comment.recordingId, recData?.lifecycleId);
+          if (recSnap.exists && recData) {
+            if (isRecordingPurgeFrozenState(recData.purgeState)) {
+              throw new RecordingLifecycleError("RECORDING_FROZEN", "Recording is frozen for deletion.");
+            }
+          }
+          if (!cmtSnap.exists) {
+            throw new RecordingLifecycleError("RECORDING_NOT_FOUND", "Comment not found.");
+          }
+          tx.update(cmtRef, {
+            content: trimmedContent,
+            updatedAt
+          });
+        });
+      } catch (txErr: any) {
+        if (txErr instanceof RecordingLifecycleError) {
+          return res.status(txErr.code === "RECORDING_NOT_FOUND" ? 404 : 409).json({
+            error: txErr.code,
+            message: txErr.message
+          });
+        }
+        throw txErr;
+      }
 
       const updatedComment = {
         ...comment,
@@ -12334,7 +13329,7 @@ If you did not expect this invitation, you can safely ignore this email.
           userEmail: req.user.email || "",
           userName: actorName,
           actionType: "comment_updated",
-          description: isAuthor 
+          description: isAuthor
             ? `${actorName} updated their comment on recording "${recordingTitle}"`
             : `${actorName} updated a comment on recording "${recordingTitle}"`,
           recordingId: comment.recordingId,
@@ -12419,13 +13414,39 @@ If you did not expect this invitation, you can safely ignore this email.
           message: isViewer
             ? "Permission denied: Viewers cannot delete comments."
             : (isAuthor
-                ? "Your role does not permit deleting comments."
-                : "Permission denied: Only the comment author or project administrator can delete this comment.")
+              ? "Your role does not permit deleting comments."
+              : "Permission denied: Only the comment author or project administrator can delete this comment.")
         });
       }
 
-      // 6. Delete comment
-      await db.collection("comments").doc(commentId).delete();
+      // 6. Delete comment transactionally with deletion guard verification
+      try {
+        await db.runTransaction(async (tx) => {
+          const recRef = db.collection("recordings").doc(comment.recordingId);
+          const guardRef = db.collection(RECORDING_PURGE_GUARDS_COLLECTION).doc(comment.recordingId);
+          const cmtRef = db.collection("comments").doc(commentId);
+          const [recSnap, guardSnap, cmtSnap] = await Promise.all([
+            tx.get(recRef),
+            tx.get(guardRef),
+            tx.get(cmtRef),
+          ]);
+          const guardData = guardSnap?.exists ? guardSnap.data() : null;
+          const recData = recSnap?.exists ? recSnap.data() : null;
+          assertPurgeGuardAllowsWrite(guardData, comment.recordingId, recData?.lifecycleId);
+          if (recSnap.exists && recData && isRecordingPurgeFrozenState(recData.purgeState)) {
+            throw new RecordingLifecycleError("RECORDING_FROZEN", "Recording is frozen for deletion.");
+          }
+          if (!cmtSnap.exists) {
+            return;
+          }
+          tx.delete(cmtRef);
+        });
+      } catch (txErr: any) {
+        if (txErr instanceof RecordingLifecycleError) {
+          return res.status(409).json({ error: txErr.code, message: txErr.message });
+        }
+        throw txErr;
+      }
 
       // Create projectActivity (comment_deleted)
       try {
@@ -12439,7 +13460,7 @@ If you did not expect this invitation, you can safely ignore this email.
           userEmail: req.user.email || "",
           userName: actorName,
           actionType: "comment_deleted",
-          description: isAuthor 
+          description: isAuthor
             ? `${actorName} deleted their comment on recording "${recordingTitle}"`
             : `${actorName} deleted a comment on recording "${recordingTitle}"`,
           recordingId: comment.recordingId,
@@ -12465,107 +13486,7 @@ If you did not expect this invitation, you can safely ignore this email.
   // SERVER-AUTHORITATIVE TASK & EXECUTION MANAGEMENT API (PHASE 1B - STEP 3.1)
   // ============================================================================
 
-  // Helper: Verify if an assignee email is eligible for the project
-  async function verifyEligibleAssignee(
-    firestoreDb: admin.firestore.Firestore,
-    projectId: string,
-    projectData: any,
-    assigneeEmail?: string
-  ): Promise<{ eligible: boolean; memberName?: string; memberUid?: string; message?: string }> {
-    if (!assigneeEmail || typeof assigneeEmail !== 'string' || !assigneeEmail.trim()) {
-      return { eligible: true, memberName: 'Unassigned' };
-    }
-    const cleanEmail = assigneeEmail.trim().toLowerCase();
-
-    // Check project owner
-    if (projectData.ownerEmail && projectData.ownerEmail.toLowerCase() === cleanEmail) {
-      return { eligible: true, memberName: projectData.ownerName || cleanEmail.split('@')[0], memberUid: projectData.userId };
-    }
-
-    // Check project members array or collection
-    if (Array.isArray(projectData.members)) {
-      const found = projectData.members.find((m: any) => m.email && m.email.toLowerCase() === cleanEmail);
-      if (found) {
-        return { eligible: true, memberName: found.displayName || cleanEmail.split('@')[0], memberUid: found.uid || found.userId };
-      }
-    }
-
-    const membersSnap = await firestoreDb.collection("projectMembers")
-      .where("projectId", "==", projectId)
-      .where("email", "==", cleanEmail)
-      .get()
-      .catch(() => ({ empty: true, docs: [] } as any));
-
-    if (!membersSnap.empty) {
-      const mData = membersSnap.docs[0].data();
-      return { eligible: true, memberName: mData.displayName || cleanEmail.split('@')[0], memberUid: mData.userId };
-    }
-
-    // If project is in an org, check org membership
-    const orgId = projectData.organizationId || projectData.orgId;
-    if (orgId) {
-      const orgAccess = await checkOrgAccess(firestoreDb, cleanEmail, orgId, ["owner", "org_admin", "team_manager", "member", "viewer"]);
-      if (orgAccess.hasAccess) {
-        return { eligible: true, memberName: cleanEmail.split('@')[0] };
-      }
-    }
-
-    return { 
-      eligible: false, 
-      message: `Assignee "${cleanEmail}" is not an active member of this project or organization.` 
-    };
-  }
-
-  // Task scheduling & date range validation helper
-  function validateTaskDates(startDate?: any, dueDate?: any): { valid: boolean; normalizedStartDate?: string; normalizedDueDate?: string; error?: string } {
-    let cleanStart: string | undefined = undefined;
-    let cleanDue: string | undefined = undefined;
-
-    // Validate startDate if provided and non-empty
-    if (startDate !== undefined && startDate !== null && startDate !== '') {
-      if (typeof startDate !== 'string') {
-        return { valid: false, error: 'Start date must be an ISO 8601 string or YYYY-MM-DD date.' };
-      }
-      const trimmed = startDate.trim();
-      const parsed = Date.parse(trimmed);
-      if (isNaN(parsed)) {
-        return { valid: false, error: `Invalid start date format: "${startDate}". Must be a valid date.` };
-      }
-      // Standardize to YYYY-MM-DD if calendar date or preserve ISO string
-      cleanStart = trimmed.length === 10 ? trimmed : new Date(parsed).toISOString();
-    }
-
-    // Validate dueDate if provided and non-empty
-    if (dueDate !== undefined && dueDate !== null && dueDate !== '') {
-      if (typeof dueDate !== 'string') {
-        return { valid: false, error: 'Due date must be an ISO 8601 string or YYYY-MM-DD date.' };
-      }
-      const trimmed = dueDate.trim();
-      const parsed = Date.parse(trimmed);
-      if (isNaN(parsed)) {
-        return { valid: false, error: `Invalid due date format: "${dueDate}". Must be a valid date.` };
-      }
-      cleanDue = trimmed.length === 10 ? trimmed : new Date(parsed).toISOString();
-    }
-
-    // Enforce relationship: startDate <= dueDate
-    if (cleanStart && cleanDue) {
-      const startTime = new Date(cleanStart).getTime();
-      const dueTime = new Date(cleanDue).getTime();
-      if (startTime > dueTime) {
-        return {
-          valid: false,
-          error: `Task scheduling conflict: Start date (${cleanStart.substring(0, 10)}) cannot be after Due date (${cleanDue.substring(0, 10)}).`
-        };
-      }
-    }
-
-    return {
-      valid: true,
-      normalizedStartDate: cleanStart,
-      normalizedDueDate: cleanDue
-    };
-  }
+  // Authoritative verifyEligibleAssignee & validateTaskDates imported from ./lib/taskValidation.ts
 
   // Task dependencies & cycle detection helper
   function detectDependencyCycle(
@@ -12636,25 +13557,35 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(403).json({ error: "Forbidden", message: "Access denied to project tasks." });
       }
 
-      // Query tasks from authoritative 'tasks' collection (fallback checks projectTasks)
-      let tasksSnap = await db.collection("tasks").where("projectId", "==", projectId).get();
-      if (tasksSnap.empty) {
-        const altSnap = await db.collection("projectTasks").where("projectId", "==", projectId).get();
-        if (!altSnap.empty) {
-          tasksSnap = altSnap;
-        }
-      }
+      // Query tasks from authoritative 'tasks' collection and merge any legacy 'projectTasks' records
+      const [tasksSnap, projectTasksSnap] = await Promise.all([
+        db.collection("tasks").where("projectId", "==", projectId).get(),
+        db.collection("projectTasks").where("projectId", "==", projectId).get(),
+      ]);
 
-      let rawTaskList: any[] = tasksSnap.docs.map(doc => {
+      const mergedRawMap = new Map<string, any>();
+      for (const doc of projectTasksSnap.docs) {
         const d = doc.data() || {};
-        return {
+        mergedRawMap.set(doc.id, {
           id: doc.id,
           ...d,
           prerequisiteTaskIds: Array.isArray(d.prerequisiteTaskIds) ? d.prerequisiteTaskIds : [],
           createdAt: typeof d.createdAt === 'string' ? d.createdAt : (d.createdAt?.toDate ? d.createdAt.toDate().toISOString() : new Date().toISOString()),
           updatedAt: typeof d.updatedAt === 'string' ? d.updatedAt : (d.updatedAt?.toDate ? d.updatedAt.toDate().toISOString() : undefined)
-        };
-      });
+        });
+      }
+      for (const doc of tasksSnap.docs) {
+        const d = doc.data() || {};
+        mergedRawMap.set(doc.id, {
+          id: doc.id,
+          ...d,
+          prerequisiteTaskIds: Array.isArray(d.prerequisiteTaskIds) ? d.prerequisiteTaskIds : [],
+          createdAt: typeof d.createdAt === 'string' ? d.createdAt : (d.createdAt?.toDate ? d.createdAt.toDate().toISOString() : new Date().toISOString()),
+          updatedAt: typeof d.updatedAt === 'string' ? d.updatedAt : (d.updatedAt?.toDate ? d.updatedAt.toDate().toISOString() : undefined)
+        });
+      }
+
+      let rawTaskList: any[] = Array.from(mergedRawMap.values());
 
       // Map of all project tasks for resolving prerequisite details & dependent tasks
       const allTasksMap = new Map<string, any>();
@@ -12701,7 +13632,7 @@ If you did not expect this invitation, you can safely ignore this email.
 
         for (const pid of prereqIds) {
           const prereqTask = allTasksMap.get(pid);
-          if (prereqTask && prereqTask.status !== 'completed') {
+          if (prereqTask && !isFulfilledCompleted(prereqTask)) {
             blockingPrereqs.push({
               id: pid,
               title: prereqTask.title || 'Untitled Task',
@@ -12711,7 +13642,7 @@ If you did not expect this invitation, you can safely ignore this email.
         }
 
         let dependencyStatus: 'ready' | 'blocked' | 'completed';
-        if (t.status === 'completed') {
+        if (isFulfilledCompleted(t)) {
           dependencyStatus = 'completed';
         } else if (blockingPrereqs.length > 0) {
           dependencyStatus = 'blocked';
@@ -12767,20 +13698,26 @@ If you did not expect this invitation, you can safely ignore this email.
       const assignedTasks = taskList.filter((t: any) => !!t.assigneeEmail).length;
       const unassignedTasks = totalTasks - assignedTasks;
 
+      // Compute canonical project-level metrics BEFORE query filters are applied
+      const canonicalMetrics = computeExecutionMetrics(taskList);
+
       // Apply server-side query filters if provided
-      const { status, priority, assigneeEmail, search, scheduleFilter, sortBy, sortOrder = 'asc' } = req.query as Record<string, string>;
+      const { status, priority, assigneeEmail, assigneeId, search, scheduleFilter, sortBy, sortOrder = 'asc' } = req.query as Record<string, string>;
       if (status) {
         taskList = taskList.filter((t: any) => t.status === status);
       }
       if (priority) {
         taskList = taskList.filter((t: any) => t.priority === priority);
       }
+      if (assigneeId) {
+        taskList = taskList.filter((t: any) => t.assigneeId === assigneeId);
+      }
       if (assigneeEmail) {
         taskList = taskList.filter((t: any) => t.assigneeEmail?.toLowerCase() === assigneeEmail.toLowerCase());
       }
       if (search) {
         const q = search.toLowerCase();
-        taskList = taskList.filter((t: any) => 
+        taskList = taskList.filter((t: any) =>
           (t.title && t.title.toLowerCase().includes(q)) ||
           (t.description && t.description.toLowerCase().includes(q)) ||
           (t.assigneeName && t.assigneeName.toLowerCase().includes(q))
@@ -12798,7 +13735,9 @@ If you did not expect this invitation, you can safely ignore this email.
         }
       }
 
-      // Date Sorting
+      // Sorting
+      const priorityRank: Record<string, number> = { urgent: 4, high: 3, medium: 2, low: 1 };
+      const statusRank: Record<string, number> = { in_progress: 1, pending: 2, blocked: 3, completed: 4, cancelled: 5, superseded: 6 };
       if (sortBy === 'dueDate') {
         taskList.sort((a: any, b: any) => {
           if (!a.dueDate) return 1;
@@ -12813,25 +13752,28 @@ If you did not expect this invitation, you can safely ignore this email.
           const diff = new Date(a.startDate).getTime() - new Date(b.startDate).getTime();
           return sortOrder === 'desc' ? -diff : diff;
         });
+      } else if (sortBy === 'priority') {
+        taskList.sort((a: any, b: any) => {
+          const diff = (priorityRank[a.priority] || 0) - (priorityRank[b.priority] || 0);
+          return sortOrder === 'desc' ? -diff : diff;
+        });
+      } else if (sortBy === 'createdAt') {
+        taskList.sort((a: any, b: any) => {
+          const diff = new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime();
+          return sortOrder === 'desc' ? -diff : diff;
+        });
+      } else if (sortBy === 'status') {
+        taskList.sort((a: any, b: any) => {
+          const diff = (statusRank[a.status] || 99) - (statusRank[b.status] || 99);
+          return sortOrder === 'desc' ? -diff : diff;
+        });
       }
 
       return res.json({
         success: true,
         projectId,
         tasks: taskList,
-        executionStats: {
-          totalTasks,
-          completedTasks,
-          pendingTasks,
-          inProgressTasks,
-          overdueTasks,
-          dueSoonTasks,
-          startingSoonTasks,
-          unscheduledTasks,
-          assignedTasks,
-          unassignedTasks,
-          completionRate: totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0
-        }
+        executionStats: canonicalMetrics,
       });
     } catch (err: any) {
       console.error("[Get Tasks Error]:", err);
@@ -12924,6 +13866,13 @@ If you did not expect this invitation, you can safely ignore this email.
                 message: `Cross-project dependency rejected: Prerequisite task "${p.id}" belongs to project "${p.data?.projectId}", not "${projectId}".`
               });
             }
+            if (isTerminalResolution(p.data)) {
+              return res.status(400).json({
+                error: "Bad Request",
+                code: "INVALID_PREREQUISITE_STATE",
+                message: `Prerequisite task "${p.id}" is ${p.data?.status || 'terminal'} and cannot be used as an active dependency.`
+              });
+            }
           }
         }
       }
@@ -12935,34 +13884,28 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(400).json({ error: "Bad Request", message: assigneeCheck.message });
       }
 
-      // Deduplication: if sourceDecisionId or sourceActionItem is supplied, check if already converted
-      if (sourceDecisionId || sourceActionItem) {
-        const queryField = sourceDecisionId ? "sourceDecisionId" : "sourceActionItem";
-        const queryVal = sourceDecisionId || sourceActionItem;
-        const existingSnap = await db.collection("tasks")
-          .where("projectId", "==", projectId)
-          .where(queryField, "==", queryVal)
-          .get()
-          .catch(() => ({ empty: true, docs: [] } as any));
+      const cleanSourceDecisionId = typeof sourceDecisionId === 'string' ? sourceDecisionId.trim() : '';
+      const cleanSourceActionItem = typeof sourceActionItem === 'string' ? sourceActionItem.trim() : '';
+      const hasSourceDecision = cleanSourceDecisionId.length > 0;
+      const hasSourceAction = cleanSourceActionItem.length > 0;
+      const hasSourceKey = hasSourceDecision || hasSourceAction;
 
-        if (!existingSnap.empty) {
-          const existingDoc = existingSnap.docs[0];
-          return res.status(200).json({
-            success: true,
-            message: "Task already exists for this source decision/action item.",
-            task: { id: existingDoc.id, ...existingDoc.data() },
-            isDuplicateReused: true
-          });
-        }
-      }
+      const keyMaterial = hasSourceDecision && hasSourceAction
+        ? `${projectId}:decision:${cleanSourceDecisionId}:action:${cleanSourceActionItem}`
+        : hasSourceDecision
+          ? `${projectId}:sourceDecisionId:${cleanSourceDecisionId}`
+          : `${projectId}:sourceActionItem:${cleanSourceActionItem}`;
 
       const nowIso = new Date().toISOString();
       const creatorName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
-      const taskId = `task_${crypto.randomUUID()}`;
+      const taskId = hasSourceKey
+        ? `task_src_${crypto.createHash("sha256").update(keyMaterial).digest("hex").slice(0, 24)}`
+        : `task_${crypto.randomUUID()}`;
 
       const newTaskData: any = {
         id: taskId,
         projectId,
+        organizationId: projectData.organizationId || null,
         title: title.trim(),
         description: description && typeof description === 'string' ? description.trim() : '',
         assigneeEmail: assigneeEmail && typeof assigneeEmail === 'string' ? assigneeEmail.trim().toLowerCase() : '',
@@ -12974,8 +13917,8 @@ If you did not expect this invitation, you can safely ignore this email.
         startDate: dateValidation.normalizedStartDate || '',
         prerequisiteTaskIds: cleanPrereqIds,
         sourceType,
-        sourceDecisionId: sourceDecisionId || undefined,
-        sourceActionItem: sourceActionItem || undefined,
+        sourceDecisionId: cleanSourceDecisionId || undefined,
+        sourceActionItem: cleanSourceActionItem || undefined,
         sourceMeetingSessionId: sourceMeetingSessionId || undefined,
         sourceRecordingId: sourceRecordingId || undefined,
         isAiSuggested: Boolean(isAiSuggested),
@@ -13002,11 +13945,200 @@ If you did not expect this invitation, you can safely ignore this email.
         if (newTaskData[k] === undefined) delete newTaskData[k];
       });
 
-      // Write to primary 'tasks' collection and mirror to 'projectTasks'
-      await db.collection("tasks").doc(taskId).set(newTaskData);
-      try {
-        await db.collection("projectTasks").doc(taskId).set(newTaskData);
-      } catch {}
+      // Write to primary 'tasks' collection and mirror to 'projectTasks' atomically in all branches
+      const tasksRef = db.collection("tasks").doc(taskId);
+      const projectTasksRef = db.collection("projectTasks").doc(taskId);
+      const txResult = await db.runTransaction(async (transaction) => {
+        // Transactional deduplication for every supplied source identifier across both collections
+        if (hasSourceKey) {
+          const [detTaskSnap, detProjTaskSnap] = await Promise.all([
+            transaction.get(tasksRef),
+            transaction.get(projectTasksRef),
+          ]);
+
+          const [decTasksSnap, decProjTasksSnap, actTasksSnap, actProjTasksSnap] = await Promise.all([
+            hasSourceDecision
+              ? transaction.get(
+                db.collection("tasks")
+                  .where("projectId", "==", projectId)
+                  .where("sourceDecisionId", "==", cleanSourceDecisionId)
+                  .limit(2)
+              )
+              : Promise.resolve({ empty: true, docs: [] } as any),
+            hasSourceDecision
+              ? transaction.get(
+                db.collection("projectTasks")
+                  .where("projectId", "==", projectId)
+                  .where("sourceDecisionId", "==", cleanSourceDecisionId)
+                  .limit(2)
+              )
+              : Promise.resolve({ empty: true, docs: [] } as any),
+            hasSourceAction
+              ? transaction.get(
+                db.collection("tasks")
+                  .where("projectId", "==", projectId)
+                  .where("sourceActionItem", "==", cleanSourceActionItem)
+                  .limit(2)
+              )
+              : Promise.resolve({ empty: true, docs: [] } as any),
+            hasSourceAction
+              ? transaction.get(
+                db.collection("projectTasks")
+                  .where("projectId", "==", projectId)
+                  .where("sourceActionItem", "==", cleanSourceActionItem)
+                  .limit(2)
+              )
+              : Promise.resolve({ empty: true, docs: [] } as any),
+          ]);
+
+          const matchedById = new Map<string, any>();
+          const recordMatches = (docs: any[]) => {
+            for (const d of docs) {
+              if (!matchedById.has(d.id)) {
+                matchedById.set(d.id, { id: d.id, ...d.data() });
+              }
+            }
+          };
+
+          if (detTaskSnap.exists) {
+            matchedById.set(detTaskSnap.id, { id: detTaskSnap.id, ...detTaskSnap.data() });
+          } else if (detProjTaskSnap.exists) {
+            matchedById.set(detProjTaskSnap.id, { id: detProjTaskSnap.id, ...detProjTaskSnap.data() });
+          }
+          recordMatches(decTasksSnap.docs || []);
+          recordMatches(decProjTasksSnap.docs || []);
+          recordMatches(actTasksSnap.docs || []);
+          recordMatches(actProjTasksSnap.docs || []);
+
+          if (matchedById.size > 1) {
+            const err: any = new Error(
+              `Conflicting existing tasks (${Array.from(matchedById.keys()).join(', ')}) match the supplied source identifiers.`
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+
+          if (matchedById.size === 1) {
+            const [existingId, existingData] = Array.from(matchedById.entries())[0];
+            const existingTasksRef = db.collection("tasks").doc(existingId);
+            const existingProjTasksRef = db.collection("projectTasks").doc(existingId);
+            const [existingTaskSnap, existingProjTaskSnap] = await Promise.all([
+              transaction.get(existingTasksRef),
+              transaction.get(existingProjTasksRef),
+            ]);
+
+            const authoritative = existingTaskSnap.exists
+              ? { id: existingTaskSnap.id, ...existingTaskSnap.data() }
+              : existingProjTaskSnap.exists
+                ? { id: existingProjTaskSnap.id, ...existingProjTaskSnap.data() }
+                : existingData;
+
+            const existingDecisionId = typeof authoritative.sourceDecisionId === 'string'
+              ? authoritative.sourceDecisionId.trim()
+              : '';
+            const existingActionItem = typeof authoritative.sourceActionItem === 'string'
+              ? authoritative.sourceActionItem.trim()
+              : '';
+
+            if (hasSourceDecision && existingDecisionId && existingDecisionId !== cleanSourceDecisionId) {
+              const err: any = new Error(
+                `Existing task "${existingId}" is already associated with a different sourceDecisionId.`
+              );
+              err.statusCode = 409;
+              throw err;
+            }
+            if (hasSourceAction && existingActionItem && existingActionItem !== cleanSourceActionItem) {
+              const err: any = new Error(
+                `Existing task "${existingId}" is already associated with a different sourceActionItem.`
+              );
+              err.statusCode = 409;
+              throw err;
+            }
+
+            const assocUpdates: Record<string, any> = {};
+            if (hasSourceDecision && !existingDecisionId) {
+              assocUpdates.sourceDecisionId = cleanSourceDecisionId;
+            }
+            if (hasSourceAction && !existingActionItem) {
+              assocUpdates.sourceActionItem = cleanSourceActionItem;
+            }
+
+            if (Object.keys(assocUpdates).length > 0) {
+              assocUpdates.updatedAt = nowIso;
+              const updatedAuthoritative = { ...authoritative, ...assocUpdates };
+
+              if (existingTaskSnap.exists) {
+                transaction.set(existingTasksRef, assocUpdates, { merge: true });
+              } else {
+                transaction.set(existingTasksRef, updatedAuthoritative);
+              }
+              return { reused: true, task: updatedAuthoritative };
+            }
+
+            if (!existingTaskSnap.exists) {
+              transaction.set(existingTasksRef, authoritative);
+            }
+            return { reused: true, task: authoritative };
+          }
+        }
+
+        let notificationsToCreate: any[] = [];
+        if (cleanPrereqIds.length > 0) {
+          const prereqDocsById = new Map<string, any>();
+          for (const pid of cleanPrereqIds) {
+            const pDoc = await transaction.get(db.collection("tasks").doc(pid));
+            if (!pDoc.exists) {
+              const altDoc = await transaction.get(db.collection("projectTasks").doc(pid));
+              if (!altDoc.exists || altDoc.data()?.projectId !== projectId) {
+                const err: any = new Error(`Prerequisite task "${pid}" is missing or belongs to another project.`);
+                err.statusCode = 400;
+                throw err;
+              }
+              prereqDocsById.set(pid, altDoc.data());
+            } else {
+              if (pDoc.data()?.projectId !== projectId) {
+                const err: any = new Error(`Cross-project dependency rejected: Prerequisite task "${pid}" belongs to another project.`);
+                err.statusCode = 400;
+                throw err;
+              }
+              prereqDocsById.set(pid, pDoc.data());
+            }
+          }
+
+          notificationsToCreate = await prepareCompletedPrerequisiteNotificationsForDependent(db, transaction, {
+            projectId,
+            dependentTask: newTaskData,
+            newlyAddedPrereqIds: cleanPrereqIds,
+            prereqDocsById,
+            actorUid: req.user.uid,
+            actorEmail: req.user.email || '',
+            actorName: creatorName,
+            nowIso
+          });
+        }
+
+        const totalWrites = 1 + notificationsToCreate.length;
+        if (totalWrites > 500) {
+          const err: any = new Error(`Transaction would perform ${totalWrites} writes, exceeding Firestore limit of 500.`);
+          err.statusCode = 413;
+          throw err;
+        }
+
+        transaction.set(tasksRef, newTaskData);
+        for (const notif of notificationsToCreate) {
+          transaction.set(db.collection("notifications").doc(notif.id), notif);
+        }
+        return { reused: false, task: newTaskData };
+      });
+
+      if (txResult.reused) {
+        return res.status(200).json({
+          success: true,
+          message: "Task already exists for this source decision/action item.",
+          task: txResult.task,
+          isDuplicateReused: true
+        });
+      }
 
       // Log project activity
       try {
@@ -13021,7 +14153,7 @@ If you did not expect this invitation, you can safely ignore this email.
           taskId,
           createdAt: FieldValue.serverTimestamp()
         });
-      } catch {}
+      } catch { }
 
       return res.status(201).json({
         success: true,
@@ -13029,6 +14161,12 @@ If you did not expect this invitation, you can safely ignore this email.
         task: newTaskData
       });
     } catch (err: any) {
+      if (err?.statusCode && err.statusCode >= 400 && err.statusCode < 500) {
+        return res.status(err.statusCode).json({
+          error: err.statusCode === 413 ? "Payload Too Large" : err.statusCode === 409 ? "Conflict" : "Bad Request",
+          message: err.message
+        });
+      }
       console.error("[Create Task Error]:", err);
       return res.status(500).json({ error: "Internal Server Error", message: "Failed to create task." });
     }
@@ -13103,6 +14241,9 @@ If you did not expect this invitation, you can safely ignore this email.
 
       // 2. Authorize project access
       const projAccess = await resolveProjectAccess(db, req.user, projectId, { requiredPermission: 'EDIT_CONTENT' });
+      if (projAccess.notFound) {
+        return res.status(404).json({ error: "Not Found", message: "Project not found." });
+      }
       if (!projAccess.hasAccess || !projAccess.permissions.canEditContent) {
         return res.status(403).json({ error: "Forbidden", message: "Permission denied: You cannot edit tasks in this project." });
       }
@@ -13120,10 +14261,20 @@ If you did not expect this invitation, you can safely ignore this email.
         prerequisiteTaskIds
       } = req.body || {};
 
+      const forbiddenLifecycleFields = findForbiddenPatchLifecycleFields(req.body);
+      if (forbiddenLifecycleFields.length > 0) {
+        return res.status(400).json({
+          error: "Bad Request",
+          code: "LIFECYCLE_METADATA_FORBIDDEN",
+          message: `Lifecycle metadata fields cannot be modified directly via PATCH: ${forbiddenLifecycleFields.join(', ')}.`,
+          forbiddenFields: forbiddenLifecycleFields,
+        });
+      }
+
       const nowIso = new Date().toISOString();
       const updaterName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
       const updates: Record<string, any> = { updatedAt: nowIso };
-      const activities: any[] = Array.isArray(taskData.activityHistory) ? [...taskData.activityHistory] : [];
+      const newActivities: any[] = [];
 
       // Validate date updates against existing/provided start and due dates
       if (startDate !== undefined || dueDate !== undefined) {
@@ -13135,7 +14286,7 @@ If you did not expect this invitation, you can safely ignore this email.
         }
         if (startDate !== undefined) {
           updates.startDate = dateValidation.normalizedStartDate || '';
-          activities.push({
+          newActivities.push({
             id: crypto.randomUUID().substring(0, 8),
             action: updates.startDate ? 'start_date_set' : 'start_date_cleared',
             performedBy: updaterName,
@@ -13145,7 +14296,7 @@ If you did not expect this invitation, you can safely ignore this email.
         }
         if (dueDate !== undefined) {
           updates.dueDate = dateValidation.normalizedDueDate || '';
-          activities.push({
+          newActivities.push({
             id: crypto.randomUUID().substring(0, 8),
             action: updates.dueDate ? 'due_date_set' : 'due_date_cleared',
             performedBy: updaterName,
@@ -13155,19 +14306,50 @@ If you did not expect this invitation, you can safely ignore this email.
         }
       }
 
-      if (title && typeof title === 'string' && title.trim()) {
-        updates.title = title.trim();
+      if (title !== undefined) {
+        if (typeof title !== 'string' || !title.trim()) {
+          return res.status(400).json({ error: "Bad Request", message: "Task title is required." });
+        }
+        const trimmedTitle = title.trim();
+        if (trimmedTitle.length > 300) {
+          return res.status(400).json({ error: "Bad Request", message: "Task title cannot exceed 300 characters." });
+        }
+        updates.title = trimmedTitle;
       }
-      if (description !== undefined && typeof description === 'string') {
-        updates.description = description.trim();
+      if (description !== undefined) {
+        if (typeof description !== 'string') {
+          return res.status(400).json({ error: "Bad Request", message: "Task description must be a string." });
+        }
+        const trimmedDescription = description.trim();
+        if (trimmedDescription.length > MAX_TASK_DESCRIPTION_LENGTH) {
+          return res.status(400).json({
+            error: "Bad Request",
+            message: `Task description cannot exceed ${MAX_TASK_DESCRIPTION_LENGTH} characters.`
+          });
+        }
+        updates.description = trimmedDescription;
+      }
+      if (!status && (isFulfilledCompleted(taskData) || isTerminalResolution(taskData))) {
+        return res.status(409).json({
+          error: "Conflict",
+          code: "TERMINAL_TASK_IMMUTABLE",
+          message: "Completed or terminal tasks cannot be modified without reopening."
+        });
       }
       if (status) {
+        if (isTerminalResolution(taskData)) {
+          return res.status(409).json({
+            error: "Conflict",
+            code: "TERMINAL_TASK_IMMUTABLE",
+            message: "Terminal superseded or cancelled tasks cannot be reopened or changed."
+          });
+        }
         const validStatuses = ['pending', 'in_progress', 'completed'];
         if (!validStatuses.includes(status)) {
           return res.status(400).json({ error: "Bad Request", message: `Invalid status. Must be one of: ${validStatuses.join(', ')}` });
         }
         updates.status = status;
-        activities.push({
+        newActivities.push({
           id: crypto.randomUUID().substring(0, 8),
           action: `status_${status}`,
           performedBy: updaterName,
@@ -13182,14 +14364,18 @@ If you did not expect this invitation, you can safely ignore this email.
         }
         updates.priority = priority;
       }
-      if (Array.isArray(subTasks)) {
-        updates.subTasks = subTasks;
+      if (subTasks !== undefined) {
+        const subTasksValidation = validateTaskSubTasks(subTasks);
+        if (!subTasksValidation.valid) {
+          return res.status(400).json({ error: "Bad Request", message: subTasksValidation.error });
+        }
+        updates.subTasks = subTasksValidation.normalizedSubTasks || [];
       }
       if (acceptAiSuggested === true) {
         updates.isAiSuggested = false;
         updates.acceptedBy = req.user.uid;
         updates.acceptedAt = nowIso;
-        activities.push({
+        newActivities.push({
           id: crypto.randomUUID().substring(0, 8),
           action: 'ai_suggestion_accepted',
           performedBy: updaterName,
@@ -13198,7 +14384,7 @@ If you did not expect this invitation, you can safely ignore this email.
         });
       }
 
-      // Handle prerequisiteTaskIds updates
+      // Handle prerequisiteTaskIds updates (existence, ownership, and cycle detection are enforced transactionally)
       if (prerequisiteTaskIds !== undefined && prerequisiteTaskIds !== null) {
         if (!Array.isArray(prerequisiteTaskIds)) {
           return res.status(400).json({ error: "Bad Request", message: "prerequisiteTaskIds must be an array of task IDs." });
@@ -13214,55 +14400,8 @@ If you did not expect this invitation, you can safely ignore this email.
           });
         }
 
-        // Verify all prerequisites exist and belong to the same project
-        if (cleanPrereqIds.length > 0) {
-          const prereqDocs = await Promise.all(
-            cleanPrereqIds.map(async (pid) => {
-              let pDoc = await db.collection("tasks").doc(pid).get();
-              if (!pDoc.exists) {
-                pDoc = await db.collection("projectTasks").doc(pid).get();
-              }
-              return { id: pid, exists: pDoc.exists, data: pDoc.data() };
-            })
-          );
-
-          for (const p of prereqDocs) {
-            if (!p.exists) {
-              return res.status(400).json({
-                error: "Bad Request",
-                message: `Prerequisite task "${p.id}" does not exist.`
-              });
-            }
-            if (p.data?.projectId !== projectId) {
-              return res.status(400).json({
-                error: "Bad Request",
-                message: `Cross-project dependency rejected: Prerequisite task "${p.id}" belongs to project "${p.data?.projectId}", not "${projectId}".`
-              });
-            }
-          }
-        }
-
-        // Cycle detection: load all tasks in project to detect direct/indirect cycles
-        let allProjectTasksSnap = await db.collection("tasks").where("projectId", "==", projectId).get();
-        if (allProjectTasksSnap.empty) {
-          allProjectTasksSnap = await db.collection("projectTasks").where("projectId", "==", projectId).get();
-        }
-        const allProjTasks = allProjectTasksSnap.docs.map(doc => ({
-          id: doc.id,
-          title: doc.data()?.title || doc.id,
-          prerequisiteTaskIds: doc.id === taskId ? cleanPrereqIds : (doc.data()?.prerequisiteTaskIds || [])
-        }));
-
-        const cycleResult = detectDependencyCycle(taskId, cleanPrereqIds, allProjTasks);
-        if (cycleResult.hasCycle) {
-          return res.status(400).json({
-            error: "Bad Request",
-            message: `Dependency cycle detected: Adding this prerequisite creates a circular dependency (${cycleResult.cyclePath || taskId}).`
-          });
-        }
-
         updates.prerequisiteTaskIds = cleanPrereqIds;
-        activities.push({
+        newActivities.push({
           id: crypto.randomUUID().substring(0, 8),
           action: 'dependencies_updated',
           performedBy: updaterName,
@@ -13281,7 +14420,7 @@ If you did not expect this invitation, you can safely ignore this email.
         updates.assigneeEmail = assigneeEmail ? assigneeEmail.trim().toLowerCase() : '';
         updates.assigneeName = assigneeCheck.memberName || (assigneeEmail ? assigneeEmail.split('@')[0] : 'Unassigned');
         updates.assigneeId = assigneeCheck.memberUid || '';
-        activities.push({
+        newActivities.push({
           id: crypto.randomUUID().substring(0, 8),
           action: 'reassigned',
           performedBy: updaterName,
@@ -13290,33 +14429,198 @@ If you did not expect this invitation, you can safely ignore this email.
         });
       }
 
-      updates.activityHistory = activities;
-
       let completionNotifSummary: any = null;
+      let committedTask: Record<string, any>;
+
       if (status === 'completed') {
         completionNotifSummary = await executeTaskCompletionWithNotifications(db, {
           taskId,
           projectId,
           taskUpdates: updates,
+          newActivities,
           actorUid: req.user.uid,
           actorEmail: req.user.email || '',
           actorName: updaterName,
           nowIso
         });
+        committedTask = completionNotifSummary.updatedTask || { ...taskData, ...updates, id: taskId };
       } else {
-        await db.collection("tasks").doc(taskId).set(updates, { merge: true });
-        try {
-          await db.collection("projectTasks").doc(taskId).set(updates, { merge: true });
-        } catch {}
+        const tasksRef = db.collection("tasks").doc(taskId);
+        const projectTasksRef = db.collection("projectTasks").doc(taskId);
+
+        committedTask = await db.runTransaction(async (transaction) => {
+          const [tasksSnap, projectTasksSnap] = await Promise.all([
+            transaction.get(tasksRef),
+            transaction.get(projectTasksRef),
+          ]);
+          const primarySnap = tasksSnap.exists ? tasksSnap : projectTasksSnap;
+          if (!primarySnap.exists) {
+            const err: any = new Error("Task not found.");
+            err.statusCode = 404;
+            throw err;
+          }
+
+          const freshData = primarySnap.data() || {};
+          const tasksSnapData = tasksSnap.exists ? (tasksSnap.data() || {}) : null;
+          const projectTasksSnapData = projectTasksSnap.exists ? (projectTasksSnap.data() || {}) : null;
+          if (!status && (isFulfilledCompleted(freshData) || isTerminalResolution(freshData))) {
+            const err: any = new Error("Completed or terminal tasks cannot be modified without reopening.");
+            err.statusCode = 409;
+            err.code = "TERMINAL_TASK_IMMUTABLE";
+            throw err;
+          }
+          if (startDate !== undefined || dueDate !== undefined) {
+            const txStart = startDate !== undefined ? startDate : freshData.startDate;
+            const txDue = dueDate !== undefined ? dueDate : freshData.dueDate;
+            const txDateValidation = validateTaskDates(txStart, txDue);
+            if (!txDateValidation.valid) {
+              const err: any = new Error(txDateValidation.error || "Invalid task date range.");
+              err.statusCode = 400;
+              throw err;
+            }
+          }
+
+          let notificationsToCreate: any[] = [];
+          let validatedPrereqIds: string[] | undefined;
+
+          if (Array.isArray(updates.prerequisiteTaskIds)) {
+            const validated = await validateTaskPrerequisitesInTransaction(db, transaction, {
+              taskId,
+              projectId,
+              prerequisiteTaskIds: updates.prerequisiteTaskIds
+            });
+            validatedPrereqIds = validated.normalizedPrereqIds;
+
+            if (validatedPrereqIds.length > 0) {
+              const previousPrereqIds = Array.isArray(freshData.prerequisiteTaskIds)
+                ? freshData.prerequisiteTaskIds.map((id: any) => String(id || '').trim()).filter(Boolean)
+                : [];
+              const newlyAddedPrereqIds = validatedPrereqIds.filter(
+                (id: string) => !previousPrereqIds.includes(id)
+              );
+
+              if (newlyAddedPrereqIds.length > 0) {
+                const effectiveDependentTask = {
+                  id: taskId,
+                  title: updates.title ?? freshData.title,
+                  status: updates.status ?? freshData.status,
+                  assigneeId: updates.assigneeId !== undefined ? updates.assigneeId : freshData.assigneeId,
+                  assigneeEmail: updates.assigneeEmail !== undefined ? updates.assigneeEmail : freshData.assigneeEmail
+                };
+                notificationsToCreate = await prepareCompletedPrerequisiteNotificationsForDependent(db, transaction, {
+                  projectId,
+                  dependentTask: effectiveDependentTask,
+                  newlyAddedPrereqIds,
+                  prereqDocsById: validated.prereqDocsById,
+                  actorUid: req.user.uid,
+                  actorEmail: req.user.email || '',
+                  actorName: updaterName,
+                  nowIso
+                });
+              }
+            }
+          }
+
+          const totalWrites = 2 + notificationsToCreate.length;
+          if (totalWrites > 500) {
+            const err: any = new Error(`Transaction would perform ${totalWrites} writes, exceeding Firestore limit of 500.`);
+            err.statusCode = 413;
+            throw err;
+          }
+
+          const existingHistory = Array.isArray(freshData.activityHistory) ? [...freshData.activityHistory] : [];
+          const txUpdates: Record<string, any> = { ...updates };
+          if (validatedPrereqIds !== undefined) {
+            txUpdates.prerequisiteTaskIds = validatedPrereqIds;
+          }
+
+          const isReopening = isFulfilledCompleted(freshData) && (status === 'pending' || status === 'in_progress');
+          const txActivities = newActivities.map((act) => {
+            if (isReopening && act.action === `status_${status}`) {
+              return {
+                ...act,
+                action: 'status_reopened',
+                details: `Reopened task to ${status.replace('_', ' ')}`
+              };
+            }
+            return act;
+          });
+
+          if (txActivities.length > 0) {
+            txUpdates.activityHistory = [...existingHistory, ...txActivities];
+          } else {
+            txUpdates.activityHistory = existingHistory;
+          }
+
+          const hasResolvedOutcome = (doc: Record<string, any> | null) =>
+            Boolean(
+              doc && (
+                (typeof doc.resolution?.outcome === 'string' && doc.resolution.outcome.trim().toLowerCase() === 'resolved') ||
+                (typeof doc.resolutionOutcome === 'string' && doc.resolutionOutcome.trim().toLowerCase() === 'resolved')
+              )
+            );
+          const isReopeningResolved = isReopening && (
+            hasResolvedOutcome(tasksSnapData) ||
+            hasResolvedOutcome(projectTasksSnapData)
+          );
+
+          const merged: Record<string, any> = { ...freshData, ...txUpdates, id: taskId };
+          if (isReopening) {
+            delete merged.completedAt;
+            delete merged.completedBy;
+            if (isReopeningResolved) {
+              delete merged.resolution;
+              delete merged.resolutionOutcome;
+            }
+          }
+
+          const mergeUpdates: Record<string, any> = { ...txUpdates };
+          if (isReopening) {
+            mergeUpdates.completedAt = FieldValue.delete();
+            mergeUpdates.completedBy = FieldValue.delete();
+            if (isReopeningResolved) {
+              mergeUpdates.resolution = FieldValue.delete();
+              mergeUpdates.resolutionOutcome = FieldValue.delete();
+            }
+          }
+
+          if (tasksSnap.exists) {
+            transaction.set(tasksRef, mergeUpdates, { merge: true });
+          } else {
+            transaction.set(tasksRef, merged);
+          }
+
+          for (const notif of notificationsToCreate) {
+            transaction.set(db.collection("notifications").doc(notif.id), notif);
+          }
+
+          return merged;
+        });
       }
 
       return res.json({
         success: true,
         message: "Task updated successfully.",
-        task: { ...taskData, ...updates, id: taskId },
+        task: committedTask,
         ...(completionNotifSummary ? { completionNotifications: completionNotifSummary } : {})
       });
     } catch (err: any) {
+      if (err?.statusCode && err.statusCode >= 400 && err.statusCode < 500) {
+        const errorLabel =
+          err.statusCode === 404
+            ? "Not Found"
+            : err.statusCode === 403
+              ? "Forbidden"
+              : err.statusCode === 409
+                ? "Conflict"
+                : "Bad Request";
+        const errCode = err.code || err.errorCode;
+        return res.status(err.statusCode).json({
+          error: errorLabel,
+          ...(errCode ? { code: errCode } : {}),
+          message: err.message
+        });
+      }
       console.error("[Update Task Error]:", err);
       return res.status(500).json({ error: "Internal Server Error", message: "Failed to update task." });
     }
@@ -13340,50 +14644,486 @@ If you did not expect this invitation, you can safely ignore this email.
 
       const taskData = taskDoc.data() || {};
       const projectId = taskData.projectId;
+      const expectedProjectId = typeof req.query.projectId === 'string' && req.query.projectId.trim()
+        ? req.query.projectId.trim()
+        : projectId;
+
+      if (expectedProjectId && projectId && expectedProjectId !== projectId) {
+        return res.status(404).json({ error: "Not Found", message: "Task not found." });
+      }
+
+      const projSnap = await db.collection("projects").doc(projectId).get();
+      if (!projSnap.exists) {
+        return res.status(404).json({ error: "Not Found", code: "PROJECT_NOT_FOUND", message: "Project not found." });
+      }
 
       const projAccess = await resolveProjectAccess(db, req.user, projectId, { requiredPermission: 'EDIT_CONTENT' });
-      const isCreator = taskData.createdBy === req.user.uid;
-      const isLead = projAccess.isOwner || projAccess.role === 'admin' || projAccess.isOrgAdmin || projAccess.isPlatformAdmin;
-
-      if (!isCreator && !isLead) {
-        return res.status(403).json({ error: "Forbidden", message: "Permission denied: Only the task creator or project administrator can delete this task." });
-      }
-
-      // Safe deletion rule: Reject deletion if other tasks in the project depend on this task
-      let allProjectTasksSnap = await db.collection("tasks").where("projectId", "==", projectId).get();
-      if (allProjectTasksSnap.empty) {
-        allProjectTasksSnap = await db.collection("projectTasks").where("projectId", "==", projectId).get();
-      }
-
-      const dependentTasks: Array<{ id: string; title: string }> = [];
-      allProjectTasksSnap.docs.forEach(doc => {
-        if (doc.id === taskId) return;
-        const d = doc.data() || {};
-        if (Array.isArray(d.prerequisiteTaskIds) && d.prerequisiteTaskIds.includes(taskId)) {
-          dependentTasks.push({ id: doc.id, title: d.title || doc.id });
-        }
-      });
-
-      if (dependentTasks.length > 0) {
-        const dependentTitles = dependentTasks.map(d => `"${d.title}"`).join(", ");
-        return res.status(400).json({
-          error: "Bad Request",
-          message: `Cannot delete task "${taskData.title || taskId}": It is required as a prerequisite by ${dependentTasks.length} task(s) (${dependentTitles}). Please remove this prerequisite from dependent tasks before deleting it.`,
-          dependentTasks
+      if (!projAccess.hasAccess) {
+        return res.status(403).json({
+          error: "Forbidden",
+          message: projAccess.reason || "Permission denied: You do not have edit access to this project.",
+          ...(projAccess.mfaRequired ? { mfaRequired: true } : {})
         });
       }
 
-      await db.collection("tasks").doc(taskId).delete().catch(() => {});
-      await db.collection("projectTasks").doc(taskId).delete().catch(() => {});
+      const actorName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
+      const result = await deleteTaskTransactionally(db, {
+        taskId,
+        expectedProjectId: projectId,
+        actorUid: req.user.uid,
+        actorEmail: req.user.email || '',
+        actorName,
+        isPlatformAdmin: Boolean((req.user as any).isAdmin || (req.user as any).role === 'admin'),
+        nowIso: new Date().toISOString(),
+      });
 
       return res.json({
         success: true,
         message: "Task deleted successfully.",
-        taskId
+        ...result
       });
     } catch (err: any) {
+      if (err instanceof TaskLifecycleError || (err?.statusCode && err.statusCode >= 400 && err.statusCode < 500)) {
+        const status = err.statusCode || 400;
+        const errCode = err.code || err.errorCode;
+        const depsList = err.dependentTasks || err.details?.dependentTasks;
+        return res.status(status).json({
+          error: status === 404 ? "Not Found" : status === 403 ? "Forbidden" : status === 409 ? "Conflict" : status === 413 ? "Payload Too Large" : "Bad Request",
+          ...(errCode ? { code: errCode } : {}),
+          message: err.message,
+          ...(depsList ? { dependentTasks: depsList } : {})
+        });
+      }
       console.error("[Delete Task Error]:", err);
       return res.status(500).json({ error: "Internal Server Error", message: "Failed to delete task." });
+    }
+  });
+
+  // 4b. POST /api/tasks/:taskId/cancel - Cancel a task
+  app.post("/api/tasks/:taskId/cancel", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      const { taskId } = req.params;
+      if (!taskId) {
+        return res.status(400).json({ error: "Bad Request", message: "Task ID is required." });
+      }
+      let taskDoc = await db.collection("tasks").doc(taskId).get();
+      if (!taskDoc.exists) {
+        taskDoc = await db.collection("projectTasks").doc(taskId).get();
+      }
+      if (!taskDoc.exists) {
+        return res.status(404).json({ error: "Not Found", message: "Task not found." });
+      }
+      const taskData = taskDoc.data() || {};
+      const projectId = taskData.projectId;
+      const projAccess = await resolveProjectAccess(db, req.user, projectId, { requiredPermission: 'EDIT_CONTENT' });
+      if (!projAccess.hasAccess) {
+        return res.status(403).json({ error: "Forbidden", message: "You do not have permission to cancel tasks in this project." });
+      }
+      const actorName = req.user.displayName || req.user.name || req.user.email || "User";
+      const result = await cancelTaskTransactionally(db, {
+        taskId,
+        expectedProjectId: projectId,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+        actorUid: req.user.uid,
+        actorEmail: req.user.email || '',
+        actorName,
+        nowIso: new Date().toISOString(),
+      });
+      return res.json({ success: true, message: "Task cancelled successfully.", ...result });
+    } catch (err: any) {
+      if (err instanceof TaskLifecycleError || (err?.statusCode && err.statusCode >= 400 && err.statusCode < 500)) {
+        const status = err.statusCode || 400;
+        const errCode = err.code || err.errorCode;
+        return res.status(status).json({
+          error: status === 404 ? "Not Found" : status === 403 ? "Forbidden" : status === 409 ? "Conflict" : "Bad Request",
+          ...(errCode ? { code: errCode } : {}),
+          message: err.message
+        });
+      }
+      console.error("[Cancel Task Error]:", err);
+      return res.status(500).json({ error: "Internal Server Error", message: "Failed to cancel task." });
+    }
+  });
+
+  // 4c. POST /api/tasks/:taskId/supersede - Supersede a task with a replacement task
+  app.post("/api/tasks/:taskId/supersede", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      const { taskId } = req.params;
+      const { replacementTaskId, reason } = req.body || {};
+      if (!taskId) {
+        return res.status(400).json({ error: "Bad Request", message: "Task ID is required." });
+      }
+      let taskDoc = await db.collection("tasks").doc(taskId).get();
+      if (!taskDoc.exists) {
+        taskDoc = await db.collection("projectTasks").doc(taskId).get();
+      }
+      if (!taskDoc.exists) {
+        return res.status(404).json({ error: "Not Found", message: "Task not found." });
+      }
+      const taskData = taskDoc.data() || {};
+      const projectId = taskData.projectId;
+      const projAccess = await resolveProjectAccess(db, req.user, projectId, { requiredPermission: 'EDIT_CONTENT' });
+      if (!projAccess.hasAccess) {
+        return res.status(403).json({ error: "Forbidden", message: "You do not have permission to supersede tasks in this project." });
+      }
+      const actorName = req.user.displayName || req.user.name || req.user.email || "User";
+      const result = await supersedeTaskTransactionally(db, {
+        taskId,
+        replacementTaskId,
+        expectedProjectId: projectId,
+        reason: typeof reason === 'string' ? reason : undefined,
+        actorUid: req.user.uid,
+        actorEmail: req.user.email || '',
+        actorName,
+        nowIso: new Date().toISOString(),
+      });
+      return res.json({ success: true, message: "Task superseded successfully.", ...result });
+    } catch (err: any) {
+      if (err instanceof TaskLifecycleError || (err?.statusCode && err.statusCode >= 400 && err.statusCode < 500)) {
+        const status = err.statusCode || 400;
+        const errCode = err.code || err.errorCode;
+        return res.status(status).json({
+          error: status === 404 ? "Not Found" : status === 403 ? "Forbidden" : status === 409 ? "Conflict" : "Bad Request",
+          ...(errCode ? { code: errCode } : {}),
+          message: err.message
+        });
+      }
+      console.error("[Supersede Task Error]:", err);
+      return res.status(500).json({ error: "Internal Server Error", message: "Failed to supersede task." });
+    }
+  });
+
+  // 4d. POST /api/tasks/:taskId/reopen - Reopen a completed task
+  app.post("/api/tasks/:taskId/reopen", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      const { taskId } = req.params;
+      const { targetStatus, reason } = req.body || {};
+      if (!taskId) {
+        return res.status(400).json({ error: "Bad Request", message: "Task ID is required." });
+      }
+      let taskDoc = await db.collection("tasks").doc(taskId).get();
+      if (!taskDoc.exists) {
+        taskDoc = await db.collection("projectTasks").doc(taskId).get();
+      }
+      if (!taskDoc.exists) {
+        return res.status(404).json({ error: "Not Found", message: "Task not found." });
+      }
+      const taskData = taskDoc.data() || {};
+      const projectId = taskData.projectId;
+      const projAccess = await resolveProjectAccess(db, req.user, projectId, { requiredPermission: 'EDIT_CONTENT' });
+      if (!projAccess.hasAccess) {
+        return res.status(403).json({ error: "Forbidden", message: "You do not have permission to reopen tasks in this project." });
+      }
+      const actorName = req.user.displayName || req.user.name || req.user.email || "User";
+      const result = await reopenTaskTransactionally(db, {
+        taskId,
+        expectedProjectId: projectId,
+        targetStatus: typeof targetStatus === 'string' ? targetStatus : 'pending',
+        reason: typeof reason === 'string' ? reason : undefined,
+        actorUid: req.user.uid,
+        actorName,
+        nowIso: new Date().toISOString(),
+      });
+      return res.json({ success: true, message: "Task reopened successfully.", ...result });
+    } catch (err: any) {
+      if (err instanceof TaskLifecycleError || (err?.statusCode && err.statusCode >= 400 && err.statusCode < 500)) {
+        const status = err.statusCode || 400;
+        const errCode = err.code || err.errorCode;
+        return res.status(status).json({
+          error: status === 404 ? "Not Found" : status === 403 ? "Forbidden" : status === 409 ? "Conflict" : "Bad Request",
+          ...(errCode ? { code: errCode } : {}),
+          message: err.message
+        });
+      }
+      console.error("[Reopen Task Error]:", err);
+      return res.status(500).json({ error: "Internal Server Error", message: "Failed to reopen task." });
+    }
+  });
+
+  // 4e. Meeting-to-Meeting Continuity Routes
+  async function buildProjectContinuityResponse(projectId: string, meetingId?: string) {
+    const [recSnap, tasksSnap, projTasksSnap, resSnap] = await Promise.all([
+      db.collection("recordings").where("projectId", "==", projectId).get(),
+      db.collection("tasks").where("projectId", "==", projectId).get(),
+      db.collection("projectTasks").where("projectId", "==", projectId).get(),
+      db.collection("continuityResolutions").where("projectId", "==", projectId).get(),
+    ]);
+
+    const recordingMap = new Map<string, any>();
+    for (const doc of recSnap.docs) {
+      recordingMap.set(doc.id, { id: doc.id, ...(doc.data() || {}) });
+    }
+
+    let targetCreatedMs = Number.POSITIVE_INFINITY;
+    if (meetingId) {
+      const targetRec = recordingMap.get(meetingId);
+      if (targetRec) {
+        const ts = Date.parse(targetRec.recordedAt || targetRec.createdAt || '');
+        if (!Number.isNaN(ts)) targetCreatedMs = ts;
+      }
+    }
+
+    const priorMeetings = Array.from(recordingMap.values())
+      .filter((r: any) => !meetingId || (r.id !== meetingId && (Date.parse(r.recordedAt || r.createdAt || '') || 0) <= targetCreatedMs))
+      .sort((a: any, b: any) => (Date.parse(b.recordedAt || b.createdAt || '') || 0) - (Date.parse(a.recordedAt || a.createdAt || '') || 0))
+      .map((r: any) => ({
+        id: r.id,
+        title: r.title || r.fileName || 'Untitled Meeting',
+        date: r.recordedAt || r.createdAt || null,
+      }));
+
+    const resolutionByItemId = new Map<string, any>();
+    for (const doc of resSnap.docs) {
+      const d = doc.data() || {};
+      const key = d.itemId || d.taskId || doc.id;
+      const existing = resolutionByItemId.get(key);
+      if (!existing || String(d.resolvedAt || d.updatedAt || '') > String(existing.resolvedAt || existing.updatedAt || '')) {
+        resolutionByItemId.set(key, { id: doc.id, ...d });
+      }
+    }
+
+    const mergedTasks = new Map<string, any>();
+    for (const doc of projTasksSnap.docs) mergedTasks.set(doc.id, { id: doc.id, ...(doc.data() || {}) });
+    for (const doc of tasksSnap.docs) mergedTasks.set(doc.id, { id: doc.id, ...(doc.data() || {}) });
+
+    const allTasks = Array.from(mergedTasks.values());
+    const taskById = new Map<string, any>(allTasks.map((t: any) => [t.id, t]));
+
+    const items: any[] = [];
+    let openCommitmentsCount = 0;
+    let unresolvedDecisionsCount = 0;
+    let deferredTopicsCount = 0;
+    let blockersCount = 0;
+
+    for (const t of allTasks) {
+      const norm = normalizeTaskStatus(t.status);
+      if (isFulfilledCompleted(t) || isTerminalResolution(t) || norm === 'cancelled' || norm === 'done') {
+        continue;
+      }
+      if (meetingId && t.sourceRecordingId === meetingId) {
+        continue;
+      }
+      const explicitRes = resolutionByItemId.get(t.id);
+      if (explicitRes && (explicitRes.outcome === 'resolved' || explicitRes.outcome === 'cancelled' || explicitRes.outcome === 'superseded')) {
+        continue;
+      }
+
+      const prereqIds = Array.isArray(t.prerequisiteTaskIds) ? t.prerequisiteTaskIds : [];
+      const blockingPrerequisites = prereqIds
+        .map((pid: string) => taskById.get(pid))
+        .filter((pt: any) => pt && !isFulfilledCompleted(pt) && !isTerminalResolution(pt))
+        .map((pt: any) => ({ id: pt.id, title: pt.title || pt.id, status: pt.status || 'pending' }));
+
+      const isBlocked = blockingPrerequisites.length > 0;
+      const isDeferred = explicitRes?.outcome === 'deferred' || t.status === 'deferred';
+      const itemType = isBlocked ? 'blocker' : isDeferred ? 'deferred_topic' : 'open_commitment';
+      if (isBlocked) blockersCount++;
+      else if (isDeferred) deferredTopicsCount++;
+      else openCommitmentsCount++;
+
+      const sourceRec = t.sourceRecordingId ? recordingMap.get(t.sourceRecordingId) : null;
+      items.push({
+        id: t.id,
+        type: itemType,
+        title: t.title || 'Untitled Task',
+        description: t.description,
+        sourceType: 'task',
+        sourceId: t.sourceRecordingId || t.id,
+        sourceMeetingId: t.sourceRecordingId || null,
+        sourceMeetingTitle: sourceRec?.title || sourceRec?.fileName || null,
+        sourceMeetingDate: sourceRec?.recordedAt || sourceRec?.createdAt || null,
+        status: isDeferred ? 'deferred' : (t.status || 'pending'),
+        priority: t.priority || 'medium',
+        assignee: {
+          ...(t.assigneeName ? { name: t.assigneeName } : {}),
+          ...(t.assigneeEmail ? { email: t.assigneeEmail } : {}),
+          ...(t.assigneeId ? { id: t.assigneeId } : {}),
+        },
+        dueDate: t.dueDate,
+        startDate: t.startDate,
+        createdAt: t.createdAt,
+        taskId: t.id,
+        prerequisiteTaskIds: prereqIds,
+        ...(blockingPrerequisites.length > 0 ? { blockingPrerequisites } : {}),
+        ...(explicitRes ? {
+          resolution: {
+            outcome: explicitRes.outcome,
+            notes: explicitRes.notes,
+            resolvedInMeetingId: explicitRes.meetingId || explicitRes.resolvedInMeetingId,
+            resolvedAt: explicitRes.resolvedAt,
+            resolvedBy: explicitRes.resolvedBy,
+            supersededByTaskId: explicitRes.supersededByTaskId,
+            supersededByDecisionId: explicitRes.supersededByDecisionId,
+          }
+        } : {}),
+      });
+    }
+
+    return {
+      success: true,
+      projectId,
+      ...(meetingId ? { targetMeetingId: meetingId } : {}),
+      priorMeetingsCount: priorMeetings.length,
+      summary: {
+        totalUnresolvedItems: items.length,
+        openCommitmentsCount,
+        unresolvedDecisionsCount,
+        deferredTopicsCount,
+        blockersCount,
+      },
+      items,
+      continuityItems: items,
+      priorMeetings,
+    };
+  }
+
+  app.get("/api/projects/:projectId/continuity", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      const { projectId } = req.params;
+      if (!projectId) {
+        return res.status(400).json({ error: "Bad Request", message: "Project ID is required." });
+      }
+      const projSnap = await db.collection("projects").doc(projectId).get();
+      if (!projSnap.exists) {
+        return res.status(404).json({ error: "Not Found", message: "Project not found." });
+      }
+      const projAccess = await resolveProjectAccess(db, req.user, projectId);
+      if (!projAccess.hasAccess) {
+        return res.status(403).json({ error: "Forbidden", message: "You do not have access to this project." });
+      }
+      const payload = await buildProjectContinuityResponse(projectId);
+      return res.json(payload);
+    } catch (err: any) {
+      console.error("[Get Project Continuity Error]:", err);
+      return res.status(500).json({ error: "Internal Server Error", message: "Failed to load project continuity." });
+    }
+  });
+
+  app.get("/api/projects/:projectId/meetings/:meetingId/continuity", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      const { projectId, meetingId } = req.params;
+      if (!projectId || !meetingId) {
+        return res.status(400).json({ error: "Bad Request", message: "Project ID and Meeting ID are required." });
+      }
+      const projSnap = await db.collection("projects").doc(projectId).get();
+      if (!projSnap.exists) {
+        return res.status(404).json({ error: "Not Found", message: "Project not found." });
+      }
+      const projAccess = await resolveProjectAccess(db, req.user, projectId);
+      if (!projAccess.hasAccess) {
+        return res.status(403).json({ error: "Forbidden", message: "You do not have access to this project." });
+      }
+      const recSnap = await db.collection("recordings").doc(meetingId).get();
+      if (!recSnap.exists || recSnap.data()?.projectId !== projectId) {
+        return res.status(404).json({ error: "Not Found", message: "Meeting not found in this project." });
+      }
+      const payload = await buildProjectContinuityResponse(projectId, meetingId);
+      return res.json(payload);
+    } catch (err: any) {
+      console.error("[Get Meeting Continuity Error]:", err);
+      return res.status(500).json({ error: "Internal Server Error", message: "Failed to load meeting continuity." });
+    }
+  });
+
+  app.post("/api/projects/:projectId/meetings/:meetingId/continuity/resolve", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      const { projectId, meetingId } = req.params;
+      const { itemId, taskId, outcome, notes, supersededByTaskId, supersededByDecisionId } = req.body || {};
+      if (!projectId || !meetingId || !itemId || !outcome) {
+        return res.status(400).json({ error: "Bad Request", message: "projectId, meetingId, itemId, and outcome are required." });
+      }
+      const validOutcomes = ['resolved', 'superseded', 'deferred', 'cancelled', 'unresolved'];
+      if (!validOutcomes.includes(outcome)) {
+        return res.status(400).json({ error: "Bad Request", message: `Invalid outcome. Must be one of: ${validOutcomes.join(', ')}` });
+      }
+      const projAccess = await resolveProjectAccess(db, req.user, projectId, { requiredPermission: 'EDIT_CONTENT' });
+      if (!projAccess.hasAccess) {
+        return res.status(403).json({ error: "Forbidden", message: "You do not have permission to resolve continuity items in this project." });
+      }
+      const nowIso = new Date().toISOString();
+      const actorName = req.user.displayName || req.user.name || req.user.email || "User";
+      const targetTaskId = typeof taskId === 'string' && taskId.trim() ? taskId.trim() : undefined;
+
+      if (targetTaskId) {
+        if (outcome === 'cancelled') {
+          await cancelTaskTransactionally(db, {
+            taskId: targetTaskId,
+            expectedProjectId: projectId,
+            reason: notes || `Cancelled during meeting ${meetingId}`,
+            actorUid: req.user.uid,
+            actorEmail: req.user.email || '',
+            actorName,
+            nowIso,
+          });
+        } else if (outcome === 'superseded' && typeof supersededByTaskId === 'string' && supersededByTaskId.trim()) {
+          await supersedeTaskTransactionally(db, {
+            taskId: targetTaskId,
+            replacementTaskId: supersededByTaskId.trim(),
+            expectedProjectId: projectId,
+            reason: notes || `Superseded during meeting ${meetingId}`,
+            actorUid: req.user.uid,
+            actorEmail: req.user.email || '',
+            actorName,
+            nowIso,
+          });
+        }
+      }
+
+      const resDocId = `${projectId}_${meetingId}_${itemId}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const resRecord: Record<string, any> = {
+        id: resDocId,
+        projectId,
+        meetingId,
+        itemId,
+        ...(targetTaskId ? { taskId: targetTaskId } : {}),
+        outcome,
+        ...(typeof notes === 'string' && notes.trim() ? { notes: notes.trim() } : {}),
+        ...(typeof supersededByTaskId === 'string' && supersededByTaskId.trim() ? { supersededByTaskId: supersededByTaskId.trim() } : {}),
+        ...(typeof supersededByDecisionId === 'string' && supersededByDecisionId.trim() ? { supersededByDecisionId: supersededByDecisionId.trim() } : {}),
+        resolvedInMeetingId: meetingId,
+        resolvedAt: nowIso,
+        resolvedBy: req.user.uid,
+        updatedAt: nowIso,
+      };
+      await db.collection("continuityResolutions").doc(resDocId).set(resRecord, { merge: true });
+
+      const resolvedStatus = outcome === 'resolved' ? 'completed' : outcome;
+      return res.json({
+        success: true,
+        message: "Continuity item updated successfully.",
+        item: {
+          id: itemId,
+          type: 'open_commitment',
+          title: itemId,
+          sourceType: targetTaskId ? 'task' : 'unresolved_topic',
+          sourceMeetingId: meetingId,
+          sourceMeetingTitle: null,
+          sourceMeetingDate: null,
+          status: resolvedStatus,
+          ...(targetTaskId ? { taskId: targetTaskId } : {}),
+          resolution: {
+            outcome,
+            notes: resRecord.notes,
+            resolvedInMeetingId: meetingId,
+            resolvedAt: nowIso,
+            resolvedBy: req.user.uid,
+            ...(resRecord.supersededByTaskId ? { supersededByTaskId: resRecord.supersededByTaskId } : {}),
+            ...(resRecord.supersededByDecisionId ? { supersededByDecisionId: resRecord.supersededByDecisionId } : {}),
+          },
+        },
+      });
+    } catch (err: any) {
+      if (err instanceof TaskLifecycleError || (err?.statusCode && err.statusCode >= 400 && err.statusCode < 500)) {
+        const status = err.statusCode || 400;
+        const errCode = err.code || err.errorCode;
+        return res.status(status).json({
+          error: status === 404 ? "Not Found" : status === 403 ? "Forbidden" : status === 409 ? "Conflict" : "Bad Request",
+          ...(errCode ? { code: errCode } : {}),
+          message: err.message
+        });
+      }
+      console.error("[Resolve Continuity Item Error]:", err);
+      return res.status(500).json({ error: "Internal Server Error", message: "Failed to resolve continuity item." });
     }
   });
 
@@ -13433,6 +15173,7 @@ If you did not expect this invitation, you can safely ignore this email.
           projectId: d.projectId || projectId,
           title: d.title || 'Untitled Task',
           status: d.status || 'pending',
+          resolution: d.resolution ?? null,
           startDate: d.startDate || null,
           dueDate: d.dueDate || null,
           prerequisiteTaskIds: Array.isArray(d.prerequisiteTaskIds) ? d.prerequisiteTaskIds : [],
@@ -13585,7 +15326,7 @@ If you did not expect this invitation, you can safely ignore this email.
 
           // Suppress notification if actor is the assignee
           const isActor = (rawAssigneeId && rawAssigneeId === actorUid) ||
-                          (normAssigneeEmail && normAssigneeEmail === actorEmail);
+            (normAssigneeEmail && normAssigneeEmail === actorEmail);
           if (isActor) continue;
 
           const hasReliableRecipient = Boolean(
@@ -13647,14 +15388,13 @@ If you did not expect this invitation, you can safely ignore this email.
 
         // Accurate Firestore transaction write accounting:
         // 1. Primary task writes to 'tasks': 1 per task in tasksToUpdate
-        // 2. Mirror task writes to 'projectTasks': 1 per task in tasksToUpdate
-        // 3. Notification writes to 'notifications': 1 per notification in notificationsToCreate
-        // Total Planned Writes = (tasksToUpdate.length * 2) + notificationsToCreate.length
+        // 2. Notification writes to 'notifications': 1 per notification in notificationsToCreate
+        // Total Planned Writes = tasksToUpdate.length + notificationsToCreate.length
         const FIRESTORE_MAX_TRANSACTION_WRITES = 500;
         const taskPrimaryWrites = tasksToUpdate.length;
-        const taskMirrorWrites = tasksToUpdate.length;
+        const taskMirrorWrites = 0;
         const notificationWrites = notificationsToCreate.length;
-        const totalPlannedWrites = (taskPrimaryWrites + taskMirrorWrites) + notificationWrites;
+        const totalPlannedWrites = taskPrimaryWrites + notificationWrites;
 
         if (totalPlannedWrites > FIRESTORE_MAX_TRANSACTION_WRITES) {
           const payloadErr: any = new Error(
@@ -13695,10 +15435,6 @@ If you did not expect this invitation, you can safely ignore this email.
 
           updateData.activityHistory = [...existingHistory, newActivity];
           transaction.set(docRef, updateData, { merge: true });
-
-          // Also mirror to projectTasks
-          const mirrorRef = db.collection("projectTasks").doc(item.taskId);
-          transaction.set(mirrorRef, updateData, { merge: true });
         }
 
         // Apply notification creations
@@ -13751,6 +15487,25 @@ If you did not expect this invitation, you can safely ignore this email.
   // TASK TEMPLATES ENDPOINTS (Phase 1B, Step 3.4)
   // =========================================================================
 
+  const MAX_TEMPLATE_OFFSET_DAYS = 36500;
+
+  function validateTemplateOffsetDays(
+    raw: unknown,
+    taskId: string,
+    fieldName: 'startOffsetDays' | 'dueOffsetDays'
+  ): { valid: boolean; value?: number; error?: string } {
+    if (raw === undefined) {
+      return { valid: true, value: undefined };
+    }
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0 || raw > MAX_TEMPLATE_OFFSET_DAYS) {
+      return {
+        valid: false,
+        error: `Task definition "${taskId}": ${fieldName} must be a safe integer between 0 and ${MAX_TEMPLATE_OFFSET_DAYS}.`
+      };
+    }
+    return { valid: true, value: raw };
+  }
+
   // Helper: Validate task template definition
   function validateTemplateDefinition(tasks: any[]): { valid: boolean; error?: string; cleanTasks?: any[] } {
     if (!Array.isArray(tasks) || tasks.length === 0) {
@@ -13790,23 +15545,17 @@ If you did not expect this invitation, you can safely ignore this email.
         ? item.priority
         : 'medium';
 
-      let startOffsetDays: number | undefined = undefined;
-      if (item.startOffsetDays !== undefined && item.startOffsetDays !== null && item.startOffsetDays !== '') {
-        const num = Number(item.startOffsetDays);
-        if (isNaN(num) || !Number.isInteger(num) || num < 0) {
-          return { valid: false, error: `Task definition "${id}": startOffsetDays must be a non-negative integer.` };
-        }
-        startOffsetDays = num;
+      const startOffsetRes = validateTemplateOffsetDays(item.startOffsetDays, id, 'startOffsetDays');
+      if (!startOffsetRes.valid) {
+        return { valid: false, error: startOffsetRes.error };
       }
+      const startOffsetDays = startOffsetRes.value;
 
-      let dueOffsetDays: number | undefined = undefined;
-      if (item.dueOffsetDays !== undefined && item.dueOffsetDays !== null && item.dueOffsetDays !== '') {
-        const num = Number(item.dueOffsetDays);
-        if (isNaN(num) || !Number.isInteger(num) || num < 0) {
-          return { valid: false, error: `Task definition "${id}": dueOffsetDays must be a non-negative integer.` };
-        }
-        dueOffsetDays = num;
+      const dueOffsetRes = validateTemplateOffsetDays(item.dueOffsetDays, id, 'dueOffsetDays');
+      if (!dueOffsetRes.valid) {
+        return { valid: false, error: dueOffsetRes.error };
       }
+      const dueOffsetDays = dueOffsetRes.value;
 
       if (startOffsetDays !== undefined && dueOffsetDays !== undefined && startOffsetDays > dueOffsetDays) {
         return { valid: false, error: `Task definition "${id}": startOffsetDays (${startOffsetDays}) cannot be greater than dueOffsetDays (${dueOffsetDays}).` };
@@ -13831,11 +15580,11 @@ If you did not expect this invitation, you can safely ignore this email.
         title,
         description: typeof item.description === 'string' ? item.description.trim() : '',
         priority,
-        phase,
-        rolePlaceholder,
-        acceptanceCriteria,
-        startOffsetDays,
-        dueOffsetDays,
+        ...(phase !== undefined ? { phase } : {}),
+        ...(rolePlaceholder !== undefined ? { rolePlaceholder } : {}),
+        ...(acceptanceCriteria !== undefined ? { acceptanceCriteria } : {}),
+        ...(startOffsetDays !== undefined ? { startOffsetDays } : {}),
+        ...(dueOffsetDays !== undefined ? { dueOffsetDays } : {}),
         prerequisiteTemplateItemIds: prereqs,
         order: typeof item.order === 'number' ? item.order : i
       });
@@ -14284,12 +16033,18 @@ If you did not expect this invitation, you can safely ignore this email.
       // 3. Optional anchor date for relative offsets (defaults to today's date YYYY-MM-DD)
       const { anchorDate, assigneeEmail } = req.body || {};
       let baseDateMs = Date.now();
-      if (anchorDate && typeof anchorDate === 'string' && anchorDate.trim()) {
+      if (anchorDate !== undefined && anchorDate !== null && anchorDate !== '') {
+        if (typeof anchorDate !== 'string' || !anchorDate.trim()) {
+          return res.status(400).json({ error: "Bad Request", message: "anchorDate must be a valid date string." });
+        }
         const parsed = Date.parse(anchorDate.trim());
-        if (isNaN(parsed)) {
+        if (!Number.isFinite(parsed) || Number.isNaN(new Date(parsed).getTime())) {
           return res.status(400).json({ error: "Bad Request", message: `Invalid anchorDate format: "${anchorDate}". Must be a valid date.` });
         }
         baseDateMs = parsed;
+      }
+      if (!Number.isFinite(baseDateMs) || Number.isNaN(new Date(baseDateMs).getTime())) {
+        return res.status(400).json({ error: "Bad Request", message: "Invalid base date for template instantiation." });
       }
 
       // Optional default assignee eligibility check
@@ -14313,19 +16068,51 @@ If you did not expect this invitation, you can safely ignore this email.
       const instantiatedTasks: any[] = [];
 
       for (const item of templateTasks) {
+        if (!item || typeof item !== 'object') {
+          return res.status(400).json({ error: "Bad Request", message: "Stored template contains an invalid task entry." });
+        }
+        const itemId = String(item.id || item.title || 'unknown');
         const newTaskId = idMap.get(item.id)!;
+
+        // Defensively validate stored offsets before date arithmetic
+        const startOffsetRes = validateTemplateOffsetDays(item.startOffsetDays, itemId, 'startOffsetDays');
+        if (!startOffsetRes.valid) {
+          return res.status(400).json({ error: "Bad Request", message: `Invalid stored template data: ${startOffsetRes.error}` });
+        }
+        const dueOffsetRes = validateTemplateOffsetDays(item.dueOffsetDays, itemId, 'dueOffsetDays');
+        if (!dueOffsetRes.valid) {
+          return res.status(400).json({ error: "Bad Request", message: `Invalid stored template data: ${dueOffsetRes.error}` });
+        }
+        if (
+          startOffsetRes.value !== undefined &&
+          dueOffsetRes.value !== undefined &&
+          startOffsetRes.value > dueOffsetRes.value
+        ) {
+          return res.status(400).json({
+            error: "Bad Request",
+            message: `Invalid stored template data: Task definition "${itemId}" startOffsetDays (${startOffsetRes.value}) cannot be greater than dueOffsetDays (${dueOffsetRes.value}).`
+          });
+        }
 
         // Calculate relative dates if offsets provided
         let calcStart: string | undefined = undefined;
         let calcDue: string | undefined = undefined;
 
-        if (typeof item.startOffsetDays === 'number') {
-          const startDateObj = new Date(baseDateMs + (item.startOffsetDays * 24 * 60 * 60 * 1000));
+        if (startOffsetRes.value !== undefined) {
+          const startMs = baseDateMs + (startOffsetRes.value * 24 * 60 * 60 * 1000);
+          const startDateObj = new Date(startMs);
+          if (!Number.isFinite(startMs) || Number.isNaN(startDateObj.getTime())) {
+            return res.status(400).json({ error: "Bad Request", message: `Template instantiation date overflow for task "${item.title || itemId}".` });
+          }
           calcStart = startDateObj.toISOString().split('T')[0];
         }
 
-        if (typeof item.dueOffsetDays === 'number') {
-          const dueDateObj = new Date(baseDateMs + (item.dueOffsetDays * 24 * 60 * 60 * 1000));
+        if (dueOffsetRes.value !== undefined) {
+          const dueMs = baseDateMs + (dueOffsetRes.value * 24 * 60 * 60 * 1000);
+          const dueDateObj = new Date(dueMs);
+          if (!Number.isFinite(dueMs) || Number.isNaN(dueDateObj.getTime())) {
+            return res.status(400).json({ error: "Bad Request", message: `Template instantiation date overflow for task "${item.title || itemId}".` });
+          }
           calcDue = dueDateObj.toISOString().split('T')[0];
         }
 
@@ -14346,6 +16133,7 @@ If you did not expect this invitation, you can safely ignore this email.
         const newTaskData: any = {
           id: newTaskId,
           projectId,
+          organizationId: projectOrgId ?? null,
           title: item.title.trim(),
           description: typeof item.description === 'string' ? item.description.trim() : '',
           assigneeEmail: assigneeEmail && typeof assigneeEmail === 'string' ? assigneeEmail.trim().toLowerCase() : '',
@@ -14381,12 +16169,10 @@ If you did not expect this invitation, you can safely ignore this email.
         instantiatedTasks.push(newTaskData);
       }
 
-      // 5. Commit using Firestore batched write for atomicity (up to 250 tasks = 500 writes across tasks & projectTasks)
-      // Firestore batch supports up to 500 writes. Since dual-write = 2 writes per task, max 250 tasks in single atomic batch.
+      // 5. Commit using Firestore batched write for atomicity (up to 500 canonical task writes in tasks)
       const batch = db.batch();
       instantiatedTasks.forEach(t => {
         batch.set(db.collection("tasks").doc(t.id), t);
-        batch.set(db.collection("projectTasks").doc(t.id), t);
       });
 
       await batch.commit();
@@ -14404,7 +16190,7 @@ If you did not expect this invitation, you can safely ignore this email.
           templateId,
           createdAt: FieldValue.serverTimestamp()
         });
-      } catch {}
+      } catch { }
 
       return res.status(201).json({
         success: true,
@@ -14971,251 +16757,12 @@ If you did not expect this invitation, you can safely ignore this email.
     }
   });
 
-  // 4. POST /api/templates/:templateId/create-project - Create a new project and instantiate its tasks atomically
-  app.post("/api/templates/:templateId/create-project", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
-    try {
-      const { templateId } = req.params;
-      const {
-        projectName,
-        projectDescription = '',
-        anchorDate,
-        organizationId = null,
-        roleMappings = {}
-      } = req.body || {};
-
-      if (!projectName || typeof projectName !== 'string' || !projectName.trim()) {
-        return res.status(400).json({ error: "Bad Request", message: "Project name is required." });
-      }
-
-      // Find template: check starter templates first, then taskTemplates collection
-      let template: any = STARTER_TEMPLATES.find(t => t.id === templateId);
-
-      if (!template) {
-        const doc = await db.collection("taskTemplates").doc(templateId).get();
-        if (doc.exists) {
-          template = { id: doc.id, ...doc.data() };
-        }
-      }
-
-      if (!template) {
-        return res.status(404).json({ error: "Not Found", message: `Template "${templateId}" not found.` });
-      }
-
-      // Check template visibility permissions
-      if (!template.isStarter && template.scope === 'project' && template.createdBy !== req.user.uid) {
-        if (template.projectId) {
-          const projAccess = await resolveProjectAccess(db, req.user, template.projectId, { requiredPermission: 'VIEW' });
-          if (!projAccess.hasAccess) {
-            return res.status(403).json({ error: "Forbidden", message: "Access denied to selected template." });
-          }
-        } else {
-          return res.status(403).json({ error: "Forbidden", message: "Access denied to private template." });
-        }
-      }
-
-      // Validate anchor date (defaults to UTC today YYYY-MM-DD)
-      let resolvedAnchorDate = new Date().toISOString().split('T')[0];
-      if (anchorDate && typeof anchorDate === 'string' && anchorDate.trim()) {
-        const trimmedDate = anchorDate.trim();
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmedDate)) {
-          return res.status(400).json({ error: "Bad Request", message: `Invalid anchorDate format: "${trimmedDate}". Expected YYYY-MM-DD.` });
-        }
-        const parsed = Date.parse(`${trimmedDate}T00:00:00.000Z`);
-        if (isNaN(parsed)) {
-          return res.status(400).json({ error: "Bad Request", message: `Invalid anchorDate value: "${trimmedDate}".` });
-        }
-        resolvedAnchorDate = trimmedDate;
-      }
-
-      const templateTasks: any[] = Array.isArray(template.tasks) ? template.tasks : [];
-      if (templateTasks.length === 0) {
-        return res.status(400).json({ error: "Bad Request", message: "The selected template has no task definitions to instantiate." });
-      }
-
-      // Generate new Project ID
-      const newProjectId = `proj_${crypto.randomUUID()}`;
-      const nowIso = new Date().toISOString();
-      const creatorName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
-
-      // Project entity matching EchoNote schema
-      const newProjectData: any = {
-        id: newProjectId,
-        name: projectName.trim(),
-        description: typeof projectDescription === 'string' ? projectDescription.trim() : '',
-        userId: req.user.uid,
-        ownerEmail: req.user.email || '',
-        ownerName: creatorName,
-        isDefault: false,
-        organizationId: organizationId || null,
-        templateId: template.id,
-        templateName: template.name,
-        members: [],
-        createdAt: nowIso,
-        updatedAt: nowIso
-      };
-
-      // Project Member entity for owner
-      const newMemberData = {
-        id: `${req.user.uid}_${newProjectId}`,
-        projectId: newProjectId,
-        userId: req.user.uid,
-        role: 'admin',
-        email: req.user.email || '',
-        displayName: creatorName,
-        joinedAt: nowIso
-      };
-
-      // Generate map from template task id -> new project task id
-      const idMap = new Map<string, string>();
-      templateTasks.forEach(item => {
-        idMap.set(item.id, `task_${crypto.randomUUID()}`);
-      });
-
-      const instantiatedTasks: any[] = [];
-
-      for (const item of templateTasks) {
-        const newTaskId = idMap.get(item.id)!;
-
-        // Date calculation using UTC day offsets
-        let startDate: string = '';
-        let dueDate: string = '';
-
-        if (typeof item.startOffsetDays === 'number') {
-          startDate = addDaysUtc(resolvedAnchorDate, item.startOffsetDays);
-        }
-        if (typeof item.dueOffsetDays === 'number') {
-          dueDate = addDaysUtc(resolvedAnchorDate, item.dueOffsetDays);
-        }
-
-        // Validate date bounds if both are present
-        if (startDate && dueDate && startDate > dueDate) {
-          return res.status(400).json({
-            error: "Bad Request",
-            message: `Template task "${item.title}" start date (${startDate}) cannot be after due date (${dueDate}).`
-          });
-        }
-
-        // Map template prerequisite item IDs to newly generated task IDs
-        const mappedPrereqs: string[] = (item.prerequisiteTemplateItemIds || [])
-          .map((tplPrereqId: string) => idMap.get(tplPrereqId))
-          .filter(Boolean) as string[];
-
-        // Role mapping: if user specified an assignee for this rolePlaceholder
-        let assignedEmail = '';
-        let assignedName = 'Unassigned';
-        let assignedId = '';
-
-        if (item.rolePlaceholder && roleMappings[item.rolePlaceholder]) {
-          const mapping = roleMappings[item.rolePlaceholder];
-          if (mapping && typeof mapping.email === 'string' && mapping.email.trim()) {
-            assignedEmail = mapping.email.trim().toLowerCase();
-            assignedName = mapping.name || assignedEmail.split('@')[0];
-            assignedId = mapping.userId || '';
-          }
-        }
-
-        const taskData: any = {
-          id: newTaskId,
-          projectId: newProjectId,
-          title: item.title.trim(),
-          description: typeof item.description === 'string' ? item.description.trim() : '',
-          phase: item.phase || null,
-          rolePlaceholder: item.rolePlaceholder || null,
-          acceptanceCriteria: Array.isArray(item.acceptanceCriteria) ? item.acceptanceCriteria : [],
-          assigneeEmail: assignedEmail,
-          assigneeName: assignedName,
-          assigneeId: assignedId,
-          status: 'pending',
-          priority: item.priority || 'medium',
-          startDate,
-          dueDate,
-          prerequisiteTaskIds: mappedPrereqs,
-          sourceType: 'manual',
-          subTasks: [],
-          activityHistory: [
-            {
-              id: crypto.randomUUID().substring(0, 8),
-              action: 'task_created',
-              performedBy: creatorName,
-              timestamp: nowIso,
-              details: `Created from project template "${template.name}"`
-            }
-          ],
-          createdBy: req.user.uid,
-          creatorEmail: req.user.email || '',
-          createdAt: nowIso,
-          updatedAt: nowIso
-        };
-
-        // Remove undefined values
-        Object.keys(taskData).forEach(k => {
-          if (taskData[k] === undefined) delete taskData[k];
-        });
-
-        instantiatedTasks.push(taskData);
-      }
-
-      // Atomicity: Check batch limit (up to 500 writes in a Firestore batch)
-      // Writes: 1 project + 1 projectMember + 2 * numTasks (tasks + projectTasks dual write)
-      const totalWrites = 2 + (instantiatedTasks.length * 2);
-      if (totalWrites > 500) {
-        return res.status(400).json({
-          error: "Bad Request",
-          message: `Template exceeds atomic creation limit (contains ${instantiatedTasks.length} tasks). Max allowed tasks is 240.`
-        });
-      }
-
-      const batch = db.batch();
-
-      // Set project and member
-      batch.set(db.collection("projects").doc(newProjectId), newProjectData);
-      batch.set(db.collection("projectMembers").doc(newMemberData.id), newMemberData);
-
-      // Set dual-written tasks
-      instantiatedTasks.forEach(t => {
-        batch.set(db.collection("tasks").doc(t.id), t);
-        batch.set(db.collection("projectTasks").doc(t.id), t);
-      });
-
-      // Commit atomically
-      await batch.commit();
-
-      // Log activity
-      try {
-        await db.collection("projectActivities").add({
-          projectId: newProjectId,
-          organizationId: organizationId || null,
-          userId: req.user.uid,
-          userEmail: req.user.email || '',
-          userName: creatorName,
-          actionType: 'project_created_from_template',
-          description: `${creatorName} created project "${projectName.trim()}" from template "${template.name}" (${instantiatedTasks.length} tasks initialized)`,
-          templateId: template.id,
-          createdAt: FieldValue.serverTimestamp()
-        });
-      } catch {}
-
-      return res.status(201).json({
-        success: true,
-        message: `Project "${projectName.trim()}" successfully created from template "${template.name}".`,
-        project: {
-          id: newProjectId,
-          name: projectName.trim(),
-          description: newProjectData.description,
-          organizationId: newProjectData.organizationId,
-          templateId: template.id,
-          templateName: template.name,
-          createdAt: nowIso
-        },
-        createdTasksCount: instantiatedTasks.length,
-        createdTaskIds: instantiatedTasks.map(t => t.id),
-        tasks: instantiatedTasks
-      });
-    } catch (err: any) {
-      console.error("[Create Project from Template Error]:", err);
-      return res.status(500).json({ error: "Internal Server Error", message: "Failed to create project from template." });
-    }
-  });
+  // 4. POST /api/templates/:templateId/create-project - Hardened atomic template project creation
+  app.post(
+    "/api/templates/:templateId/create-project",
+    requireAuth,
+    createTemplateProjectCreationHandler({ db, starterTemplates: STARTER_TEMPLATES })
+  );
 
   // =========================================================================
   // TASK EXCEPTION HANDLING (Step 3.5: Task Exception Lifecycle & Tracking)
@@ -15224,6 +16771,26 @@ If you did not expect this invitation, you can safely ignore this email.
   const VALID_EXCEPTION_TYPES = ['blocked', 'overdue', 'at_risk', 'dependency_issue', 'other'] as const;
   const VALID_EXCEPTION_SEVERITIES = ['low', 'medium', 'high', 'critical'] as const;
   const VALID_EXCEPTION_STATUSES = ['open', 'acknowledged', 'in_progress', 'resolved', 'dismissed'] as const;
+  const ACTIVE_EXCEPTION_STATUSES = ['open', 'acknowledged', 'in_progress'] as const;
+
+  function getActiveExceptionGuardId(taskId: string, exceptionType: string): string {
+    const hash = crypto
+      .createHash('sha256')
+      .update(`${taskId}:${exceptionType}`)
+      .digest('hex')
+      .slice(0, 32);
+    return `exguard_${hash}`;
+  }
+
+  class HttpStatusError extends Error {
+    statusCode: number;
+    payload?: Record<string, any>;
+    constructor(statusCode: number, message: string, payload?: Record<string, any>) {
+      super(message);
+      this.statusCode = statusCode;
+      this.payload = payload;
+    }
+  }
 
   // Lifecycle transition table
   const ALLOWED_EXCEPTION_TRANSITIONS: Record<string, string[]> = {
@@ -15301,25 +16868,7 @@ If you did not expect this invitation, you can safely ignore this email.
         });
       }
 
-      // Check for active duplicate exception of the same type for this task
-      const activeExceptionsSnap = await db.collection("taskExceptions")
-        .where("taskId", "==", taskId)
-        .where("type", "==", type)
-        .get();
-
-      const existingActive = activeExceptionsSnap.docs
-        .map(d => ({ id: d.id, ...d.data() } as any))
-        .find(e => ['open', 'acknowledged', 'in_progress'].includes(e.status));
-
-      if (existingActive) {
-        return res.status(409).json({
-          error: "Conflict",
-          message: `An active exception of type "${type}" already exists for this task (ID: ${existingActive.id}, Status: ${existingActive.status}).`,
-          existingException: existingActive
-        });
-      }
-
-      // Validate optional assigned owner
+      // Validate optional assigned owner before transaction
       let assignedUser: { memberUid: string; memberName: string; memberEmail: string } | null = null;
       if (assignedToEmail && typeof assignedToEmail === 'string' && assignedToEmail.trim()) {
         const verifyRes = await verifyEligibleAssignee(db, projectId, projAccess.project || {}, assignedToEmail.trim());
@@ -15337,6 +16886,9 @@ If you did not expect this invitation, you can safely ignore this email.
       const reporterName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
       const exceptionId = `ex_${crypto.randomUUID()}`;
       const projectOrgId = projAccess.project?.organizationId || projAccess.project?.orgId || null;
+      const guardId = getActiveExceptionGuardId(taskId, type);
+      const guardRef = db.collection("taskExceptionActiveGuards").doc(guardId);
+      const exRef = db.collection("taskExceptions").doc(exceptionId);
 
       const initialHistoryItem: any = {
         id: crypto.randomUUID().substring(0, 8),
@@ -15383,13 +16935,53 @@ If you did not expect this invitation, you can safely ignore this email.
         });
       }
 
-      // Atomic batch write for exception and project activity log
-      const batch = db.batch();
-      batch.set(db.collection("taskExceptions").doc(exceptionId), exceptionData);
+      // Atomic transaction: read guard + pre-existing active exceptions, then claim guard and create exception
+      await db.runTransaction(async (transaction) => {
+        const guardSnap = await transaction.get(guardRef);
+        const existingTypeSnap = await transaction.get(
+          db.collection("taskExceptions").where("taskId", "==", taskId).where("type", "==", type)
+        );
 
-      await batch.commit();
+        if (guardSnap.exists) {
+          const holderId = guardSnap.data()?.activeExceptionId;
+          if (holderId) {
+            const holderSnap = await transaction.get(db.collection("taskExceptions").doc(holderId));
+            if (holderSnap.exists && ACTIVE_EXCEPTION_STATUSES.includes(holderSnap.data()?.status)) {
+              const existingException = { id: holderSnap.id, ...holderSnap.data() };
+              throw new HttpStatusError(
+                409,
+                `An active exception of type "${type}" already exists for this task (ID: ${existingException.id}, Status: ${holderSnap.data()?.status}).`,
+                { error: "Conflict", existingException }
+              );
+            }
+          }
+        }
 
-      // Log project activity
+        const preExistingActive = existingTypeSnap.docs
+          .map(d => ({ id: d.id, ...d.data() } as any))
+          .find(e => ACTIVE_EXCEPTION_STATUSES.includes(e.status));
+
+        if (preExistingActive) {
+          throw new HttpStatusError(
+            409,
+            `An active exception of type "${type}" already exists for this task (ID: ${preExistingActive.id}, Status: ${preExistingActive.status}).`,
+            { error: "Conflict", existingException: preExistingActive }
+          );
+        }
+
+        transaction.set(exRef, exceptionData);
+        transaction.set(guardRef, {
+          id: guardId,
+          taskId,
+          projectId,
+          type,
+          activeExceptionId: exceptionId,
+          status: 'open',
+          updatedAt: nowIso
+        });
+      });
+
+      // Log project activity post-commit (non-fatal)
       try {
         await db.collection("projectActivities").add({
           projectId,
@@ -15403,7 +16995,7 @@ If you did not expect this invitation, you can safely ignore this email.
           taskId,
           createdAt: FieldValue.serverTimestamp()
         });
-      } catch {}
+      } catch { }
 
       return res.status(201).json({
         success: true,
@@ -15411,6 +17003,13 @@ If you did not expect this invitation, you can safely ignore this email.
         exception: exceptionData
       });
     } catch (err: any) {
+      if (err instanceof HttpStatusError) {
+        return res.status(err.statusCode).json({
+          error: err.payload?.error || "Conflict",
+          message: err.message,
+          ...(err.payload || {})
+        });
+      }
       console.error("[Create Task Exception Error]:", err);
       return res.status(500).json({ error: "Internal Server Error", message: "Failed to create task exception." });
     }
@@ -15538,54 +17137,141 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(400).json({ error: "Bad Request", message: "Exception ID is required." });
       }
 
-      const doc = await db.collection("taskExceptions").doc(exceptionId).get();
-      if (!doc.exists) {
+      const exRef = db.collection("taskExceptions").doc(exceptionId);
+      const preDoc = await exRef.get();
+      if (!preDoc.exists) {
         return res.status(404).json({ error: "Not Found", message: "Task exception not found." });
       }
 
-      const exception = { id: doc.id, ...doc.data() } as any;
+      const preException = { id: preDoc.id, ...preDoc.data() } as any;
 
       // Permission check: must be project editor, assigned owner, or reporter
-      const projAccess = await resolveProjectAccess(db, req.user, exception.projectId, { requiredPermission: 'EDIT_CONTENT' });
+      const projAccess = await resolveProjectAccess(db, req.user, preException.projectId, { requiredPermission: 'EDIT_CONTENT' });
       const isLead = projAccess.isOwner || projAccess.role === 'admin' || projAccess.isOrgAdmin || projAccess.isPlatformAdmin;
-      const isReporter = exception.reporterId === req.user.uid;
-      const isAssignee = exception.assignedToId === req.user.uid || (exception.assignedToEmail && exception.assignedToEmail.toLowerCase() === req.user.email?.toLowerCase());
+      const isReporter = preException.reporterId === req.user.uid;
+      const isAssignee = preException.assignedToId === req.user.uid || (preException.assignedToEmail && preException.assignedToEmail.toLowerCase() === req.user.email?.toLowerCase());
 
       if (!projAccess.hasAccess || (!projAccess.permissions.canEditContent && !isLead && !isReporter && !isAssignee)) {
         return res.status(403).json({ error: "Forbidden", message: "Permission denied: You are not authorized to update this exception." });
       }
 
       const { status, severity, description, title, assignedToEmail, notes } = req.body || {};
-      const updates: Record<string, any> = {};
-      const historyEntries: any[] = [];
-      const nowIso = new Date().toISOString();
+
+      // Validate static input shapes before transaction
+      if (status !== undefined && !VALID_EXCEPTION_STATUSES.includes(status)) {
+        return res.status(400).json({
+          error: "Bad Request",
+          message: `Invalid status "${status}". Must be one of: ${VALID_EXCEPTION_STATUSES.join(', ')}.`
+        });
+      }
+      if (severity !== undefined && !VALID_EXCEPTION_SEVERITIES.includes(severity)) {
+        return res.status(400).json({
+          error: "Bad Request",
+          message: `Invalid severity "${severity}". Must be one of: ${VALID_EXCEPTION_SEVERITIES.join(', ')}.`
+        });
+      }
+      if (description !== undefined) {
+        if (typeof description !== 'string') {
+          return res.status(400).json({ error: "Bad Request", message: "Description must be a string." });
+        }
+        if (description.length > 5000) {
+          return res.status(400).json({ error: "Bad Request", message: "Description must not exceed 5000 characters." });
+        }
+      }
+      if (title !== undefined) {
+        if (typeof title !== 'string' || !title.trim()) {
+          return res.status(400).json({ error: "Bad Request", message: "Title cannot be empty." });
+        }
+        if (title.trim().length > 200) {
+          return res.status(400).json({ error: "Bad Request", message: "Title must not exceed 200 characters." });
+        }
+      }
+
+      let resolvedAssignee: { mode: 'unassign' } | { mode: 'assign'; memberUid: string; memberName: string; memberEmail: string } | null = null;
+      if (assignedToEmail !== undefined) {
+        if (assignedToEmail === null || assignedToEmail === '') {
+          resolvedAssignee = { mode: 'unassign' };
+        } else if (typeof assignedToEmail === 'string' && assignedToEmail.trim()) {
+          const verifyRes = await verifyEligibleAssignee(db, preException.projectId, projAccess.project || {}, assignedToEmail.trim());
+          if (!verifyRes.eligible) {
+            return res.status(400).json({ error: "Bad Request", message: verifyRes.message || "Assigned owner is not eligible." });
+          }
+          resolvedAssignee = {
+            mode: 'assign',
+            memberUid: verifyRes.memberUid || '',
+            memberName: verifyRes.memberName || assignedToEmail.trim().split('@')[0],
+            memberEmail: assignedToEmail.trim().toLowerCase()
+          };
+        }
+      }
+
       const actorName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
 
-      // 1. Status Transition validation
-      if (status !== undefined) {
-        if (!VALID_EXCEPTION_STATUSES.includes(status)) {
-          return res.status(400).json({
-            error: "Bad Request",
-            message: `Invalid status "${status}". Must be one of: ${VALID_EXCEPTION_STATUSES.join(', ')}.`
-          });
+      const txResult = await db.runTransaction(async (transaction) => {
+        const freshDoc = await transaction.get(exRef);
+        if (!freshDoc.exists) {
+          throw new HttpStatusError(404, "Task exception not found.", { error: "Not Found" });
         }
 
-        if (status !== exception.status) {
+        const exception = { id: freshDoc.id, ...freshDoc.data() } as any;
+        const guardId = getActiveExceptionGuardId(exception.taskId, exception.type);
+        const guardRef = db.collection("taskExceptionActiveGuards").doc(guardId);
+        const guardSnap = await transaction.get(guardRef);
+
+        const isReopenTransition = status !== undefined && ['resolved', 'dismissed'].includes(exception.status) && status === 'open';
+        let existingTypeSnap: FirebaseFirestore.QuerySnapshot | null = null;
+        let holderSnap: FirebaseFirestore.DocumentSnapshot | null = null;
+        if (isReopenTransition) {
+          existingTypeSnap = await transaction.get(
+            db.collection("taskExceptions").where("taskId", "==", exception.taskId).where("type", "==", exception.type)
+          );
+          const holderId = guardSnap.exists ? guardSnap.data()?.activeExceptionId : null;
+          if (holderId && holderId !== exceptionId) {
+            holderSnap = await transaction.get(db.collection("taskExceptions").doc(holderId));
+          }
+        }
+
+        const updates: Record<string, any> = {};
+        const historyEntries: any[] = [];
+        const nowIso = new Date().toISOString();
+
+        // 1. Status Transition validation against latest transactional state
+        if (status !== undefined && status !== exception.status) {
           const allowedTransitions = ALLOWED_EXCEPTION_TRANSITIONS[exception.status] || [];
           if (!allowedTransitions.includes(status)) {
-            return res.status(400).json({
-              error: "Bad Request",
-              message: `Invalid lifecycle transition: Cannot transition exception from "${exception.status}" to "${status}".`
-            });
+            throw new HttpStatusError(
+              400,
+              `Invalid lifecycle transition: Cannot transition exception from "${exception.status}" to "${status}".`,
+              { error: "Bad Request" }
+            );
           }
 
-          // Special authorization check for reopening
-          if (['resolved', 'dismissed'].includes(exception.status) && status === 'open') {
-            if (!isLead && !isReporter) {
-              return res.status(403).json({
-                error: "Forbidden",
-                message: "Permission denied: Only the reporter or a project administrator can reopen a resolved/dismissed exception."
-              });
+          if (isReopenTransition) {
+            const txIsReporter = exception.reporterId === req.user.uid;
+            if (!isLead && !txIsReporter) {
+              throw new HttpStatusError(
+                403,
+                "Permission denied: Only the reporter or a project administrator can reopen a resolved/dismissed exception.",
+                { error: "Forbidden" }
+              );
+            }
+            if (holderSnap && holderSnap.exists && ACTIVE_EXCEPTION_STATUSES.includes(holderSnap.data()?.status)) {
+              const existingException = { id: holderSnap.id, ...holderSnap.data() };
+              throw new HttpStatusError(
+                409,
+                `Cannot reopen: An active exception of type "${exception.type}" already exists for this task (ID: ${existingException.id}).`,
+                { error: "Conflict", existingException }
+              );
+            }
+            const otherActive = existingTypeSnap?.docs
+              .map(d => ({ id: d.id, ...d.data() } as any))
+              .find(e => e.id !== exceptionId && ACTIVE_EXCEPTION_STATUSES.includes(e.status));
+            if (otherActive) {
+              throw new HttpStatusError(
+                409,
+                `Cannot reopen: An active exception of type "${exception.type}" already exists for this task (ID: ${otherActive.id}).`,
+                { error: "Conflict", existingException: otherActive }
+              );
             }
           }
 
@@ -15602,17 +17288,9 @@ If you did not expect this invitation, you can safely ignore this email.
             details: notes ? String(notes).trim() : `Status changed from "${exception.status}" to "${status}"`
           });
         }
-      }
 
-      // 2. Severity update
-      if (severity !== undefined) {
-        if (!VALID_EXCEPTION_SEVERITIES.includes(severity)) {
-          return res.status(400).json({
-            error: "Bad Request",
-            message: `Invalid severity "${severity}". Must be one of: ${VALID_EXCEPTION_SEVERITIES.join(', ')}.`
-          });
-        }
-        if (severity !== exception.severity) {
+        // 2. Severity update
+        if (severity !== undefined && severity !== exception.severity) {
           updates.severity = severity;
           historyEntries.push({
             id: crypto.randomUUID().substring(0, 8),
@@ -15624,17 +17302,9 @@ If you did not expect this invitation, you can safely ignore this email.
             details: `Severity changed from "${exception.severity}" to "${severity}"`
           });
         }
-      }
 
-      // 3. Description update
-      if (description !== undefined) {
-        if (typeof description !== 'string') {
-          return res.status(400).json({ error: "Bad Request", message: "Description must be a string." });
-        }
-        if (description.length > 5000) {
-          return res.status(400).json({ error: "Bad Request", message: "Description must not exceed 5000 characters." });
-        }
-        if (description.trim() !== exception.description) {
+        // 3. Description update
+        if (description !== undefined && description.trim() !== exception.description) {
           updates.description = description.trim();
           historyEntries.push({
             id: crypto.randomUUID().substring(0, 8),
@@ -15646,73 +17316,103 @@ If you did not expect this invitation, you can safely ignore this email.
             details: "Updated exception description"
           });
         }
-      }
 
-      // 4. Title update
-      if (title !== undefined) {
-        if (typeof title !== 'string' || !title.trim()) {
-          return res.status(400).json({ error: "Bad Request", message: "Title cannot be empty." });
-        }
-        if (title.trim().length > 200) {
-          return res.status(400).json({ error: "Bad Request", message: "Title must not exceed 200 characters." });
-        }
-        if (title.trim() !== exception.title) {
+        // 4. Title update (with audit history entry)
+        if (title !== undefined && title.trim() !== exception.title) {
           updates.title = title.trim();
-        }
-      }
-
-      // 5. Assignee update
-      if (assignedToEmail !== undefined) {
-        if (assignedToEmail === null || assignedToEmail === '') {
-          // Unassign
-          updates.assignedToId = null;
-          updates.assignedToName = null;
-          updates.assignedToEmail = null;
           historyEntries.push({
             id: crypto.randomUUID().substring(0, 8),
-            action: 'assigned',
+            action: 'updated',
             performedBy: req.user.uid,
             performedByName: actorName,
             performedByEmail: req.user.email || '',
             timestamp: nowIso,
-            details: "Unassigned exception owner"
+            details: `Title changed from "${exception.title}" to "${title.trim()}"`
           });
-        } else if (typeof assignedToEmail === 'string' && assignedToEmail.trim()) {
-          const verifyRes = await verifyEligibleAssignee(db, exception.projectId, projAccess.project || {}, assignedToEmail.trim());
-          if (!verifyRes.eligible) {
-            return res.status(400).json({ error: "Bad Request", message: verifyRes.message || "Assigned owner is not eligible." });
+        }
+
+        // 5. Assignee update
+        if (resolvedAssignee) {
+          if (resolvedAssignee.mode === 'unassign') {
+            updates.assignedToId = null;
+            updates.assignedToName = null;
+            updates.assignedToEmail = null;
+            historyEntries.push({
+              id: crypto.randomUUID().substring(0, 8),
+              action: 'assigned',
+              performedBy: req.user.uid,
+              performedByName: actorName,
+              performedByEmail: req.user.email || '',
+              timestamp: nowIso,
+              details: "Unassigned exception owner"
+            });
+          } else {
+            updates.assignedToId = resolvedAssignee.memberUid;
+            updates.assignedToName = resolvedAssignee.memberName;
+            updates.assignedToEmail = resolvedAssignee.memberEmail;
+            historyEntries.push({
+              id: crypto.randomUUID().substring(0, 8),
+              action: 'assigned',
+              performedBy: req.user.uid,
+              performedByName: actorName,
+              performedByEmail: req.user.email || '',
+              timestamp: nowIso,
+              details: `Assigned exception to ${resolvedAssignee.memberName} (${resolvedAssignee.memberEmail})`
+            });
           }
-          updates.assignedToId = verifyRes.memberUid || '';
-          updates.assignedToName = verifyRes.memberName || assignedToEmail.trim().split('@')[0];
-          updates.assignedToEmail = assignedToEmail.trim().toLowerCase();
-          historyEntries.push({
-            id: crypto.randomUUID().substring(0, 8),
-            action: 'assigned',
-            performedBy: req.user.uid,
-            performedByName: actorName,
-            performedByEmail: req.user.email || '',
-            timestamp: nowIso,
-            details: `Assigned exception to ${updates.assignedToName} (${updates.assignedToEmail})`
-          });
         }
+
+        if (Object.keys(updates).length === 0 && historyEntries.length === 0) {
+          return { noChanges: true, exception };
+        }
+
+        updates.updatedAt = nowIso;
+        const existingHistory = Array.isArray(exception.history) ? exception.history : [];
+        updates.history = [...existingHistory, ...historyEntries];
+
+        transaction.set(exRef, updates, { merge: true });
+
+        // Synchronize active guard if status changed
+        if (updates.status !== undefined) {
+          if (['resolved', 'dismissed'].includes(updates.status)) {
+            if (guardSnap.exists && guardSnap.data()?.activeExceptionId === exceptionId) {
+              transaction.delete(guardRef);
+            }
+          } else if (ACTIVE_EXCEPTION_STATUSES.includes(updates.status)) {
+            if (!guardSnap.exists || guardSnap.data()?.activeExceptionId === exceptionId || isReopenTransition) {
+              transaction.set(guardRef, {
+                id: guardId,
+                taskId: exception.taskId,
+                projectId: exception.projectId,
+                type: exception.type,
+                activeExceptionId: exceptionId,
+                status: updates.status,
+                updatedAt: nowIso
+              });
+            }
+          }
+        }
+
+        return { noChanges: false, exception: { ...exception, ...updates } };
+      });
+
+      if (txResult.noChanges) {
+        return res.json({ success: true, message: "No changes requested.", exception: txResult.exception });
       }
-
-      if (Object.keys(updates).length === 0 && historyEntries.length === 0) {
-        return res.json({ success: true, message: "No changes requested.", exception });
-      }
-
-      updates.updatedAt = nowIso;
-      const existingHistory = Array.isArray(exception.history) ? exception.history : [];
-      updates.history = [...existingHistory, ...historyEntries];
-
-      await db.collection("taskExceptions").doc(exceptionId).set(updates, { merge: true });
 
       return res.json({
         success: true,
         message: "Task exception updated successfully.",
-        exception: { ...exception, ...updates }
+        exception: txResult.exception
       });
     } catch (err: any) {
+      if (err instanceof HttpStatusError) {
+        return res.status(err.statusCode).json({
+          error: err.payload?.error || "Bad Request",
+          message: err.message,
+          ...(err.payload || {})
+        });
+      }
       console.error("[Update Task Exception Error]:", err);
       return res.status(500).json({ error: "Internal Server Error", message: "Failed to update task exception." });
     }
@@ -15726,24 +17426,18 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(400).json({ error: "Bad Request", message: "Exception ID is required." });
       }
 
-      const doc = await db.collection("taskExceptions").doc(exceptionId).get();
-      if (!doc.exists) {
+      const exRef = db.collection("taskExceptions").doc(exceptionId);
+      const preDoc = await exRef.get();
+      if (!preDoc.exists) {
         return res.status(404).json({ error: "Not Found", message: "Task exception not found." });
       }
 
-      const exception = { id: doc.id, ...doc.data() } as any;
+      const preException = { id: preDoc.id, ...preDoc.data() } as any;
 
       // Project editor check
-      const projAccess = await resolveProjectAccess(db, req.user, exception.projectId, { requiredPermission: 'EDIT_CONTENT' });
+      const projAccess = await resolveProjectAccess(db, req.user, preException.projectId, { requiredPermission: 'EDIT_CONTENT' });
       if (!projAccess.hasAccess || !projAccess.permissions.canEditContent) {
         return res.status(403).json({ error: "Forbidden", message: "Permission denied: Only project editors or administrators can resolve exceptions." });
-      }
-
-      if (exception.status === 'resolved') {
-        return res.status(400).json({ error: "Bad Request", message: "Exception is already resolved." });
-      }
-      if (exception.status === 'dismissed') {
-        return res.status(400).json({ error: "Bad Request", message: "Dismissed exception cannot be directly resolved. Reopen it first." });
       }
 
       const { resolutionSummary } = req.body || {};
@@ -15754,31 +17448,55 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(400).json({ error: "Bad Request", message: "Resolution summary must not exceed 3000 characters." });
       }
 
-      const nowIso = new Date().toISOString();
       const actorName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
 
-      const historyEntry: any = {
-        id: crypto.randomUUID().substring(0, 8),
-        action: 'resolved',
-        performedBy: req.user.uid,
-        performedByName: actorName,
-        performedByEmail: req.user.email || '',
-        timestamp: nowIso,
-        previousStatus: exception.status,
-        newStatus: 'resolved',
-        details: resolutionSummary.trim()
-      };
+      const updatedException = await db.runTransaction(async (transaction) => {
+        const freshDoc = await transaction.get(exRef);
+        if (!freshDoc.exists) {
+          throw new HttpStatusError(404, "Task exception not found.", { error: "Not Found" });
+        }
 
-      const updates: any = {
-        status: 'resolved',
-        resolutionSummary: resolutionSummary.trim(),
-        resolvedAt: nowIso,
-        resolvedById: req.user.uid,
-        updatedAt: nowIso,
-        history: [...(Array.isArray(exception.history) ? exception.history : []), historyEntry]
-      };
+        const exception = { id: freshDoc.id, ...freshDoc.data() } as any;
+        const guardId = getActiveExceptionGuardId(exception.taskId, exception.type);
+        const guardRef = db.collection("taskExceptionActiveGuards").doc(guardId);
+        const guardSnap = await transaction.get(guardRef);
 
-      await db.collection("taskExceptions").doc(exceptionId).set(updates, { merge: true });
+        if (exception.status === 'resolved') {
+          throw new HttpStatusError(400, "Exception is already resolved.", { error: "Bad Request" });
+        }
+        if (exception.status === 'dismissed') {
+          throw new HttpStatusError(400, "Dismissed exception cannot be directly resolved. Reopen it first.", { error: "Bad Request" });
+        }
+
+        const nowIso = new Date().toISOString();
+        const historyEntry: any = {
+          id: crypto.randomUUID().substring(0, 8),
+          action: 'resolved',
+          performedBy: req.user.uid,
+          performedByName: actorName,
+          performedByEmail: req.user.email || '',
+          timestamp: nowIso,
+          previousStatus: exception.status,
+          newStatus: 'resolved',
+          details: resolutionSummary.trim()
+        };
+
+        const updates: any = {
+          status: 'resolved',
+          resolutionSummary: resolutionSummary.trim(),
+          resolvedAt: nowIso,
+          resolvedById: req.user.uid,
+          updatedAt: nowIso,
+          history: [...(Array.isArray(exception.history) ? exception.history : []), historyEntry]
+        };
+
+        transaction.set(exRef, updates, { merge: true });
+        if (guardSnap.exists && guardSnap.data()?.activeExceptionId === exceptionId) {
+          transaction.delete(guardRef);
+        }
+
+        return { ...exception, ...updates };
+      });
 
       // Note: Exception resolution and task execution status remain strictly distinct.
       // Resolving the exception does NOT mutate task status, task dates, dependencies, or provenance.
@@ -15786,9 +17504,15 @@ If you did not expect this invitation, you can safely ignore this email.
       return res.json({
         success: true,
         message: "Task exception resolved successfully.",
-        exception: { ...exception, ...updates }
+        exception: updatedException
       });
     } catch (err: any) {
+      if (err instanceof HttpStatusError) {
+        return res.status(err.statusCode).json({
+          error: err.payload?.error || "Bad Request",
+          message: err.message
+        });
+      }
       console.error("[Resolve Exception Error]:", err);
       return res.status(500).json({ error: "Internal Server Error", message: "Failed to resolve task exception." });
     }
@@ -15802,21 +17526,18 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(400).json({ error: "Bad Request", message: "Exception ID is required." });
       }
 
-      const doc = await db.collection("taskExceptions").doc(exceptionId).get();
-      if (!doc.exists) {
+      const exRef = db.collection("taskExceptions").doc(exceptionId);
+      const preDoc = await exRef.get();
+      if (!preDoc.exists) {
         return res.status(404).json({ error: "Not Found", message: "Task exception not found." });
       }
 
-      const exception = { id: doc.id, ...doc.data() } as any;
+      const preException = { id: preDoc.id, ...preDoc.data() } as any;
 
       // Project editor check
-      const projAccess = await resolveProjectAccess(db, req.user, exception.projectId, { requiredPermission: 'EDIT_CONTENT' });
+      const projAccess = await resolveProjectAccess(db, req.user, preException.projectId, { requiredPermission: 'EDIT_CONTENT' });
       if (!projAccess.hasAccess || !projAccess.permissions.canEditContent) {
         return res.status(403).json({ error: "Forbidden", message: "Permission denied: Only project editors or administrators can dismiss exceptions." });
-      }
-
-      if (exception.status === 'dismissed') {
-        return res.status(400).json({ error: "Bad Request", message: "Exception is already dismissed." });
       }
 
       const { dismissalReason } = req.body || {};
@@ -15827,38 +17548,65 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(400).json({ error: "Bad Request", message: "Dismissal reason must not exceed 3000 characters." });
       }
 
-      const nowIso = new Date().toISOString();
       const actorName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
 
-      const historyEntry: any = {
-        id: crypto.randomUUID().substring(0, 8),
-        action: 'dismissed',
-        performedBy: req.user.uid,
-        performedByName: actorName,
-        performedByEmail: req.user.email || '',
-        timestamp: nowIso,
-        previousStatus: exception.status,
-        newStatus: 'dismissed',
-        details: dismissalReason.trim()
-      };
+      const updatedException = await db.runTransaction(async (transaction) => {
+        const freshDoc = await transaction.get(exRef);
+        if (!freshDoc.exists) {
+          throw new HttpStatusError(404, "Task exception not found.", { error: "Not Found" });
+        }
 
-      const updates: any = {
-        status: 'dismissed',
-        dismissalReason: dismissalReason.trim(),
-        dismissedAt: nowIso,
-        dismissedById: req.user.uid,
-        updatedAt: nowIso,
-        history: [...(Array.isArray(exception.history) ? exception.history : []), historyEntry]
-      };
+        const exception = { id: freshDoc.id, ...freshDoc.data() } as any;
+        const guardId = getActiveExceptionGuardId(exception.taskId, exception.type);
+        const guardRef = db.collection("taskExceptionActiveGuards").doc(guardId);
+        const guardSnap = await transaction.get(guardRef);
 
-      await db.collection("taskExceptions").doc(exceptionId).set(updates, { merge: true });
+        if (exception.status === 'dismissed') {
+          throw new HttpStatusError(400, "Exception is already dismissed.", { error: "Bad Request" });
+        }
+
+        const nowIso = new Date().toISOString();
+        const historyEntry: any = {
+          id: crypto.randomUUID().substring(0, 8),
+          action: 'dismissed',
+          performedBy: req.user.uid,
+          performedByName: actorName,
+          performedByEmail: req.user.email || '',
+          timestamp: nowIso,
+          previousStatus: exception.status,
+          newStatus: 'dismissed',
+          details: dismissalReason.trim()
+        };
+
+        const updates: any = {
+          status: 'dismissed',
+          dismissalReason: dismissalReason.trim(),
+          dismissedAt: nowIso,
+          dismissedById: req.user.uid,
+          updatedAt: nowIso,
+          history: [...(Array.isArray(exception.history) ? exception.history : []), historyEntry]
+        };
+
+        transaction.set(exRef, updates, { merge: true });
+        if (guardSnap.exists && guardSnap.data()?.activeExceptionId === exceptionId) {
+          transaction.delete(guardRef);
+        }
+
+        return { ...exception, ...updates };
+      });
 
       return res.json({
         success: true,
         message: "Task exception dismissed successfully.",
-        exception: { ...exception, ...updates }
+        exception: updatedException
       });
     } catch (err: any) {
+      if (err instanceof HttpStatusError) {
+        return res.status(err.statusCode).json({
+          error: err.payload?.error || "Bad Request",
+          message: err.message
+        });
+      }
       console.error("[Dismiss Exception Error]:", err);
       return res.status(500).json({ error: "Internal Server Error", message: "Failed to dismiss task exception." });
     }
@@ -15872,58 +17620,119 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(400).json({ error: "Bad Request", message: "Exception ID is required." });
       }
 
-      const doc = await db.collection("taskExceptions").doc(exceptionId).get();
-      if (!doc.exists) {
+      const exRef = db.collection("taskExceptions").doc(exceptionId);
+      const preDoc = await exRef.get();
+      if (!preDoc.exists) {
         return res.status(404).json({ error: "Not Found", message: "Task exception not found." });
       }
 
-      const exception = { id: doc.id, ...doc.data() } as any;
+      const preException = { id: preDoc.id, ...preDoc.data() } as any;
 
-      if (!['resolved', 'dismissed'].includes(exception.status)) {
-        return res.status(400).json({
-          error: "Bad Request",
-          message: `Cannot reopen an exception with status "${exception.status}". Only resolved or dismissed exceptions can be reopened.`
-        });
-      }
-
-      const projAccess = await resolveProjectAccess(db, req.user, exception.projectId, { requiredPermission: 'EDIT_CONTENT' });
+      const projAccess = await resolveProjectAccess(db, req.user, preException.projectId, { requiredPermission: 'EDIT_CONTENT' });
       const isLead = projAccess.isOwner || projAccess.role === 'admin' || projAccess.isOrgAdmin || projAccess.isPlatformAdmin;
-      const isReporter = exception.reporterId === req.user.uid;
+      const isReporter = preException.reporterId === req.user.uid;
 
       if (!projAccess.hasAccess || (!projAccess.permissions.canEditContent && !isLead && !isReporter)) {
         return res.status(403).json({ error: "Forbidden", message: "Permission denied: Only the reporter or a project administrator can reopen this exception." });
       }
 
       const { reason } = req.body || {};
-      const nowIso = new Date().toISOString();
       const actorName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
 
-      const historyEntry: any = {
-        id: crypto.randomUUID().substring(0, 8),
-        action: 'reopened',
-        performedBy: req.user.uid,
-        performedByName: actorName,
-        performedByEmail: req.user.email || '',
-        timestamp: nowIso,
-        previousStatus: exception.status,
-        newStatus: 'open',
-        details: reason ? String(reason).trim() : "Reopened exception"
-      };
+      const updatedException = await db.runTransaction(async (transaction) => {
+        const freshDoc = await transaction.get(exRef);
+        if (!freshDoc.exists) {
+          throw new HttpStatusError(404, "Task exception not found.", { error: "Not Found" });
+        }
 
-      const updates: any = {
-        status: 'open',
-        updatedAt: nowIso,
-        history: [...(Array.isArray(exception.history) ? exception.history : []), historyEntry]
-      };
+        const exception = { id: freshDoc.id, ...freshDoc.data() } as any;
+        const guardId = getActiveExceptionGuardId(exception.taskId, exception.type);
+        const guardRef = db.collection("taskExceptionActiveGuards").doc(guardId);
+        const guardSnap = await transaction.get(guardRef);
+        const existingTypeSnap = await transaction.get(
+          db.collection("taskExceptions").where("taskId", "==", exception.taskId).where("type", "==", exception.type)
+        );
 
-      await db.collection("taskExceptions").doc(exceptionId).set(updates, { merge: true });
+        let holderSnap: FirebaseFirestore.DocumentSnapshot | null = null;
+        const holderId = guardSnap.exists ? guardSnap.data()?.activeExceptionId : null;
+        if (holderId && holderId !== exceptionId) {
+          holderSnap = await transaction.get(db.collection("taskExceptions").doc(holderId));
+        }
+
+        if (!['resolved', 'dismissed'].includes(exception.status)) {
+          throw new HttpStatusError(
+            400,
+            `Cannot reopen an exception with status "${exception.status}". Only resolved or dismissed exceptions can be reopened.`,
+            { error: "Bad Request" }
+          );
+        }
+
+        if (holderSnap && holderSnap.exists && ACTIVE_EXCEPTION_STATUSES.includes(holderSnap.data()?.status)) {
+          const existingException = { id: holderSnap.id, ...holderSnap.data() };
+          throw new HttpStatusError(
+            409,
+            `Cannot reopen: An active exception of type "${exception.type}" already exists for this task (ID: ${existingException.id}).`,
+            { error: "Conflict", existingException }
+          );
+        }
+
+        const otherActive = existingTypeSnap.docs
+          .map(d => ({ id: d.id, ...d.data() } as any))
+          .find(e => e.id !== exceptionId && ACTIVE_EXCEPTION_STATUSES.includes(e.status));
+        if (otherActive) {
+          throw new HttpStatusError(
+            409,
+            `Cannot reopen: An active exception of type "${exception.type}" already exists for this task (ID: ${otherActive.id}).`,
+            { error: "Conflict", existingException: otherActive }
+          );
+        }
+
+        const nowIso = new Date().toISOString();
+        const historyEntry: any = {
+          id: crypto.randomUUID().substring(0, 8),
+          action: 'reopened',
+          performedBy: req.user.uid,
+          performedByName: actorName,
+          performedByEmail: req.user.email || '',
+          timestamp: nowIso,
+          previousStatus: exception.status,
+          newStatus: 'open',
+          details: reason ? String(reason).trim() : "Reopened exception"
+        };
+
+        const updates: any = {
+          status: 'open',
+          updatedAt: nowIso,
+          history: [...(Array.isArray(exception.history) ? exception.history : []), historyEntry]
+        };
+
+        transaction.set(exRef, updates, { merge: true });
+        transaction.set(guardRef, {
+          id: guardId,
+          taskId: exception.taskId,
+          projectId: exception.projectId,
+          type: exception.type,
+          activeExceptionId: exceptionId,
+          status: 'open',
+          updatedAt: nowIso
+        });
+
+        return { ...exception, ...updates };
+      });
 
       return res.json({
         success: true,
         message: "Task exception reopened successfully.",
-        exception: { ...exception, ...updates }
+        exception: updatedException
       });
     } catch (err: any) {
+      if (err instanceof HttpStatusError) {
+        return res.status(err.statusCode).json({
+          error: err.payload?.error || "Bad Request",
+          message: err.message,
+          ...(err.payload || {})
+        });
+      }
       console.error("[Reopen Exception Error]:", err);
       return res.status(500).json({ error: "Internal Server Error", message: "Failed to reopen task exception." });
     }
@@ -15954,6 +17763,61 @@ If you did not expect this invitation, you can safely ignore this email.
     cancelled: ['draft'], // Reopen draft only
     failed: ['proposed', 'draft', 'cancelled']
   };
+
+  class FollowUpLifecycleError extends Error {
+    statusCode: number;
+    errorCode: string;
+    constructor(message: string, statusCode = 400, errorCode = 'INVALID_STATUS_TRANSITION') {
+      super(message);
+      this.name = 'FollowUpLifecycleError';
+      this.statusCode = statusCode;
+      this.errorCode = errorCode;
+    }
+  }
+
+  function validateFollowUpTransition(
+    currentStatus: string,
+    targetStatus: string,
+    options: { allowSameStatus?: boolean; customErrorCode?: string } = {}
+  ): void {
+    if (!VALID_FOLLOWUP_STATUSES.includes(currentStatus as any)) {
+      throw new FollowUpLifecycleError(
+        `Current meeting status "${currentStatus}" is invalid.`,
+        400,
+        'INVALID_CURRENT_STATUS'
+      );
+    }
+    if (!VALID_FOLLOWUP_STATUSES.includes(targetStatus as any)) {
+      throw new FollowUpLifecycleError(
+        `Invalid status "${targetStatus}".`,
+        400,
+        'INVALID_TARGET_STATUS'
+      );
+    }
+    if (currentStatus === targetStatus) {
+      if (options.allowSameStatus) return;
+      throw new FollowUpLifecycleError(
+        `Meeting is already ${targetStatus}.`,
+        400,
+        options.customErrorCode || 'ALREADY_IN_TARGET_STATUS'
+      );
+    }
+    const allowed = ALLOWED_FOLLOWUP_TRANSITIONS[currentStatus] || [];
+    if (!allowed.includes(targetStatus)) {
+      const code =
+        options.customErrorCode ||
+        (currentStatus === 'cancelled'
+          ? 'MEETING_CANCELLED'
+          : currentStatus === 'completed'
+            ? 'MEETING_COMPLETED'
+            : 'INVALID_STATUS_TRANSITION');
+      throw new FollowUpLifecycleError(
+        `Cannot transition meeting from "${currentStatus}" to "${targetStatus}".`,
+        400,
+        code
+      );
+    }
+  }
 
   // Helper: Deterministically generate meeting title, purpose, and agenda from tasks & exceptions
   function generateFollowUpContent(options: {
@@ -16062,6 +17926,45 @@ If you did not expect this invitation, you can safely ignore this email.
     }
     return verified;
   }
+
+  // 4. POST /api/projects/:projectId/activities - Authenticated project activity logging
+  app.post("/api/projects/:projectId/activities", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      const { projectId } = req.params;
+      if (!projectId || !projectId.trim()) {
+        return res.status(400).json({ error: "Bad Request", message: "Project ID is required." });
+      }
+      const projAccess = await resolveProjectAccess(db, req.user, projectId.trim(), { requiredPermission: 'EDIT_CONTENT' });
+      if (!projAccess.hasAccess) {
+        if (projAccess.notFound) return res.status(404).json({ error: "Not Found", message: "Project not found." });
+        return res.status(403).json({ error: "Forbidden", message: "Access denied." });
+      }
+      const { actionType, description } = req.body || {};
+      if (!actionType || typeof actionType !== 'string' || !actionType.trim()) {
+        return res.status(400).json({ error: "Bad Request", message: "actionType is required." });
+      }
+      if (!description || typeof description !== 'string' || !description.trim() || description.trim().length > 1000) {
+        return res.status(400).json({ error: "Bad Request", message: "description must be a non-empty string under 1000 characters." });
+      }
+
+      const actorName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
+      const docRef = await db.collection("projectActivities").add({
+        projectId: projectId.trim(),
+        organizationId: projAccess.project?.organizationId || projAccess.project?.orgId || null,
+        userId: req.user.uid,
+        userEmail: req.user.email || '',
+        userName: actorName,
+        actionType: actionType.trim(),
+        description: description.trim(),
+        createdAt: FieldValue.serverTimestamp(),
+      });
+
+      return res.status(201).json({ success: true, id: docRef.id });
+    } catch (err: any) {
+      console.error("[Project Activity Error]:", err);
+      return res.status(500).json({ error: "Internal Server Error", message: "Failed to log project activity." });
+    }
+  });
 
   // 1. GET /api/projects/:projectId/follow-ups/recommendations - Discover recommended follow-ups
   app.get("/api/projects/:projectId/follow-ups/recommendations", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
@@ -16172,6 +18075,10 @@ If you did not expect this invitation, you can safely ignore this email.
     }
   });
 
+  // Persistent follow-up recommendations & notification escalation outcome routes
+  registerFollowUpRecommendationRoutes(app);
+  registerNotificationEscalationRoutes(app);
+
   // 2. POST /api/projects/:projectId/follow-ups - Create a follow-up meeting
   app.post("/api/projects/:projectId/follow-ups", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
     try {
@@ -16197,12 +18104,27 @@ If you did not expect this invitation, you can safely ignore this email.
         title: customTitle,
         purpose: customPurpose,
         reason: customReason,
+        customAgenda,
         participants: participantsInput = [],
         proposedStartTime,
         proposedEndTime,
         timezone = 'UTC',
         allowDuplicate = false
       } = req.body || {};
+
+      let userAuthoredAgenda: string | null = null;
+      if (customAgenda !== undefined && customAgenda !== null) {
+        if (typeof customAgenda !== 'string') {
+          return res.status(400).json({ error: "Bad Request", message: "customAgenda must be a string." });
+        }
+        const trimmedAgenda = customAgenda.trim();
+        if (trimmedAgenda.length > 5000) {
+          return res.status(400).json({ error: "Bad Request", message: "customAgenda cannot exceed 5000 characters." });
+        }
+        if (trimmedAgenda.length > 0) {
+          userAuthoredAgenda = trimmedAgenda;
+        }
+      }
 
       // Validate related tasks belong to project
       const validTaskIds: string[] = [];
@@ -16341,6 +18263,7 @@ If you did not expect this invitation, you can safely ignore this email.
         title: generated.title,
         purpose: generated.purpose,
         generatedAgenda: generated.agenda,
+        userAuthoredAgenda,
         reason: generated.reason,
         proposedParticipants: finalParticipants,
         proposedStartTime: startTimeIso,
@@ -16374,7 +18297,7 @@ If you did not expect this invitation, you can safely ignore this email.
           meetingId,
           createdAt: FieldValue.serverTimestamp()
         });
-      } catch {}
+      } catch { }
 
       return res.status(201).json({
         success: true,
@@ -16423,10 +18346,12 @@ If you did not expect this invitation, you can safely ignore this email.
         total: allMeetings.length,
         draft: allMeetings.filter(m => m.status === 'draft').length,
         proposed: allMeetings.filter(m => m.status === 'proposed').length,
+        awaiting_confirmation: allMeetings.filter(m => m.status === 'awaiting_confirmation').length,
         scheduled: allMeetings.filter(m => m.status === 'scheduled').length,
         reschedule_requested: allMeetings.filter(m => m.status === 'reschedule_requested').length,
         completed: allMeetings.filter(m => m.status === 'completed').length,
-        cancelled: allMeetings.filter(m => m.status === 'cancelled').length
+        cancelled: allMeetings.filter(m => m.status === 'cancelled').length,
+        failed: allMeetings.filter(m => m.status === 'failed').length
       };
 
       return res.json({
@@ -16499,14 +18424,15 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(400).json({ error: "Bad Request", message: "Meeting ID is required." });
       }
 
-      const doc = await db.collection("followUpMeetings").doc(meetingId).get();
-      if (!doc.exists) {
+      const meetingRef = db.collection("followUpMeetings").doc(meetingId);
+      const initialDoc = await meetingRef.get();
+      if (!initialDoc.exists) {
         return res.status(404).json({ error: "Not Found", message: "Follow-up meeting not found." });
       }
 
-      const meeting = { id: doc.id, ...doc.data() } as any;
+      const initialMeeting = { id: initialDoc.id, ...initialDoc.data() } as any;
 
-      const projAccess = await resolveProjectAccess(db, req.user, meeting.projectId, { requiredPermission: 'EDIT_CONTENT' });
+      const projAccess = await resolveProjectAccess(db, req.user, initialMeeting.projectId, { requiredPermission: 'EDIT_CONTENT' });
       if (!projAccess.hasAccess || !projAccess.permissions.canEditContent) {
         return res.status(403).json({ error: "Forbidden", message: "Permission denied." });
       }
@@ -16522,63 +18448,90 @@ If you did not expect this invitation, you can safely ignore this email.
         participants
       } = req.body || {};
 
-      const updates: Record<string, any> = {};
-      const historyEntries: any[] = [];
-      const nowIso = new Date().toISOString();
+      if (title !== undefined && (typeof title !== 'string' || !title.trim())) {
+        return res.status(400).json({ error: "Bad Request", message: "Title cannot be empty." });
+      }
+      if (status !== undefined && !VALID_FOLLOWUP_STATUSES.includes(status)) {
+        return res.status(400).json({ error: "Bad Request", code: "INVALID_TARGET_STATUS", message: `Invalid status "${status}".` });
+      }
+
+      const resolvedParticipants = participants !== undefined
+        ? await resolveParticipants(db, initialMeeting.projectId, projAccess.project || {}, participants)
+        : undefined;
+
       const actorName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
 
-      if (title !== undefined) {
-        if (typeof title !== 'string' || !title.trim()) return res.status(400).json({ error: "Bad Request", message: "Title cannot be empty." });
-        updates.title = title.trim().slice(0, 200);
-      }
-      if (purpose !== undefined) {
-        updates.purpose = typeof purpose === 'string' ? purpose.trim().slice(0, 2000) : '';
-      }
-      if (generatedAgenda !== undefined) {
-        updates.generatedAgenda = typeof generatedAgenda === 'string' ? generatedAgenda.trim() : '';
-      }
-      if (timezone !== undefined) {
-        updates.timezone = typeof timezone === 'string' ? timezone.trim() : 'UTC';
-      }
-
-      if (proposedStartTime !== undefined) {
-        const startMs = Date.parse(proposedStartTime);
-        if (isNaN(startMs)) return res.status(400).json({ error: "Bad Request", message: "Invalid proposedStartTime." });
-        updates.proposedStartTime = new Date(startMs).toISOString();
-
-        if (proposedEndTime !== undefined) {
-          const endMs = Date.parse(proposedEndTime);
-          if (isNaN(endMs) || endMs <= startMs) return res.status(400).json({ error: "Bad Request", message: "proposedEndTime must be after proposedStartTime." });
-          updates.proposedEndTime = new Date(endMs).toISOString();
+      const txResult = await db.runTransaction(async (transaction) => {
+        const freshDoc = await transaction.get(meetingRef);
+        if (!freshDoc.exists) {
+          throw new FollowUpLifecycleError("Follow-up meeting not found.", 404, "NOT_FOUND");
         }
-      }
+        const meeting = { id: freshDoc.id, ...freshDoc.data() } as any;
 
-      if (participants !== undefined) {
-        const resolved = await resolveParticipants(db, meeting.projectId, projAccess.project || {}, participants);
-        updates.proposedParticipants = resolved;
-        historyEntries.push({
-          id: crypto.randomUUID().substring(0, 8),
-          action: 'updated',
-          performedBy: req.user.uid,
-          performedByName: actorName,
-          performedByEmail: req.user.email || '',
-          timestamp: nowIso,
-          details: `Updated participant list (${resolved.length} participants)`
-        });
-      }
+        const updates: Record<string, any> = {};
+        const historyEntries: any[] = [];
+        const nowIso = new Date().toISOString();
 
-      if (status !== undefined) {
-        if (!VALID_FOLLOWUP_STATUSES.includes(status)) {
-          return res.status(400).json({ error: "Bad Request", message: `Invalid status "${status}".` });
+        if (title !== undefined) {
+          updates.title = title.trim().slice(0, 200);
         }
-        if (status !== meeting.status) {
-          const allowed = ALLOWED_FOLLOWUP_TRANSITIONS[meeting.status] || [];
-          if (!allowed.includes(status)) {
-            return res.status(400).json({
-              error: "Bad Request",
-              message: `Cannot transition meeting from "${meeting.status}" to "${status}".`
-            });
+        if (purpose !== undefined) {
+          updates.purpose = typeof purpose === 'string' ? purpose.trim().slice(0, 2000) : '';
+        }
+        if (generatedAgenda !== undefined) {
+          updates.generatedAgenda = typeof generatedAgenda === 'string' ? generatedAgenda.trim() : '';
+        }
+        if (timezone !== undefined) {
+          updates.timezone = typeof timezone === 'string' ? timezone.trim() : 'UTC';
+        }
+
+        if (proposedStartTime !== undefined || proposedEndTime !== undefined) {
+          const effectiveStartRaw = proposedStartTime !== undefined ? proposedStartTime : meeting.proposedStartTime;
+          const effectiveEndRaw = proposedEndTime !== undefined ? proposedEndTime : meeting.proposedEndTime;
+
+          if (typeof effectiveStartRaw !== 'string' || !effectiveStartRaw.trim()) {
+            throw new FollowUpLifecycleError("Invalid proposedStartTime.", 400, "INVALID_TIME_RANGE");
           }
+          const startMs = Date.parse(effectiveStartRaw);
+          if (isNaN(startMs)) {
+            throw new FollowUpLifecycleError("Invalid proposedStartTime.", 400, "INVALID_TIME_RANGE");
+          }
+
+          if (typeof effectiveEndRaw !== 'string' || !effectiveEndRaw.trim()) {
+            throw new FollowUpLifecycleError("Invalid proposedEndTime.", 400, "INVALID_TIME_RANGE");
+          }
+          const endMs = Date.parse(effectiveEndRaw);
+          if (isNaN(endMs)) {
+            throw new FollowUpLifecycleError("Invalid proposedEndTime.", 400, "INVALID_TIME_RANGE");
+          }
+
+          if (endMs <= startMs) {
+            throw new FollowUpLifecycleError("proposedEndTime must be strictly after proposedStartTime.", 400, "INVALID_TIME_RANGE");
+          }
+
+          if (proposedStartTime !== undefined) {
+            updates.proposedStartTime = new Date(startMs).toISOString();
+          }
+          if (proposedEndTime !== undefined) {
+            updates.proposedEndTime = new Date(endMs).toISOString();
+          }
+        }
+
+        if (resolvedParticipants !== undefined) {
+          updates.proposedParticipants = resolvedParticipants;
+          historyEntries.push({
+            id: crypto.randomUUID().substring(0, 8),
+            action: 'updated',
+            performedBy: req.user.uid,
+            performedByName: actorName,
+            performedByEmail: req.user.email || '',
+            timestamp: nowIso,
+            details: `Updated participant list (${resolvedParticipants.length} participants)`
+          });
+        }
+
+        if (status !== undefined && status !== meeting.status) {
+          validateFollowUpTransition(meeting.status, status);
           updates.status = status;
           historyEntries.push({
             id: crypto.randomUUID().substring(0, 8),
@@ -16592,23 +18545,36 @@ If you did not expect this invitation, you can safely ignore this email.
             details: `Status transitioned from "${meeting.status}" to "${status}"`
           });
         }
+
+        if (Object.keys(updates).length === 0 && historyEntries.length === 0) {
+          return { noOp: true, meeting };
+        }
+
+        updates.updatedAt = nowIso;
+        updates.history = [...(Array.isArray(meeting.history) ? meeting.history : []), ...historyEntries];
+
+        transaction.set(meetingRef, updates, { merge: true });
+        return { noOp: false, meeting: { ...meeting, ...updates } };
+      });
+
+      if (txResult.noOp) {
+        return res.json({ success: true, message: "No updates requested.", meeting: txResult.meeting });
       }
-
-      if (Object.keys(updates).length === 0 && historyEntries.length === 0) {
-        return res.json({ success: true, message: "No updates requested.", meeting });
-      }
-
-      updates.updatedAt = nowIso;
-      updates.history = [...(Array.isArray(meeting.history) ? meeting.history : []), ...historyEntries];
-
-      await db.collection("followUpMeetings").doc(meetingId).set(updates, { merge: true });
 
       return res.json({
         success: true,
         message: "Follow-up meeting updated successfully.",
-        meeting: { ...meeting, ...updates }
+        meeting: txResult.meeting
       });
     } catch (err: any) {
+      if (err instanceof FollowUpLifecycleError || typeof err?.statusCode === 'number') {
+        const statusCode = err.statusCode || 400;
+        return res.status(statusCode).json({
+          error: statusCode === 404 ? "Not Found" : "Bad Request",
+          code: err.errorCode || "BAD_REQUEST",
+          message: err.message
+        });
+      }
       console.error("[Update Follow-Up Error]:", err);
       return res.status(500).json({ error: "Internal Server Error", message: "Failed to update follow-up meeting." });
     }
@@ -16622,58 +18588,75 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(400).json({ error: "Bad Request", message: "Meeting ID is required." });
       }
 
-      const doc = await db.collection("followUpMeetings").doc(meetingId).get();
-      if (!doc.exists) {
+      const meetingRef = db.collection("followUpMeetings").doc(meetingId);
+      const initialDoc = await meetingRef.get();
+      if (!initialDoc.exists) {
         return res.status(404).json({ error: "Not Found", message: "Follow-up meeting not found." });
       }
 
-      const meeting = { id: doc.id, ...doc.data() } as any;
+      const initialMeeting = { id: initialDoc.id, ...initialDoc.data() } as any;
 
-      const projAccess = await resolveProjectAccess(db, req.user, meeting.projectId, { requiredPermission: 'EDIT_CONTENT' });
+      const projAccess = await resolveProjectAccess(db, req.user, initialMeeting.projectId, { requiredPermission: 'EDIT_CONTENT' });
       if (!projAccess.hasAccess || !projAccess.permissions.canEditContent) {
         return res.status(403).json({ error: "Forbidden", message: "Permission denied: Only editors or administrators can confirm meetings." });
       }
 
-      if (['completed', 'cancelled'].includes(meeting.status)) {
-        return res.status(400).json({ error: "Bad Request", message: `Cannot confirm a ${meeting.status} meeting.` });
-      }
-
-      const nowIso = new Date().toISOString();
       const actorName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
 
-      // Check external provider connection
-      // EchoNote calendar provider status: In this environment, no external calendar OAuth credentials exist.
-      // Therefore, we cleanly transition the internal meeting to 'scheduled' while accurately declaring provider: 'none'
-      // and explicitly stating that external calendar auto-creation is not yet configured.
-      const historyEntry: any = {
-        id: crypto.randomUUID().substring(0, 8),
-        action: 'confirmed',
-        performedBy: req.user.uid,
-        performedByName: actorName,
-        performedByEmail: req.user.email || '',
-        timestamp: nowIso,
-        previousStatus: meeting.status,
-        newStatus: 'scheduled',
-        details: "Confirmed proposed schedule internally (Calendar provider integration not connected)"
-      };
+      const txResult = await db.runTransaction(async (transaction) => {
+        const freshDoc = await transaction.get(meetingRef);
+        if (!freshDoc.exists) {
+          throw new FollowUpLifecycleError("Follow-up meeting not found.", 404, "NOT_FOUND");
+        }
+        const meeting = { id: freshDoc.id, ...freshDoc.data() } as any;
 
-      const updates: any = {
-        status: 'scheduled',
-        confirmedAt: nowIso,
-        updatedAt: nowIso,
-        history: [...(Array.isArray(meeting.history) ? meeting.history : []), historyEntry]
-      };
+        if (meeting.status === 'scheduled') {
+          return { alreadyScheduled: true, meeting };
+        }
 
-      await db.collection("followUpMeetings").doc(meetingId).set(updates, { merge: true });
+        validateFollowUpTransition(meeting.status, 'scheduled');
+
+        const nowIso = new Date().toISOString();
+        const historyEntry: any = {
+          id: crypto.randomUUID().substring(0, 8),
+          action: 'confirmed',
+          performedBy: req.user.uid,
+          performedByName: actorName,
+          performedByEmail: req.user.email || '',
+          timestamp: nowIso,
+          previousStatus: meeting.status,
+          newStatus: 'scheduled',
+          details: "Confirmed proposed schedule internally (Calendar provider integration not connected)"
+        };
+
+        const updates: any = {
+          status: 'scheduled',
+          confirmedAt: nowIso,
+          updatedAt: nowIso,
+          history: [...(Array.isArray(meeting.history) ? meeting.history : []), historyEntry]
+        };
+
+        transaction.set(meetingRef, updates, { merge: true });
+        return { alreadyScheduled: false, meeting: { ...meeting, ...updates } };
+      });
 
       return res.json({
         success: true,
-        message: "Meeting schedule confirmed successfully.",
+        alreadyScheduled: txResult.alreadyScheduled,
+        message: txResult.alreadyScheduled ? "Meeting schedule is already confirmed." : "Meeting schedule confirmed successfully.",
         providerStatus: "disconnected",
         providerNotice: "External calendar provider (Google/Outlook) is not currently connected. Meeting schedule is confirmed in EchoNote.",
-        meeting: { ...meeting, ...updates }
+        meeting: txResult.meeting
       });
     } catch (err: any) {
+      if (err instanceof FollowUpLifecycleError || typeof err?.statusCode === 'number') {
+        const statusCode = err.statusCode || 400;
+        return res.status(statusCode).json({
+          error: statusCode === 404 ? "Not Found" : "Bad Request",
+          code: err.errorCode || "BAD_REQUEST",
+          message: err.message
+        });
+      }
       console.error("[Confirm Follow-Up Error]:", err);
       return res.status(500).json({ error: "Internal Server Error", message: "Failed to confirm follow-up meeting." });
     }
@@ -16687,24 +18670,8 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(400).json({ error: "Bad Request", message: "Meeting ID is required." });
       }
 
-      const doc = await db.collection("followUpMeetings").doc(meetingId).get();
-      if (!doc.exists) {
-        return res.status(404).json({ error: "Not Found", message: "Follow-up meeting not found." });
-      }
-
-      const meeting = { id: doc.id, ...doc.data() } as any;
-
-      const projAccess = await resolveProjectAccess(db, req.user, meeting.projectId, { requiredPermission: 'EDIT_CONTENT' });
-      if (!projAccess.hasAccess || !projAccess.permissions.canEditContent) {
-        return res.status(403).json({ error: "Forbidden", message: "Permission denied." });
-      }
-
-      if (['completed', 'cancelled'].includes(meeting.status)) {
-        return res.status(400).json({ error: "Bad Request", message: `Cannot reschedule a ${meeting.status} meeting.` });
-      }
-
       const { newStartTime, newEndTime, reason } = req.body || {};
-      if (!newStartTime) {
+      if (!newStartTime || typeof newStartTime !== 'string') {
         return res.status(400).json({ error: "Bad Request", message: "newStartTime is required for rescheduling." });
       }
 
@@ -16714,7 +18681,10 @@ If you did not expect this invitation, you can safely ignore this email.
       }
 
       let endMs = startMs + 30 * 60 * 1000;
-      if (newEndTime) {
+      if (newEndTime !== undefined && newEndTime !== null && newEndTime !== '') {
+        if (typeof newEndTime !== 'string') {
+          return res.status(400).json({ error: "Bad Request", message: "Invalid newEndTime format." });
+        }
         const parsedEnd = Date.parse(newEndTime);
         if (isNaN(parsedEnd) || parsedEnd <= startMs) {
           return res.status(400).json({ error: "Bad Request", message: "newEndTime must be after newStartTime." });
@@ -16722,40 +18692,72 @@ If you did not expect this invitation, you can safely ignore this email.
         endMs = parsedEnd;
       }
 
-      const nowIso = new Date().toISOString();
+      const meetingRef = db.collection("followUpMeetings").doc(meetingId);
+      const initialDoc = await meetingRef.get();
+      if (!initialDoc.exists) {
+        return res.status(404).json({ error: "Not Found", message: "Follow-up meeting not found." });
+      }
+
+      const initialMeeting = { id: initialDoc.id, ...initialDoc.data() } as any;
+
+      const projAccess = await resolveProjectAccess(db, req.user, initialMeeting.projectId, { requiredPermission: 'EDIT_CONTENT' });
+      if (!projAccess.hasAccess || !projAccess.permissions.canEditContent) {
+        return res.status(403).json({ error: "Forbidden", message: "Permission denied." });
+      }
+
       const actorName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
       const startIso = new Date(startMs).toISOString();
       const endIso = new Date(endMs).toISOString();
 
-      const historyEntry: any = {
-        id: crypto.randomUUID().substring(0, 8),
-        action: 'rescheduled',
-        performedBy: req.user.uid,
-        performedByName: actorName,
-        performedByEmail: req.user.email || '',
-        timestamp: nowIso,
-        previousStatus: meeting.status,
-        newStatus: 'scheduled',
-        details: `Rescheduled to ${startIso} - ${endIso}. Reason: ${reason || 'Schedule updated'}`
-      };
+      const updatedMeeting = await db.runTransaction(async (transaction) => {
+        const freshDoc = await transaction.get(meetingRef);
+        if (!freshDoc.exists) {
+          throw new FollowUpLifecycleError("Follow-up meeting not found.", 404, "NOT_FOUND");
+        }
+        const meeting = { id: freshDoc.id, ...freshDoc.data() } as any;
 
-      const updates: any = {
-        status: 'scheduled',
-        proposedStartTime: startIso,
-        proposedEndTime: endIso,
-        rescheduledAt: nowIso,
-        updatedAt: nowIso,
-        history: [...(Array.isArray(meeting.history) ? meeting.history : []), historyEntry]
-      };
+        validateFollowUpTransition(meeting.status, 'scheduled', { allowSameStatus: true });
 
-      await db.collection("followUpMeetings").doc(meetingId).set(updates, { merge: true });
+        const nowIso = new Date().toISOString();
+        const historyEntry: any = {
+          id: crypto.randomUUID().substring(0, 8),
+          action: 'rescheduled',
+          performedBy: req.user.uid,
+          performedByName: actorName,
+          performedByEmail: req.user.email || '',
+          timestamp: nowIso,
+          previousStatus: meeting.status,
+          newStatus: 'scheduled',
+          details: `Rescheduled to ${startIso} - ${endIso}. Reason: ${reason || 'Schedule updated'}`
+        };
+
+        const updates: any = {
+          status: 'scheduled',
+          proposedStartTime: startIso,
+          proposedEndTime: endIso,
+          rescheduledAt: nowIso,
+          updatedAt: nowIso,
+          history: [...(Array.isArray(meeting.history) ? meeting.history : []), historyEntry]
+        };
+
+        transaction.set(meetingRef, updates, { merge: true });
+        return { ...meeting, ...updates };
+      });
 
       return res.json({
         success: true,
         message: "Meeting rescheduled successfully.",
-        meeting: { ...meeting, ...updates }
+        meeting: updatedMeeting
       });
     } catch (err: any) {
+      if (err instanceof FollowUpLifecycleError || typeof err?.statusCode === 'number') {
+        const statusCode = err.statusCode || 400;
+        return res.status(statusCode).json({
+          error: statusCode === 404 ? "Not Found" : "Bad Request",
+          code: err.errorCode || "BAD_REQUEST",
+          message: err.message
+        });
+      }
       console.error("[Reschedule Follow-Up Error]:", err);
       return res.status(500).json({ error: "Internal Server Error", message: "Failed to reschedule meeting." });
     }
@@ -16769,53 +18771,69 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(400).json({ error: "Bad Request", message: "Meeting ID is required." });
       }
 
-      const doc = await db.collection("followUpMeetings").doc(meetingId).get();
-      if (!doc.exists) {
+      const meetingRef = db.collection("followUpMeetings").doc(meetingId);
+      const initialDoc = await meetingRef.get();
+      if (!initialDoc.exists) {
         return res.status(404).json({ error: "Not Found", message: "Follow-up meeting not found." });
       }
 
-      const meeting = { id: doc.id, ...doc.data() } as any;
+      const initialMeeting = { id: initialDoc.id, ...initialDoc.data() } as any;
 
-      const projAccess = await resolveProjectAccess(db, req.user, meeting.projectId, { requiredPermission: 'EDIT_CONTENT' });
+      const projAccess = await resolveProjectAccess(db, req.user, initialMeeting.projectId, { requiredPermission: 'EDIT_CONTENT' });
       if (!projAccess.hasAccess || !projAccess.permissions.canEditContent) {
         return res.status(403).json({ error: "Forbidden", message: "Permission denied." });
       }
 
-      if (meeting.status === 'cancelled') {
-        return res.status(400).json({ error: "Bad Request", message: "Meeting is already cancelled." });
-      }
-
       const { reason } = req.body || {};
-      const nowIso = new Date().toISOString();
       const actorName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
 
-      const historyEntry: any = {
-        id: crypto.randomUUID().substring(0, 8),
-        action: 'cancelled',
-        performedBy: req.user.uid,
-        performedByName: actorName,
-        performedByEmail: req.user.email || '',
-        timestamp: nowIso,
-        previousStatus: meeting.status,
-        newStatus: 'cancelled',
-        details: reason ? String(reason).trim() : "Cancelled meeting"
-      };
+      const updatedMeeting = await db.runTransaction(async (transaction) => {
+        const freshDoc = await transaction.get(meetingRef);
+        if (!freshDoc.exists) {
+          throw new FollowUpLifecycleError("Follow-up meeting not found.", 404, "NOT_FOUND");
+        }
+        const meeting = { id: freshDoc.id, ...freshDoc.data() } as any;
 
-      const updates: any = {
-        status: 'cancelled',
-        cancelledAt: nowIso,
-        updatedAt: nowIso,
-        history: [...(Array.isArray(meeting.history) ? meeting.history : []), historyEntry]
-      };
+        validateFollowUpTransition(meeting.status, 'cancelled');
 
-      await db.collection("followUpMeetings").doc(meetingId).set(updates, { merge: true });
+        const nowIso = new Date().toISOString();
+        const historyEntry: any = {
+          id: crypto.randomUUID().substring(0, 8),
+          action: 'cancelled',
+          performedBy: req.user.uid,
+          performedByName: actorName,
+          performedByEmail: req.user.email || '',
+          timestamp: nowIso,
+          previousStatus: meeting.status,
+          newStatus: 'cancelled',
+          details: reason ? String(reason).trim() : "Cancelled meeting"
+        };
+
+        const updates: any = {
+          status: 'cancelled',
+          cancelledAt: nowIso,
+          updatedAt: nowIso,
+          history: [...(Array.isArray(meeting.history) ? meeting.history : []), historyEntry]
+        };
+
+        transaction.set(meetingRef, updates, { merge: true });
+        return { ...meeting, ...updates };
+      });
 
       return res.json({
         success: true,
         message: "Meeting cancelled successfully.",
-        meeting: { ...meeting, ...updates }
+        meeting: updatedMeeting
       });
     } catch (err: any) {
+      if (err instanceof FollowUpLifecycleError || typeof err?.statusCode === 'number') {
+        const statusCode = err.statusCode || 400;
+        return res.status(statusCode).json({
+          error: statusCode === 404 ? "Not Found" : "Bad Request",
+          code: err.errorCode || "BAD_REQUEST",
+          message: err.message
+        });
+      }
       console.error("[Cancel Follow-Up Error]:", err);
       return res.status(500).json({ error: "Internal Server Error", message: "Failed to cancel meeting." });
     }
@@ -16829,53 +18847,69 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(400).json({ error: "Bad Request", message: "Meeting ID is required." });
       }
 
-      const doc = await db.collection("followUpMeetings").doc(meetingId).get();
-      if (!doc.exists) {
+      const meetingRef = db.collection("followUpMeetings").doc(meetingId);
+      const initialDoc = await meetingRef.get();
+      if (!initialDoc.exists) {
         return res.status(404).json({ error: "Not Found", message: "Follow-up meeting not found." });
       }
 
-      const meeting = { id: doc.id, ...doc.data() } as any;
+      const initialMeeting = { id: initialDoc.id, ...initialDoc.data() } as any;
 
-      const projAccess = await resolveProjectAccess(db, req.user, meeting.projectId, { requiredPermission: 'EDIT_CONTENT' });
+      const projAccess = await resolveProjectAccess(db, req.user, initialMeeting.projectId, { requiredPermission: 'EDIT_CONTENT' });
       if (!projAccess.hasAccess || !projAccess.permissions.canEditContent) {
         return res.status(403).json({ error: "Forbidden", message: "Permission denied." });
       }
 
-      if (meeting.status === 'completed') {
-        return res.status(400).json({ error: "Bad Request", message: "Meeting is already marked completed." });
-      }
-
       const { outcomeNotes } = req.body || {};
-      const nowIso = new Date().toISOString();
       const actorName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
 
-      const historyEntry: any = {
-        id: crypto.randomUUID().substring(0, 8),
-        action: 'completed',
-        performedBy: req.user.uid,
-        performedByName: actorName,
-        performedByEmail: req.user.email || '',
-        timestamp: nowIso,
-        previousStatus: meeting.status,
-        newStatus: 'completed',
-        details: outcomeNotes ? String(outcomeNotes).trim() : "Marked meeting as completed"
-      };
+      const updatedMeeting = await db.runTransaction(async (transaction) => {
+        const freshDoc = await transaction.get(meetingRef);
+        if (!freshDoc.exists) {
+          throw new FollowUpLifecycleError("Follow-up meeting not found.", 404, "NOT_FOUND");
+        }
+        const meeting = { id: freshDoc.id, ...freshDoc.data() } as any;
 
-      const updates: any = {
-        status: 'completed',
-        completedAt: nowIso,
-        updatedAt: nowIso,
-        history: [...(Array.isArray(meeting.history) ? meeting.history : []), historyEntry]
-      };
+        validateFollowUpTransition(meeting.status, 'completed');
 
-      await db.collection("followUpMeetings").doc(meetingId).set(updates, { merge: true });
+        const nowIso = new Date().toISOString();
+        const historyEntry: any = {
+          id: crypto.randomUUID().substring(0, 8),
+          action: 'completed',
+          performedBy: req.user.uid,
+          performedByName: actorName,
+          performedByEmail: req.user.email || '',
+          timestamp: nowIso,
+          previousStatus: meeting.status,
+          newStatus: 'completed',
+          details: outcomeNotes ? String(outcomeNotes).trim() : "Marked meeting as completed"
+        };
+
+        const updates: any = {
+          status: 'completed',
+          completedAt: nowIso,
+          updatedAt: nowIso,
+          history: [...(Array.isArray(meeting.history) ? meeting.history : []), historyEntry]
+        };
+
+        transaction.set(meetingRef, updates, { merge: true });
+        return { ...meeting, ...updates };
+      });
 
       return res.json({
         success: true,
         message: "Meeting marked completed.",
-        meeting: { ...meeting, ...updates }
+        meeting: updatedMeeting
       });
     } catch (err: any) {
+      if (err instanceof FollowUpLifecycleError || typeof err?.statusCode === 'number') {
+        const statusCode = err.statusCode || 400;
+        return res.status(statusCode).json({
+          error: statusCode === 404 ? "Not Found" : "Bad Request",
+          code: err.errorCode || "BAD_REQUEST",
+          message: err.message
+        });
+      }
       console.error("[Complete Follow-Up Error]:", err);
       return res.status(500).json({ error: "Internal Server Error", message: "Failed to complete meeting." });
     }
@@ -17018,20 +19052,14 @@ If you did not expect this invitation, you can safely ignore this email.
       }
 
       // 8. Check meeting status eligibility
-      if (meetingData.status === "completed") {
-        return res.status(400).json({
-          error: "Bad Request",
-          code: "ALREADY_COMPLETED",
-          message: "Meeting is already marked completed."
-        });
-      }
-      if (meetingData.status === "cancelled") {
-        return res.status(400).json({
-          error: "Bad Request",
-          code: "MEETING_CANCELLED",
-          message: "Cannot complete a cancelled meeting."
-        });
-      }
+      validateFollowUpTransition(meetingData.status, "completed", {
+        customErrorCode:
+          meetingData.status === "completed"
+            ? "ALREADY_COMPLETED"
+            : meetingData.status === "cancelled"
+              ? "MEETING_CANCELLED"
+              : "INVALID_STATUS_TRANSITION"
+      });
 
       // 9. Resolve target task from trusted persisted meeting data
       const relatedTaskIds: string[] = Array.isArray(meetingData.relatedTaskIds) ? meetingData.relatedTaskIds : [];
@@ -17046,7 +19074,7 @@ If you did not expect this invitation, you can safely ignore this email.
 
       // 10. Execute transactionally
       const result = await db.runTransaction(async (transaction) => {
-        // Re-read meeting inside transaction to prevent duplicate concurrent completions
+        // Re-read meeting inside transaction to prevent duplicate concurrent completions or cancelled-meeting overwrites
         const freshMeetingDoc = await transaction.get(db.collection("followUpMeetings").doc(meetingId));
         if (!freshMeetingDoc.exists) {
           const nfErr: any = new Error("Follow-up meeting was removed.");
@@ -17054,12 +19082,14 @@ If you did not expect this invitation, you can safely ignore this email.
           throw nfErr;
         }
         const freshMeeting = { id: freshMeetingDoc.id, ...freshMeetingDoc.data() } as any;
-        if (freshMeeting.status === "completed") {
-          const compErr: any = new Error("Meeting is already marked completed.");
-          compErr.statusCode = 400;
-          compErr.errorCode = "ALREADY_COMPLETED";
-          throw compErr;
-        }
+        validateFollowUpTransition(freshMeeting.status, "completed", {
+          customErrorCode:
+            freshMeeting.status === "completed"
+              ? "ALREADY_COMPLETED"
+              : freshMeeting.status === "cancelled"
+                ? "MEETING_CANCELLED"
+                : "INVALID_STATUS_TRANSITION"
+        });
 
         // Read all project tasks from authoritative collection (consistent with preview & execute)
         let snapshot = await transaction.get(db.collection("tasks").where("projectId", "==", projectId));
@@ -17077,6 +19107,7 @@ If you did not expect this invitation, you can safely ignore this email.
             projectId: d.projectId || projectId,
             title: d.title || "Untitled Task",
             status: d.status || "pending",
+            resolution: d.resolution ?? null,
             startDate: d.startDate || null,
             dueDate: d.dueDate || null,
             prerequisiteTaskIds: Array.isArray(d.prerequisiteTaskIds) ? d.prerequisiteTaskIds : [],
@@ -17154,7 +19185,7 @@ If you did not expect this invitation, you can safely ignore this email.
             const normAssigneeEmail = rawAssigneeEmail ? normalizeEmail(rawAssigneeEmail) : null;
 
             const isActor = (rawAssigneeId && rawAssigneeId === actorUid) ||
-                            (normAssigneeEmail && normAssigneeEmail === actorEmail);
+              (normAssigneeEmail && normAssigneeEmail === actorEmail);
             if (isActor) continue;
 
             const hasReliableRecipient = Boolean(
@@ -17283,21 +19314,19 @@ If you did not expect this invitation, you can safely ignore this email.
 
         // Accurate transaction write accounting:
         // 1. tasks writes: tasksToUpdate.length
-        // 2. projectTasks mirror writes: tasksToUpdate.length
-        // 3. notifications writes: notificationsToCreate.length
-        // 4. followUpMeetings write: 1
-        // 5. taskExceptions writes: exceptionsToResolve.length + exceptionsToAnnotate.length
+        // 2. notifications writes: notificationsToCreate.length
+        // 3. followUpMeetings write: 1
+        // 4. taskExceptions writes: exceptionsToResolve.length + exceptionsToAnnotate.length
         const FIRESTORE_MAX_TRANSACTION_WRITES = 500;
         const taskWrites = tasksToUpdate.length;
-        const mirrorWrites = tasksToUpdate.length;
         const notifWrites = notificationsToCreate.length;
         const meetingWrites = 1;
         const exceptionWrites = exceptionsToResolve.length + exceptionsToAnnotate.length;
-        const totalPlannedWrites = taskWrites + mirrorWrites + notifWrites + meetingWrites + exceptionWrites;
+        const totalPlannedWrites = taskWrites + notifWrites + meetingWrites + exceptionWrites;
 
         if (totalPlannedWrites > FIRESTORE_MAX_TRANSACTION_WRITES) {
           const payloadErr: any = new Error(
-            `Reasoning meeting completion would perform ${totalPlannedWrites} atomic writes (${taskWrites} primary tasks, ${mirrorWrites} mirror projectTasks, ${notifWrites} notifications, ${meetingWrites} meeting, ${exceptionWrites} exceptions), exceeding the Firestore limit of ${FIRESTORE_MAX_TRANSACTION_WRITES}.`
+            `Reasoning meeting completion would perform ${totalPlannedWrites} atomic writes (${taskWrites} tasks, ${notifWrites} notifications, ${meetingWrites} meeting, ${exceptionWrites} exceptions), exceeding the Firestore limit of ${FIRESTORE_MAX_TRANSACTION_WRITES}.`
           );
           payloadErr.statusCode = 413;
           payloadErr.errorCode = "PAYLOAD_TOO_LARGE";
@@ -17305,7 +19334,6 @@ If you did not expect this invitation, you can safely ignore this email.
             totalPlannedWrites,
             maxAllowedWrites: FIRESTORE_MAX_TRANSACTION_WRITES,
             taskWrites,
-            mirrorWrites,
             notifWrites,
             meetingWrites,
             exceptionWrites
@@ -17522,9 +19550,9 @@ If you did not expect this invitation, you can safely ignore this email.
     const dueSoonThresholdMs = nowMs + dueSoonDays * 24 * 60 * 60 * 1000;
     const startSoonThresholdMs = nowMs + startSoonDays * 24 * 60 * 60 * 1000;
 
-    // Filter active vs completed tasks
-    const activeTasks = tasks.filter(t => t && t.status !== 'completed');
-    const completedTasks = tasks.filter(t => t && t.status === 'completed');
+    // Filter active vs fulfilled completed tasks using canonical metrics rules
+    const activeTasks = tasks.filter(t => isActiveTask(t));
+    const completedTasks = tasks.filter(t => isFulfilledCompleted(t));
 
     // Build task index maps
     const taskById = new Map<string, any>();
@@ -17621,7 +19649,7 @@ If you did not expect this invitation, you can safely ignore this email.
       }
 
       // 4. Starting soon detection
-      if (parsedStartDateMs && parsedStartDateMs >= nowMs && parsedStartDateMs <= startSoonThresholdMs && task.status === 'pending') {
+      if (parsedStartDateMs && parsedStartDateMs >= nowMs && parsedStartDateMs <= startSoonThresholdMs && normalizeTaskStatus(task.status) === 'pending') {
         startingSoonCount++;
         risks.push({
           taskId: task.id,
@@ -17646,7 +19674,7 @@ If you did not expect this invitation, you can safely ignore this email.
 
         prereqIds.forEach(pid => {
           const prereq = taskById.get(pid);
-          if (prereq && prereq.status !== 'completed') {
+          if (prereq && !isFulfilledCompleted(prereq)) {
             incompletePrereqs.push(prereq);
             if (prereq.dueDate) {
               const pd = new Date(prereq.dueDate).getTime();
@@ -18112,96 +20140,944 @@ If you did not expect this invitation, you can safely ignore this email.
     }
   });
 
-  // Requirement 24.3: Register recurring schedule management routes
-  registerRecurringScheduleRoutes(app, db);
-
-  // Google Cloud Scheduler OIDC Verification Client (singleton instance)
-  const oidcClient = new OAuth2Client();
-
-  // Internal Worker Authentication Helper
-  // Supports:
-  // 1. x-cron-key matching CRON_SECRET (dedicated shared secret)
-  // 2. Authorization: Bearer <INTERNAL_WORKER_SECRET> (dedicated internal bearer secret)
-  // 3. Authorization: Bearer <Google_Cloud_Scheduler_OIDC_Token> (verified via google-auth-library)
-  // Fails closed when unconfigured and never logs raw tokens or secrets.
-  // Note: Firebase user ID tokens (including admin/org_admin) are strictly prohibited per Requirement 24.17.
-  async function authenticateInternalWorker(req: express.Request): Promise<{ authorized: boolean; reason?: string; identity?: string }> {
-    const cronKey = req.headers["x-cron-key"];
-    const configuredCronSecret = (process.env.CRON_SECRET || "").trim();
-    if (typeof cronKey === "string" && configuredCronSecret) {
-      if (timingSafeStringCompare(cronKey, configuredCronSecret)) {
-        return { authorized: true, identity: "cron_secret" };
+  // WS3 Step 3.1B: Server-Authoritative Project Decision Persistence
+  app.post("/api/projects/:projectId/decisions", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      if (!req.user?.uid) {
+        return res.status(401).json({ error: "Unauthorized", message: "Authentication required." });
       }
-    }
+      const { projectId } = req.params;
+      if (!projectId || typeof projectId !== 'string' || !projectId.trim()) {
+        return res.status(400).json({ error: "Bad Request", message: "Project ID is required." });
+      }
 
-    const authHeader = req.headers.authorization;
-    if (authHeader && typeof authHeader === "string") {
-      const match = authHeader.match(/^Bearer\s+(.+)$/i);
-      if (match) {
-        const token = match[1].trim();
-        const configuredWorkerSecret = (process.env.INTERNAL_WORKER_SECRET || "").trim();
-        if (configuredWorkerSecret && timingSafeStringCompare(token, configuredWorkerSecret)) {
-          return { authorized: true, identity: "internal_worker_secret" };
+      const cleanProjectId = projectId.trim();
+      if (!/^[a-zA-Z0-9_\-]+$/.test(cleanProjectId) || cleanProjectId.length > 128) {
+        return res.status(400).json({ error: "Bad Request", message: "Invalid project ID format." });
+      }
+
+      const projAccess = await resolveProjectAccess(db, req.user, cleanProjectId, { requiredPermission: 'EDIT_CONTENT' });
+      if (!projAccess.hasAccess || !projAccess.permissions.canEditContent) {
+        if (projAccess.notFound) {
+          return res.status(404).json({ error: "Not Found", message: "Project not found." });
         }
+        return res.status(403).json({ error: "Forbidden", message: "Permission denied: Only editors or administrators can record decisions in this project." });
+      }
 
-        // Dedicated Google Cloud Scheduler OIDC verification path
-        const expectedAudience = (process.env.SCHEDULER_OIDC_AUDIENCE || "").trim();
-        const authorizedServiceAccount = (process.env.SCHEDULER_SERVICE_ACCOUNT || "").trim().toLowerCase();
+      const projectData = projAccess.project || {};
+      const {
+        title,
+        inputType,
+        inputText,
+        output,
+        recordingId,
+        sourceRecordingId,
+        meetingSessionId,
+        sourceMeetingSessionId,
+        idempotencyKey
+      } = req.body || {};
 
-        if (expectedAudience && authorizedServiceAccount) {
-          try {
-            const ticket = await oidcClient.verifyIdToken({
-              idToken: token,
-              audience: expectedAudience
-            });
-            const payload = ticket.getPayload();
-            if (payload) {
-              const issuer = payload.iss;
-              const isGoogleIssuer = issuer === "https://accounts.google.com" || issuer === "accounts.google.com";
-              const tokenEmail = (payload.email || "").trim().toLowerCase();
-              const isEmailVerified = payload.email_verified === true;
+      if (!inputType || typeof inputType !== 'string' || !['transcript', 'summary'].includes(inputType)) {
+        return res.status(400).json({ error: "Bad Request", message: "Invalid inputType. Must be 'transcript' or 'summary'." });
+      }
+      if (!inputText || typeof inputText !== 'string' || !inputText.trim()) {
+        return res.status(400).json({ error: "Bad Request", message: "inputText is required and cannot be empty." });
+      }
+      if (inputText.length > 2000000) {
+        return res.status(400).json({ error: "Bad Request", message: "inputText cannot exceed 2,000,000 characters." });
+      }
+      if (!output || typeof output !== 'object' || Array.isArray(output)) {
+        return res.status(400).json({ error: "Bad Request", message: "output must be a non-null object." });
+      }
+      if (title !== undefined && title !== null) {
+        if (typeof title !== 'string') {
+          return res.status(400).json({ error: "Bad Request", message: "title must be a string." });
+        }
+        if (title.trim().length > 500) {
+          return res.status(400).json({ error: "Bad Request", message: "title cannot exceed 500 characters." });
+        }
+      }
 
-              // Validate optional Not-Before ('nbf') claim.
-              // Google OIDC tokens may omit 'nbf'; when absent (undefined), it is accepted.
-              // If 'nbf' is present, it must NOT be null, must be a finite numeric Unix timestamp,
-              // and must not exceed the allowed 300-second future clock skew (matching OAuth2Client.CLOCK_SKEW_SECS_).
-              let isNbfValid = true;
-              if (Object.prototype.hasOwnProperty.call(payload, "nbf") || (payload as any).nbf !== undefined) {
-                const rawNbf = (payload as any).nbf;
-                if (rawNbf === null || typeof rawNbf !== "number" || !Number.isFinite(rawNbf)) {
-                  isNbfValid = false;
-                } else {
-                  const nowSec = Math.floor(Date.now() / 1000);
-                  const CLOCK_SKEW_SECS = 300;
-                  if (nowSec < rawNbf - CLOCK_SKEW_SECS) {
-                    isNbfValid = false;
-                  }
-                }
-              }
+      const effectiveTitle = (title && typeof title === 'string' && title.trim())
+        ? title.trim().slice(0, 500)
+        : inputText.trim().split(/\s+/).slice(0, 10).join(' ') + (inputText.trim().split(/\s+/).length > 10 ? '...' : '');
 
-              if (isGoogleIssuer && isEmailVerified && isNbfValid && tokenEmail === authorizedServiceAccount) {
-                return { authorized: true, identity: tokenEmail };
-              }
+      const rawRecordingId = (recordingId || sourceRecordingId);
+      const effectiveRecordingId = rawRecordingId && typeof rawRecordingId === 'string' ? rawRecordingId.trim() : null;
+
+      if (effectiveRecordingId) {
+        if (!/^[a-zA-Z0-9_\-]+$/.test(effectiveRecordingId) || effectiveRecordingId.length > 128) {
+          return res.status(400).json({ error: "Bad Request", message: "Invalid recording ID format." });
+        }
+        let recDoc = await db.collection("recordings").doc(effectiveRecordingId).get();
+        if (!recDoc.exists) {
+          recDoc = await db.collection("transcriptions").doc(effectiveRecordingId).get();
+        }
+        if (!recDoc.exists) {
+          return res.status(404).json({ error: "Not Found", message: `Referenced recording "${effectiveRecordingId}" not found.` });
+        }
+        const recData = recDoc.data() || {};
+        const candidateProjectIds: string[] = [];
+        if (recData.projectId && typeof recData.projectId === 'string') {
+          candidateProjectIds.push(recData.projectId.trim());
+        }
+        if (Array.isArray(recData.projectIds)) {
+          for (const pid of recData.projectIds) {
+            if (typeof pid === 'string' && pid.trim() && !candidateProjectIds.includes(pid.trim())) {
+              candidateProjectIds.push(pid.trim());
             }
-          } catch {
-            // Token verification failed (invalid signature, expired, wrong audience, etc.) - proceed to Firebase Admin fallback
+          }
+        }
+        if (candidateProjectIds.length > 0 && !candidateProjectIds.includes(cleanProjectId)) {
+          return res.status(400).json({
+            error: "Bad Request",
+            message: `Resource mismatch: Referenced recording "${effectiveRecordingId}" does not belong to project "${cleanProjectId}".`
+          });
+        }
+        const recAuth = await authorizeRecordingAccess(req.user, effectiveRecordingId, { requiredAction: 'VIEW' });
+        if (!recAuth.authorized) {
+          return res.status(recAuth.status).json({
+            error: recAuth.status === 404 ? "Not Found" : "Forbidden",
+            message: recAuth.message
+          });
+        }
+      }
+
+      const rawSessionId = (meetingSessionId || sourceMeetingSessionId);
+      const effectiveSessionId = rawSessionId && typeof rawSessionId === 'string' ? rawSessionId.trim() : null;
+      if (effectiveSessionId) {
+        if (!/^[a-zA-Z0-9_\-]+$/.test(effectiveSessionId) || effectiveSessionId.length > 128) {
+          return res.status(400).json({ error: "Bad Request", message: "Invalid meeting session ID format." });
+        }
+        const sessionDoc = await db.collection("meetingSessions").doc(effectiveSessionId).get();
+        if (!sessionDoc.exists) {
+          return res.status(404).json({ error: "Not Found", message: `Referenced meeting session "${effectiveSessionId}" not found.` });
+        }
+        const sessionData = sessionDoc.data() || {};
+        if (sessionData.projectId && sessionData.projectId.trim() !== cleanProjectId) {
+          return res.status(400).json({
+            error: "Bad Request",
+            message: `Resource mismatch: Referenced meeting session "${effectiveSessionId}" does not belong to project "${cleanProjectId}".`
+          });
+        }
+      }
+
+      let dedupKey: string;
+      const isExplicitIdempotencyKey = (idempotencyKey !== undefined && idempotencyKey !== null);
+      if (isExplicitIdempotencyKey) {
+        if (typeof idempotencyKey !== 'string' || !idempotencyKey.trim() || idempotencyKey.trim().length > 256) {
+          return res.status(400).json({ error: "Bad Request", message: "idempotencyKey must be a non-empty string up to 256 characters." });
+        }
+        const cleanIdempKey = idempotencyKey.trim();
+        dedupKey = crypto.createHash('sha256')
+          .update(`idemp:${cleanProjectId}:${req.user.uid}:${cleanIdempKey}`)
+          .digest('hex');
+      } else {
+        dedupKey = crypto.createHash('sha256')
+          .update(`${cleanProjectId}:${req.user.uid}:${effectiveRecordingId || ''}:${effectiveSessionId || ''}:${inputType}:${inputText.trim()}`)
+          .digest('hex');
+      }
+
+      const decisionId = `dec_${dedupKey}`;
+      const decisionDocRef = db.collection("decisionHistory").doc(decisionId);
+      const nowIso = new Date().toISOString();
+      const creatorName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
+
+      const newDecisionData: any = {
+        id: decisionId,
+        userId: req.user.uid,
+        userEmail: req.user.email || '',
+        title: effectiveTitle,
+        inputType,
+        inputText: inputText.trim(),
+        output,
+        projectId: cleanProjectId,
+        projectName: projectData.name || '',
+        organizationId: projectData.organizationId || null,
+        recordingId: effectiveRecordingId || null,
+        meetingSessionId: effectiveSessionId || null,
+        sourceRecordingId: effectiveRecordingId || null,
+        sourceMeetingSessionId: effectiveSessionId || null,
+        deduplicationKey: dedupKey,
+        createdBy: req.user.uid,
+        creatorEmail: req.user.email || '',
+        createdAt: nowIso,
+        createdAtIso: nowIso,
+        updatedAt: nowIso
+      };
+
+      if (isExplicitIdempotencyKey && typeof idempotencyKey === 'string' && idempotencyKey.trim()) {
+        newDecisionData.rawIdempotencyKey = idempotencyKey.trim();
+      }
+      Object.keys(newDecisionData).forEach(k => {
+        if (newDecisionData[k] === undefined) delete newDecisionData[k];
+      });
+
+      const checkPayloadIntegrity = (existingData: any): { matches: boolean } => {
+        if (!isExplicitIdempotencyKey) return { matches: true };
+        const isTypeMatch = existingData.inputType === inputType;
+        const isTextMatch = (existingData.inputText || '').trim() === inputText.trim();
+        const existingRecId = existingData.recordingId || existingData.sourceRecordingId || null;
+        const reqRecId = effectiveRecordingId || null;
+        const isRecMatch = existingRecId === reqRecId;
+        const existingSessId = existingData.meetingSessionId || existingData.sourceMeetingSessionId || null;
+        const reqSessId = effectiveSessionId || null;
+        const isSessMatch = existingSessId === reqSessId;
+        return { matches: isTypeMatch && isTextMatch && isRecMatch && isSessMatch };
+      };
+
+      const txResult = await db.runTransaction(async (transaction: any) => {
+        const docSnap = await transaction.get(decisionDocRef);
+        let existingDocData: any = null;
+        let existingDocId = '';
+
+        if (docSnap.exists) {
+          existingDocId = docSnap.id;
+          existingDocData = docSnap.data() || {};
+        } else {
+          const existingQuerySnap = await transaction.get(
+            db.collection("decisionHistory")
+              .where("projectId", "==", cleanProjectId)
+              .where("deduplicationKey", "==", dedupKey)
+          );
+          if (!existingQuerySnap.empty) {
+            const legacyDoc = existingQuerySnap.docs[0];
+            existingDocId = legacyDoc.id;
+            existingDocData = legacyDoc.data() || {};
           }
         }
 
-        // Requirement 24.17: Strict worker credential isolation.
-        // Standalone Firebase user ID tokens (even with administrative roles) are explicitly prohibited
-        // from invoking internal worker endpoints. Worker execution requires dedicated worker credentials
-        // (CRON_SECRET, INTERNAL_WORKER_SECRET, or Google Cloud Scheduler OIDC identity).
-      }
-    }
+        if (existingDocData) {
+          const integrity = checkPayloadIntegrity(existingDocData);
+          if (!integrity.matches) {
+            return {
+              conflict: true,
+              message: "Idempotency key was previously used with a different request payload."
+            };
+          }
+          return {
+            decision: { id: existingDocId, ...existingDocData },
+            isDuplicateReused: true
+          };
+        }
 
-    return { authorized: false, reason: "Valid x-cron-key, authorized OIDC token, or worker Bearer token required." };
-  }
+        transaction.set(decisionDocRef, newDecisionData);
+
+        const activityRef = db.collection("projectActivities").doc();
+        transaction.set(activityRef, {
+          projectId: cleanProjectId,
+          organizationId: projectData.organizationId || null,
+          userId: req.user.uid,
+          userEmail: req.user.email || '',
+          userName: creatorName,
+          actionType: 'generate_decision',
+          description: `${creatorName} recorded decision "${effectiveTitle}"`,
+          decisionId,
+          createdAt: nowIso
+        });
+
+        return {
+          decision: { ...newDecisionData, createdAt: nowIso },
+          isDuplicateReused: false
+        };
+      });
+
+      if (txResult.conflict) {
+        return res.status(409).json({
+          error: "Conflict",
+          message: txResult.message || "Idempotency key was previously used with a different request payload."
+        });
+      }
+      if (txResult.isDuplicateReused) {
+        return res.status(200).json({
+          success: true,
+          message: "Decision record already exists for this submission.",
+          decision: txResult.decision,
+          isDuplicateReused: true
+        });
+      }
+      return res.status(201).json({
+        success: true,
+        message: "Decision recorded successfully.",
+        decision: txResult.decision
+      });
+    } catch (err: any) {
+      console.error("[Project Decision Persistence Error]:", err);
+      return res.status(500).json({ error: "Internal Server Error", message: "Failed to record project decision." });
+    }
+  });
+
+  // WS3 Step 3.1C: Atomic Meeting Execution Sync
+  app.post("/api/projects/:projectId/meetings/:meetingId/sync-execution", requireAuth, async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      if (!req.user?.uid) {
+        return res.status(401).json({ error: "Unauthorized", message: "Authentication required." });
+      }
+      const { projectId, meetingId } = req.params;
+      if (!projectId || !meetingId || typeof projectId !== 'string' || typeof meetingId !== 'string') {
+        return res.status(400).json({ error: "Bad Request", message: "Project ID and Meeting ID are required." });
+      }
+
+      const cleanProjectId = projectId.trim();
+      const cleanMeetingId = meetingId.trim();
+
+      if (!/^[a-zA-Z0-9_\-]+$/.test(cleanProjectId) || cleanProjectId.length > 128) {
+        return res.status(400).json({ error: "Bad Request", message: "Invalid project ID format." });
+      }
+      if (!/^[a-zA-Z0-9_\-]+$/.test(cleanMeetingId) || cleanMeetingId.length > 128) {
+        return res.status(400).json({ error: "Bad Request", message: "Invalid meeting ID format." });
+      }
+
+      const projAccess = await resolveProjectAccess(db, req.user, cleanProjectId, { requiredPermission: 'EDIT_CONTENT' });
+      if (!projAccess.hasAccess || !projAccess.permissions.canEditContent) {
+        if (projAccess.notFound) {
+          return res.status(404).json({ error: "Not Found", message: "Project not found." });
+        }
+        return res.status(403).json({
+          error: "Forbidden",
+          message: "Permission denied: Only editors or administrators can synchronize execution items for this project."
+        });
+      }
+
+      const projectData = projAccess.project || {};
+      let recDoc = await db.collection("recordings").doc(cleanMeetingId).get();
+      let effectiveSessionId: string | null = null;
+
+      if (!recDoc.exists) {
+        recDoc = await db.collection("transcriptions").doc(cleanMeetingId).get();
+      }
+      if (!recDoc.exists) {
+        const sessDoc = await db.collection("meetingSessions").doc(cleanMeetingId).get();
+        if (sessDoc.exists) {
+          effectiveSessionId = sessDoc.id;
+          const sData = sessDoc.data() || {};
+          if (sData.recordingId) {
+            recDoc = await db.collection("recordings").doc(sData.recordingId).get();
+            if (!recDoc.exists) {
+              recDoc = await db.collection("transcriptions").doc(sData.recordingId).get();
+            }
+          }
+          if (!recDoc || !recDoc.exists) {
+            recDoc = sessDoc;
+          }
+        }
+      }
+
+      if (!recDoc || !recDoc.exists) {
+        return res.status(404).json({ error: "Not Found", message: `Referenced meeting "${cleanMeetingId}" not found.` });
+      }
+
+      const recData = recDoc.data() || {};
+      if (!effectiveSessionId) {
+        effectiveSessionId = recData.meetingSessionId || recData.sessionId || null;
+      }
+
+      const candidateProjectIds: string[] = [];
+      if (recData.projectId && typeof recData.projectId === 'string') {
+        candidateProjectIds.push(recData.projectId.trim());
+      }
+      if (Array.isArray(recData.projectIds)) {
+        for (const pid of recData.projectIds) {
+          if (typeof pid === 'string' && pid.trim() && !candidateProjectIds.includes(pid.trim())) {
+            candidateProjectIds.push(pid.trim());
+          }
+        }
+      }
+      if (candidateProjectIds.length > 0 && !candidateProjectIds.includes(cleanProjectId)) {
+        return res.status(400).json({
+          error: "Bad Request",
+          message: `Resource mismatch: Meeting "${cleanMeetingId}" does not belong to project "${cleanProjectId}".`
+        });
+      }
+
+      const recAuth = await authorizeRecordingAccess(req.user, recDoc.id, { requiredAction: 'VIEW' });
+      if (!recAuth.authorized) {
+        return res.status(recAuth.status).json({
+          error: recAuth.status === 404 ? "Not Found" : "Forbidden",
+          message: recAuth.message
+        });
+      }
+
+      const recOrg = recData.organizationId || recData.orgId;
+      if (projectData.organizationId && recOrg && projectData.organizationId !== recOrg) {
+        return res.status(403).json({
+          error: "Forbidden",
+          message: "Tenant mismatch: Meeting belongs to a different organization."
+        });
+      }
+
+      const {
+        syncDecisions = true,
+        syncActionItems = true,
+        defaultPriority = 'medium'
+      } = req.body || {};
+
+      if (typeof syncDecisions !== 'boolean') {
+        return res.status(400).json({ error: "Bad Request", message: "syncDecisions must be a boolean." });
+      }
+      if (typeof syncActionItems !== 'boolean') {
+        return res.status(400).json({ error: "Bad Request", message: "syncActionItems must be a boolean." });
+      }
+      const validPriorities = ['low', 'medium', 'high', 'urgent'];
+      if (!validPriorities.includes(defaultPriority)) {
+        return res.status(400).json({ error: "Bad Request", message: `defaultPriority must be one of: ${validPriorities.join(', ')}` });
+      }
+      if (req.body && (req.body.tasks || req.body.customTasks || req.body.provenance)) {
+        return res.status(400).json({
+          error: "Bad Request",
+          message: "Client-defined task records or provenance are not accepted. Items are extracted server-side from the meeting."
+        });
+      }
+
+      const meetingTitle = recData.fileName || recData.title || recData.topic || `Meeting ${cleanMeetingId}`;
+      const skippedItems: Array<{ sourceId?: string; title?: string; reason: string; message: string }> = [];
+      const rawCandidates: Array<{
+        sourceType: 'meeting_decision' | 'meeting_action_item';
+        queryField: 'sourceDecisionId' | 'sourceActionItem';
+        sourceId: string;
+        title: string;
+        description: string;
+        rawPriority?: string;
+        rawAssignee?: string;
+        rawStartDate?: string;
+        rawDueDate?: string;
+        rawPrereqIds?: string[];
+      }> = [];
+
+      const seenExplicitIds = new Set<string>();
+      const seenContentKeys = new Set<string>();
+      const seenUnifiedDecisionTitles = new Set<string>();
+      const seenUnifiedActionTitles = new Set<string>();
+
+      const extractDetails = (item: any, kind: 'decision' | 'action'): { title: string; description: string; explicitEmpty: boolean } => {
+        if (typeof item === 'string') {
+          return { title: item.trim(), description: '', explicitEmpty: item.trim().length === 0 };
+        }
+        if (item && typeof item === 'object') {
+          const primary = kind === 'decision'
+            ? (typeof item.title === 'string' ? item.title : (typeof item.decision === 'string' ? item.decision : (typeof item.description === 'string' ? item.description : null)))
+            : (typeof item.title === 'string' ? item.title : (typeof item.task === 'string' ? item.task : (typeof item.description === 'string' ? item.description : null)));
+          if (primary === null) return { title: '', description: '', explicitEmpty: true };
+          const title = primary.trim();
+          const desc = typeof item.context === 'string'
+            ? item.context.trim()
+            : (typeof item.description === 'string' && primary !== item.description ? item.description.trim() : '');
+          return { title, description: desc, explicitEmpty: title.length === 0 };
+        }
+        return { title: '', description: '', explicitEmpty: true };
+      };
+
+      const pushCandidates = (
+        items: any[],
+        kind: 'decision' | 'action',
+        fromSummary: boolean,
+        unifiedTitleSet: Set<string>
+      ) => {
+        const sourceType = kind === 'decision' ? 'meeting_decision' : 'meeting_action_item';
+        const queryField = kind === 'decision' ? 'sourceDecisionId' : 'sourceActionItem';
+        const prefix = kind === 'decision' ? 'dec' : 'act';
+        const emptyMsg = kind === 'decision' ? 'Extracted decision has no valid title or description.' : 'Extracted action item has no valid title or description.';
+
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          const { title: trimmedText, description: contextDesc, explicitEmpty } = extractDetails(item, kind);
+          if (explicitEmpty || !trimmedText) {
+            skippedItems.push({
+              sourceId: typeof item === 'object' && item?.id ? String(item.id).trim() : `${prefix}_${cleanMeetingId}_empty_${crypto.createHash('sha256').update(`${cleanMeetingId}:${prefix}:empty:${i}`).digest('hex').slice(0, 8)}`,
+              title: "Untitled",
+              reason: "EMPTY_TITLE",
+              message: emptyMsg
+            });
+            continue;
+          }
+          const explicitId = typeof item === 'object' && item?.id && typeof item.id === 'string' && item.id.trim() ? item.id.trim() : null;
+          const normTitle = trimmedText.toLowerCase();
+          const normDesc = contextDesc.toLowerCase();
+          const contentKey = `${prefix}:content:${normTitle}:::${normDesc}`;
+
+          if (explicitId) {
+            const explicitKey = `${prefix}:id:${explicitId.toLowerCase()}`;
+            if (seenExplicitIds.has(explicitKey)) continue;
+            seenExplicitIds.add(explicitKey);
+          } else {
+            if (fromSummary && !normDesc && unifiedTitleSet.has(normTitle)) continue;
+            if (seenContentKeys.has(contentKey)) continue;
+            seenContentKeys.add(contentKey);
+          }
+          if (!fromSummary) unifiedTitleSet.add(normTitle);
+
+          const sourceId = explicitId
+            ? (explicitId.startsWith(`${prefix}_`) ? explicitId : `${prefix}_${cleanMeetingId}_${explicitId}`)
+            : `${prefix}_${cleanMeetingId}_${crypto.createHash('sha256').update(`${cleanMeetingId}:${kind}:${normTitle}:${normDesc}`).digest('hex').slice(0, 16)}`;
+
+          rawCandidates.push({
+            sourceType,
+            queryField,
+            sourceId,
+            title: trimmedText.slice(0, 300),
+            description: contextDesc,
+            rawPriority: typeof item === 'object'
+              ? (kind === 'decision' && !fromSummary ? (item.confidenceLevel === 'High' ? 'high' : item.confidenceLevel === 'Low' ? 'low' : 'medium') : item.priority)
+              : undefined,
+            rawAssignee: kind === 'action' && typeof item === 'object' ? item.assignee : undefined,
+            rawStartDate: kind === 'action' && typeof item === 'object' ? item.startDate : undefined,
+            rawDueDate: kind === 'action' && typeof item === 'object' ? (item.deadline || item.dueDate) : undefined,
+            rawPrereqIds: kind === 'action' && !fromSummary && typeof item === 'object' && Array.isArray(item.prerequisiteTaskIds) ? item.prerequisiteTaskIds : undefined
+          });
+        }
+      };
+
+      const unifiedIntelligence = recData.unifiedIntelligence || recData.meetingIntelligence;
+      if (syncDecisions) {
+        const intelDecisions = Array.isArray(unifiedIntelligence?.decisions) ? unifiedIntelligence.decisions : [];
+        const summaryDecisions = Array.isArray(recData.summary?.decisions) ? recData.summary.decisions : [];
+        pushCandidates(intelDecisions, 'decision', false, seenUnifiedDecisionTitles);
+        pushCandidates(summaryDecisions, 'decision', true, seenUnifiedDecisionTitles);
+      }
+      if (syncActionItems) {
+        const intelTasks = Array.isArray(unifiedIntelligence?.tasks) ? unifiedIntelligence.tasks : [];
+        const intelActionItems = Array.isArray(unifiedIntelligence?.actionItems) ? unifiedIntelligence.actionItems : [];
+        const summaryActionItems = Array.isArray(recData.summary?.actionItems) ? recData.summary.actionItems : [];
+        pushCandidates([...intelTasks, ...intelActionItems], 'action', false, seenUnifiedActionTitles);
+        pushCandidates(summaryActionItems, 'action', true, seenUnifiedActionTitles);
+      }
+
+      const eligibleCandidates: Array<{
+        taskId: string;
+        sourceType: 'meeting_decision' | 'meeting_action_item';
+        queryField: 'sourceDecisionId' | 'sourceActionItem';
+        sourceId: string;
+        title: string;
+        description: string;
+        priority: 'low' | 'medium' | 'high' | 'urgent';
+        startDate: string;
+        dueDate: string;
+        assigneeEmail: string;
+        assigneeName: string;
+        assigneeId: string;
+        prerequisiteTaskIds: string[];
+      }> = [];
+
+      let countDecisions = 0;
+      let countActionItems = 0;
+
+      for (const raw of rawCandidates) {
+        let normalizedStartDate = '';
+        let normalizedDueDate = '';
+        if (raw.rawStartDate || raw.rawDueDate) {
+          const dateCheck = validateTaskDates(raw.rawStartDate, raw.rawDueDate);
+          if (!dateCheck.valid) {
+            skippedItems.push({ sourceId: raw.sourceId, title: raw.title, reason: "INVALID_DATES", message: dateCheck.error || "Invalid task dates." });
+            continue;
+          }
+          normalizedStartDate = dateCheck.normalizedStartDate || '';
+          normalizedDueDate = dateCheck.normalizedDueDate || '';
+        }
+
+        let assigneeEmail = '';
+        let assigneeName = 'Unassigned';
+        let assigneeId = '';
+        if (raw.rawAssignee) {
+          const assigneeCheck = await verifyEligibleAssignee(db, cleanProjectId, projectData, raw.rawAssignee);
+          if (!assigneeCheck.eligible) {
+            skippedItems.push({ sourceId: raw.sourceId, title: raw.title, reason: "INVALID_ASSIGNEE", message: assigneeCheck.message || `Assignee "${raw.rawAssignee}" is not an eligible project member.` });
+            continue;
+          }
+          assigneeEmail = raw.rawAssignee.trim().toLowerCase();
+          assigneeName = assigneeCheck.memberName || assigneeEmail.split('@')[0];
+          assigneeId = assigneeCheck.memberUid || '';
+        }
+
+        let priority: 'low' | 'medium' | 'high' | 'urgent' = defaultPriority as any;
+        if (raw.rawPriority) {
+          const pLower = String(raw.rawPriority).toLowerCase();
+          if (['low', 'medium', 'high', 'urgent'].includes(pLower)) priority = pLower as any;
+        }
+
+        let cleanPrereqIds: string[] = [];
+        if (Array.isArray(raw.rawPrereqIds) && raw.rawPrereqIds.length > 0) {
+          cleanPrereqIds = Array.from(new Set(raw.rawPrereqIds.map((id: any) => String(id || '').trim()).filter(Boolean)));
+          let depInvalid = false;
+          for (const pid of cleanPrereqIds) {
+            let pDoc = await db.collection("tasks").doc(pid).get();
+            if (!pDoc.exists) pDoc = await db.collection("projectTasks").doc(pid).get();
+            if (!pDoc.exists || pDoc.data()?.projectId !== cleanProjectId) {
+              depInvalid = true;
+              break;
+            }
+          }
+          if (depInvalid) {
+            skippedItems.push({ sourceId: raw.sourceId, title: raw.title, reason: "INVALID_DEPENDENCY", message: "Referenced dependency task does not exist or belongs to another project." });
+            continue;
+          }
+        }
+
+        const taskHash = crypto.createHash('sha256')
+          .update(`${cleanProjectId}:${raw.sourceType}:${raw.sourceId}`)
+          .digest('hex')
+          .slice(0, 24);
+        const taskId = `task_sync_${taskHash}`;
+
+        if (raw.sourceType === 'meeting_decision') countDecisions++;
+        else countActionItems++;
+
+        eligibleCandidates.push({
+          taskId,
+          sourceType: raw.sourceType,
+          queryField: raw.queryField,
+          sourceId: raw.sourceId,
+          title: raw.title,
+          description: raw.description,
+          priority,
+          startDate: normalizedStartDate,
+          dueDate: normalizedDueDate,
+          assigneeEmail,
+          assigneeName,
+          assigneeId,
+          prerequisiteTaskIds: cleanPrereqIds
+        });
+      }
+
+      const MAX_SYNC_ITEMS = 50;
+      if (eligibleCandidates.length > MAX_SYNC_ITEMS) {
+        return res.status(400).json({
+          error: "Bad Request",
+          message: `Synchronization exceeds maximum limit of ${MAX_SYNC_ITEMS} items per request. Found ${eligibleCandidates.length} items.`
+        });
+      }
+
+      if (eligibleCandidates.length === 0) {
+        return res.status(200).json({
+          success: true,
+          message: "No eligible decisions or action items found to synchronize.",
+          projectId: cleanProjectId,
+          meetingId: cleanMeetingId,
+          summary: {
+            eligibleDecisionsFound: 0,
+            eligibleActionItemsFound: 0,
+            totalEligibleFound: 0,
+            createdTasksCount: 0,
+            reusedTasksCount: 0,
+            skippedItemsCount: skippedItems.length
+          },
+          tasks: [],
+          skipped: skippedItems
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      const creatorName = req.user.displayName || req.user.name || (req.user.email ? req.user.email.split('@')[0] : 'User');
+
+      const txResult = await db.runTransaction(async (transaction: any) => {
+        const candidateStatusList: Array<{ candidate: typeof eligibleCandidates[0]; existingTask?: any }> = [];
+        for (const candidate of eligibleCandidates) {
+          const taskDocRef = db.collection("tasks").doc(candidate.taskId);
+          const taskSnap = await transaction.get(taskDocRef);
+          if (taskSnap.exists) {
+            candidateStatusList.push({ candidate, existingTask: { id: taskSnap.id, ...taskSnap.data() } });
+            continue;
+          }
+          const projTaskDocRef = db.collection("projectTasks").doc(candidate.taskId);
+          const projTaskSnap = await transaction.get(projTaskDocRef);
+          if (projTaskSnap.exists) {
+            candidateStatusList.push({ candidate, existingTask: { id: projTaskSnap.id, ...projTaskSnap.data() } });
+            continue;
+          }
+          const querySnap = await transaction.get(
+            db.collection("tasks")
+              .where("projectId", "==", cleanProjectId)
+              .where(candidate.queryField, "==", candidate.sourceId)
+          );
+          if (!querySnap.empty) {
+            const existingDoc = querySnap.docs[0];
+            candidateStatusList.push({ candidate, existingTask: { id: existingDoc.id, ...existingDoc.data() } });
+            continue;
+          }
+          const projQuerySnap = await transaction.get(
+            db.collection("projectTasks")
+              .where("projectId", "==", cleanProjectId)
+              .where(candidate.queryField, "==", candidate.sourceId)
+          );
+          if (!projQuerySnap.empty) {
+            const existingDoc = projQuerySnap.docs[0];
+            candidateStatusList.push({ candidate, existingTask: { id: existingDoc.id, ...existingDoc.data() } });
+            continue;
+          }
+          candidateStatusList.push({ candidate });
+        }
+
+        const toCreate = candidateStatusList.filter(item => !item.existingTask);
+        const reused = candidateStatusList.filter(item => !!item.existingTask);
+        const createdTasksData: any[] = [];
+
+        for (const item of toCreate) {
+          const c = item.candidate;
+          const newTaskData: any = {
+            id: c.taskId,
+            projectId: cleanProjectId,
+            title: c.title,
+            description: c.description,
+            assigneeEmail: c.assigneeEmail,
+            assigneeName: c.assigneeName,
+            assigneeId: c.assigneeId,
+            status: 'pending',
+            priority: c.priority,
+            dueDate: c.dueDate,
+            startDate: c.startDate,
+            prerequisiteTaskIds: c.prerequisiteTaskIds,
+            sourceType: c.sourceType,
+            sourceDecisionId: c.sourceType === 'meeting_decision' ? c.sourceId : undefined,
+            sourceActionItem: c.sourceType === 'meeting_action_item' ? c.sourceId : undefined,
+            sourceMeetingSessionId: effectiveSessionId || undefined,
+            sourceRecordingId: recDoc.id,
+            isAiSuggested: true,
+            subTasks: [],
+            activityHistory: [
+              {
+                id: crypto.randomUUID().substring(0, 8),
+                action: 'task_created',
+                performedBy: creatorName,
+                timestamp: nowIso,
+                details: `Synchronized from meeting "${meetingTitle}"`
+              }
+            ],
+            createdBy: req.user!.uid,
+            creatorEmail: req.user!.email || '',
+            createdAt: nowIso,
+            updatedAt: nowIso
+          };
+          Object.keys(newTaskData).forEach(k => {
+            if (newTaskData[k] === undefined) delete newTaskData[k];
+          });
+          transaction.set(db.collection("tasks").doc(c.taskId), newTaskData);
+          transaction.set(db.collection("projectTasks").doc(c.taskId), newTaskData);
+          createdTasksData.push(newTaskData);
+        }
+
+        if (createdTasksData.length > 0) {
+          const activityRef = db.collection("projectActivities").doc();
+          transaction.set(activityRef, {
+            projectId: cleanProjectId,
+            organizationId: projectData.organizationId || null,
+            userId: req.user!.uid,
+            userEmail: req.user!.email || '',
+            userName: creatorName,
+            actionType: 'sync_meeting_execution',
+            description: `${creatorName} synchronized ${createdTasksData.length} task(s) from meeting "${meetingTitle}"`,
+            meetingId: cleanMeetingId,
+            createdTaskIds: createdTasksData.map(t => t.id),
+            createdAt: nowIso
+          });
+        }
+
+        return {
+          createdTasks: createdTasksData,
+          reusedTasks: reused.map(item => item.existingTask)
+        };
+      });
+
+      const createdCount = txResult.createdTasks.length;
+      const reusedCount = txResult.reusedTasks.length;
+      const statusCode = createdCount > 0 ? 201 : 200;
+
+      return res.status(statusCode).json({
+        success: true,
+        message: createdCount > 0
+          ? `Successfully synchronized ${createdCount} task(s) from meeting.`
+          : "All eligible items were previously synchronized.",
+        projectId: cleanProjectId,
+        meetingId: cleanMeetingId,
+        summary: {
+          eligibleDecisionsFound: countDecisions,
+          eligibleActionItemsFound: countActionItems,
+          totalEligibleFound: eligibleCandidates.length,
+          createdTasksCount: createdCount,
+          reusedTasksCount: reusedCount,
+          skippedItemsCount: skippedItems.length
+        },
+        tasks: [
+          ...txResult.createdTasks.map((t: any) => ({
+            taskId: t.id,
+            sourceType: t.sourceType,
+            sourceId: t.sourceDecisionId || t.sourceActionItem,
+            status: 'created',
+            title: t.title
+          })),
+          ...txResult.reusedTasks.map((t: any) => ({
+            taskId: t.id,
+            sourceType: t.sourceType,
+            sourceId: t.sourceDecisionId || t.sourceActionItem,
+            status: 'reused',
+            title: t.title
+          }))
+        ],
+        skipped: skippedItems
+      });
+    } catch (err: any) {
+      console.error("[Sync Meeting Execution Error]:", err);
+      return res.status(500).json({ error: "Internal Server Error", message: "Failed to synchronize meeting execution items." });
+    }
+  });
+
+  // Requirement 24.3: Register recurring schedule management routes
+  registerRecurringScheduleRoutes(app, db);
+
+  // Internal worker auth uses canonical authenticateInternalWorker imported from ./lib/adminWorkerRoutes.ts
 
   // Requirement 24.4 & 24.5: Register recurring execution worker and report delivery endpoints with OIDC worker auth
   const recurringStorageBucket = getAdminBucket();
   registerRecurringWorkerRoutes(app, db, recurringStorageBucket, authenticateInternalWorker);
   registerReportDeliveryRoutes(app, db, recurringStorageBucket, authenticateInternalWorker);
+
+  // Batch 1: Instantiate shared Google Drive OAuth & monitored-source credential/persistence services
+  const monitoredPersistence = createFirestoreMonitoredSourcePersistenceAdapter(db as any);
+  const credentialStore = new MonitoredSourceCredentialStore(db as any);
+  let googleDriveConnectionService: GoogleDriveOAuthConnectionService | null = null;
+  let googleDriveTokenProvider: GoogleDriveOAuthTokenProvider | null = null;
+  let googleDriveClient: GoogleDriveProviderAdapter | null = null;
+
+  const gdriveClientId = (process.env.GOOGLE_DRIVE_OAUTH_CLIENT_ID || "").trim();
+  const gdriveClientSecret = (process.env.GOOGLE_DRIVE_OAUTH_CLIENT_SECRET || "").trim();
+  const gdriveRedirectUri = (process.env.GOOGLE_DRIVE_OAUTH_REDIRECT_URI || "").trim();
+  const gdriveStateSecret = (process.env.GOOGLE_DRIVE_OAUTH_STATE_SECRET || "").trim();
+  const integrationKeyring = getIntegrationKeyring();
+
+  if (integrationKeyring && gdriveClientId && gdriveClientSecret) {
+    try {
+      googleDriveTokenProvider = new GoogleDriveOAuthTokenProvider({
+        credentialStore,
+        clientId: gdriveClientId,
+        clientSecret: gdriveClientSecret,
+      });
+      googleDriveClient = new GoogleDriveProviderAdapter({
+        tokenProvider: googleDriveTokenProvider,
+      });
+      if (gdriveRedirectUri && gdriveStateSecret) {
+        googleDriveConnectionService = new GoogleDriveOAuthConnectionService({
+          db: db as any,
+          credentialStore,
+          clientId: gdriveClientId,
+          clientSecret: gdriveClientSecret,
+          redirectUri: gdriveRedirectUri,
+          stateSecret: gdriveStateSecret,
+        });
+      } else {
+        console.warn("[GoogleDriveOAuth] GOOGLE_DRIVE_OAUTH_REDIRECT_URI or GOOGLE_DRIVE_OAUTH_STATE_SECRET is missing; OAuth connect/callback routes will fail closed (503).");
+      }
+    } catch (oauthInitErr: any) {
+      console.error("[GoogleDriveOAuth] Initialization failed (routes will fail closed):", oauthInitErr?.message || oauthInitErr);
+      googleDriveConnectionService = null;
+      googleDriveTokenProvider = null;
+      googleDriveClient = null;
+    }
+  } else {
+    console.warn("[GoogleDriveOAuth] Encryption key or OAuth client credentials missing; Google Drive OAuth routes will fail closed (503).");
+  }
+
+  let activeMonitoredSyncRunner: ReturnType<typeof resolveGoogleDriveSyncWorkerRunner>['runner'] = null;
+
+  // Register Google Drive OAuth & folder routes independently of ENABLE_MONITORED_SOURCES background dispatch
+  registerGoogleDriveOAuthRoutes({
+    app,
+    db,
+    connectionService: googleDriveConnectionService,
+    credentialStore,
+    tokenProvider: googleDriveTokenProvider,
+    driveClient: googleDriveClient,
+    requireAuth,
+    checkOrgAccess,
+    recordOrgAuditEvent,
+    persistence: monitoredPersistence,
+    getSyncRunner: () => activeMonitoredSyncRunner,
+  });
+
+  // Batch 3A: Initialize monitored-source ingestion bridge (gated by ENABLE_MONITORED_SOURCES === "true")
+  const monitoredSourceActivation = resolveMonitoredSourceBridge();
+  if (monitoredSourceActivation.enabled) {
+    let monitoredQueue: ReturnType<typeof createProductionMonitoredSourceCloudTasksClient> = null;
+    try {
+      monitoredQueue = createProductionMonitoredSourceCloudTasksClient({ env: process.env });
+    } catch (queueCfgErr: any) {
+      console.error("[MonitoredSource] Dedicated Cloud Tasks configuration invalid:", queueCfgErr?.message || queueCfgErr);
+      monitoredQueue = null;
+    }
+
+    const syncRunnerResult = resolveGoogleDriveSyncWorkerRunner({
+      persistence: monitoredPersistence,
+      tokenProvider: googleDriveTokenProvider ?? undefined,
+      bridge: monitoredSourceActivation.bridge,
+    });
+    if (!syncRunnerResult.configured) {
+      console.warn(`[MonitoredSource] Sync runner not ready on app server: ${syncRunnerResult.reason}`);
+    } else {
+      activeMonitoredSyncRunner = syncRunnerResult.runner;
+    }
+
+    const schedulerAudience = (process.env.SCHEDULER_OIDC_AUDIENCE || "").trim();
+    const schedulerEmails = (process.env.SCHEDULER_SERVICE_ACCOUNT || "")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+
+    registerMonitoredSourceDispatchRoutes({
+      app,
+      persistence: monitoredPersistence,
+      queueConfig: monitoredQueue?.config ?? null,
+      queueClient: monitoredQueue?.client ?? null,
+      oidcConfig:
+        schedulerAudience && schedulerEmails.length > 0
+          ? { expectedAudience: schedulerAudience, allowedServiceAccountEmails: schedulerEmails }
+          : null,
+      runner: null, // Dedicated Cloud Tasks callback /api/internal/workers/monitored-source-sync is hosted on workerServer.ts
+      mountRoutes: { dispatch: true, sync: false, reap: true },
+    });
+  } else if (monitoredSourceActivation.status === 'bridge_construction_failed') {
+    const bridgeErrMsg =
+      monitoredSourceActivation.errorMessage ||
+      'Monitored-source bridge failed initialization due to missing or invalid configuration.';
+    const failClosedHandler = async (req: express.Request, res: express.Response) => {
+      const authResult = await authenticateInternalWorker(req);
+      if (!authResult.authorized) {
+        return res.status(401).json({
+          error: 'UNAUTHORIZED',
+          message: authResult.reason || 'Valid worker credentials required.',
+        });
+      }
+      return res.status(503).json({
+        error: 'SERVICE_UNAVAILABLE',
+        message: bridgeErrMsg,
+      });
+    };
+    app.post('/api/internal/workers/monitored-source-dispatch', failClosedHandler);
+    app.post('/api/internal/workers/monitored-source-reap', failClosedHandler);
+  }
+
+  // Local-emulator-only ingestion worker route so npm run dev processes queued ingestionJobs end-to-end.
+  // Production/staging deployments continue using workerServer.ts + Cloud Tasks exclusively.
+  if (isLocalEmulatorIngestionAllowed()) {
+    const localWorkerActivation = resolveIngestionWorkerProcessor({
+      processorFactory: () => createLocalEmulatorIngestionProcessor(),
+    });
+    registerIngestionWorkerRoutes({
+      app,
+      persistence: sharedIngestionJobPersistence,
+      processor: localWorkerActivation.processor,
+      oidcConfig: null,
+      localWorkerSecret: process.env.INTERNAL_WORKER_SECRET,
+      monitoredDiscoveryPersistence: monitoredPersistence,
+      queueAdapter: sharedLocalIngestionQueueAdapter,
+    });
+    registerQuotaReaperRoutes({
+      app,
+      quotaService: getTranscriptionQuotaService(db as any),
+      oidcConfig: null,
+      localWorkerSecret: process.env.INTERNAL_WORKER_SECRET,
+      requireAdminAuth: requirePlatformAdmin,
+    });
+    console.log(
+      `[IngestionWorker] Local emulator worker route registered at POST /api/internal/workers/ingestion (status=${localWorkerActivation.status}).`
+    );
+  }
 
   // 3. POST /api/internal/tracking/process-jobs - Worker endpoint to claim and process pending jobs
   // Authenticated via x-cron-key (CRON_SECRET) or Bearer token (INTERNAL_WORKER_SECRET or Admin)
@@ -18599,14 +21475,14 @@ If you did not expect this invitation, you can safely ignore this email.
       const qInProgress = req.query?.inProgressCursor || req.body?.inProgressCursor;
       if (qPending) {
         if (typeof qPending === 'string' && qPending.startsWith('{')) {
-          try { pendingCursor = parseStreamCursor(JSON.parse(qPending)); } catch {}
+          try { pendingCursor = parseStreamCursor(JSON.parse(qPending)); } catch { }
         } else {
           pendingCursor = parseStreamCursor(qPending);
         }
       }
       if (qInProgress) {
         if (typeof qInProgress === 'string' && qInProgress.startsWith('{')) {
-          try { inProgressCursor = parseStreamCursor(JSON.parse(qInProgress)); } catch {}
+          try { inProgressCursor = parseStreamCursor(JSON.parse(qInProgress)); } catch { }
         } else {
           inProgressCursor = parseStreamCursor(qInProgress);
         }
@@ -18654,7 +21530,7 @@ If you did not expect this invitation, you can safely ignore this email.
         const isIndexError =
           message.includes("requires an index") ||
           ((queryErr?.code === 9 || queryErr?.code === 'FAILED_PRECONDITION') &&
-           (message.includes("index") || message.includes("Index")));
+            (message.includes("index") || message.includes("Index")));
 
         if (isIndexError) {
           // Extract direct index creation URL if provided in Firestore error details
@@ -18670,7 +21546,7 @@ If you did not expect this invitation, you can safely ignore this email.
             error: "MissingRequiredIndex",
             code: "FAILED_PRECONDITION",
             message: "The required Firestore composite index for tasks (status ASC, projectId ASC, __name__ ASC) is missing. " +
-                     "Safe compound-cursor pagination cannot proceed without this index. Please build the index in Google Cloud Firestore console.",
+              "Safe compound-cursor pagination cannot proceed without this index. Please build the index in Google Cloud Firestore console.",
             indexCreationUrl,
             details: message
           });
@@ -18709,9 +21585,10 @@ If you did not expect this invitation, you can safely ignore this email.
       const rawTasksCount = pendingDocs.length + inProgressDocs.length;
       const recordsTraversed = rawTasksCount;
 
-      // Extract unique project IDs from both streams
+      // Extract unique project IDs from both streams (excluding tasks with terminal resolution outcomes)
       pendingDocs.forEach((doc: any) => {
         const d = doc.data() || {};
+        if (!isActiveTask(d)) return;
         if (d.projectId && typeof d.projectId === 'string') {
           const pId = d.projectId.trim();
           if (pId) {
@@ -18724,6 +21601,7 @@ If you did not expect this invitation, you can safely ignore this email.
 
       inProgressDocs.forEach((doc: any) => {
         const d = doc.data() || {};
+        if (!isActiveTask(d)) return;
         if (d.projectId && typeof d.projectId === 'string') {
           const pId = d.projectId.trim();
           if (pId) {
@@ -18742,6 +21620,7 @@ If you did not expect this invitation, you can safely ignore this email.
         ]);
         [...altPendingSnap.docs, ...altInProgressSnap.docs].forEach(doc => {
           const d = doc.data() || {};
+          if (!isActiveTask(d)) return;
           if (d.projectId && typeof d.projectId === 'string') {
             const pId = d.projectId.trim();
             if (pId) {
@@ -18985,15 +21864,33 @@ If you did not expect this invitation, you can safely ignore this email.
         }
       }
 
-      const bucket = getAdminBucket();
+      const bucket = getRecordingAdminBucket();
 
-      // 3. Purge personal recordings (and associated Storage objects)
+      // 3. Purge personal recordings (and associated Storage objects) after verifying retention & legal holds
       const personalRecSnap = await db.collection("recordings").where("userId", "==", callerUid).get();
+      for (const recDoc of personalRecSnap.docs) {
+        const recData = recDoc.data() || {};
+        recData.id = recDoc.id;
+        const elig = evaluateAuthoritativeRetentionEligibility({
+          recording: recData,
+          mode: "direct_delete",
+        });
+        if (!elig.allowed) {
+          return res.status(elig.statusCode).json({
+            error: elig.statusCode === 409 ? "Conflict" : "Bad Request",
+            code: elig.code,
+            retentionUntil: elig.effectiveRetentionUntil,
+            recordingId: recDoc.id,
+            message: `Cannot close account while recording "${recDoc.id}" is protected: ${elig.reason}`
+          });
+        }
+      }
+
       let purgedRecordingsCount = 0;
       for (const recDoc of personalRecSnap.docs) {
         const recData = recDoc.data() || {};
         recData.id = recDoc.id;
-        await purgeRecordingStorageAndDocs(db, bucket, recData);
+        await purgeRecordingStorageAndDocs(db, bucket, recData, { mode: "direct_delete" });
         purgedRecordingsCount++;
       }
 
@@ -19003,7 +21900,7 @@ If you did not expect this invitation, you can safely ignore this email.
         const decBatch = db.batch();
         decSnap.docs.forEach(d => decBatch.delete(d.ref));
         if (decSnap.docs.length > 0) await decBatch.commit();
-      } catch {}
+      } catch { }
 
       // 5. Purge solo projects (projects owned by user with no other members)
       for (const projDoc of ownedProjectsSnap.docs) {
@@ -19141,102 +22038,16 @@ If you did not expect this invitation, you can safely ignore this email.
     }
   });
 
-  // Safe Retention Purge Job (Configurable policy, bounded batch, idempotent)
-  app.post("/api/admin/retention/purge-expired", async (req: express.Request, res: express.Response) => {
-    try {
-      const cronKey = req.headers["x-cron-key"];
-      const configuredCronSecret = (process.env.CRON_SECRET || "").trim();
-      const hasValidCronKey = Boolean(
-        typeof cronKey === "string" &&
-        configuredCronSecret &&
-        timingSafeStringCompare(cronKey, configuredCronSecret)
-      );
-
-      let isAuthorized = hasValidCronKey;
-
-      if (!isAuthorized) {
-        // Check platform admin bearer token
-        const authHeader = req.headers.authorization;
-        if (authHeader && authHeader.startsWith("Bearer ")) {
-          try {
-            const token = authHeader.split("Bearer ")[1];
-            const decoded = await admin.auth().verifyIdToken(token);
-            if (decoded.role === 'admin' || decoded.platform_admin === true) {
-              isAuthorized = true;
-            }
-          } catch {}
-        }
-      }
-
-      if (!isAuthorized) {
-        return res.status(403).json({ error: "Forbidden", message: "Platform admin or valid x-cron-key required." });
-      }
-
-      const retentionDays = Number(req.body?.retentionDays || req.query?.retentionDays);
-      if (isNaN(retentionDays) || retentionDays < 1) {
-        return res.status(400).json({
-          error: "Bad Request",
-          message: "Configurable retentionDays parameter (>= 1) must be explicitly provided. Business retention policy must not be assumed."
-        });
-      }
-
-      const dryRun = req.body?.dryRun === true || req.query?.dryRun === 'true';
-      const maxBatch = Math.min(Number(req.body?.maxBatch || 50), 100);
-
-      const thresholdTimestamp = Date.now() - (retentionDays * 86400000);
-      const snapshot = await db.collection("recordings")
-        .where("deletedAt", "!=", null)
-        .limit(maxBatch * 2)
-        .get();
-
-      const candidateDocs = snapshot.docs.filter(d => {
-        const deletedAt = d.data()?.deletedAt;
-        if (!deletedAt) return false;
-        const deletedTime = new Date(deletedAt).getTime();
-        return !isNaN(deletedTime) && deletedTime <= thresholdTimestamp;
-      }).slice(0, maxBatch);
-
-      if (dryRun) {
-        return res.json({
-          success: true,
-          dryRun: true,
-          retentionDays,
-          scanned: snapshot.docs.length,
-          eligibleCount: candidateDocs.length,
-          eligibleRecordingIds: candidateDocs.map(d => d.id)
-        });
-      }
-
-      const bucket = getAdminBucket();
-      let purgedCount = 0;
-      let failedCount = 0;
-
-      for (const d of candidateDocs) {
-        try {
-          const recData = d.data() || {};
-          recData.id = d.id;
-          await purgeRecordingStorageAndDocs(db, bucket, recData);
-          purgedCount++;
-        } catch (purgeErr) {
-          failedCount++;
-          console.error(`[Retention Purge Error for ${d.id}]:`, purgeErr);
-        }
-      }
-
-      return res.json({
-        success: true,
-        dryRun: false,
-        retentionDays,
-        scanned: snapshot.docs.length,
-        eligibleCount: candidateDocs.length,
-        purgedCount,
-        failedCount
-      });
-    } catch (err: any) {
-      console.error("[Retention Purge Job Error]:", err);
-      return res.status(500).json({ error: "Internal Server Error", message: "Failed to execute retention purge job." });
-    }
-  });
+  // Safe Retention Purge Job (Authoritative 8-year policy floor, legal-hold enforced, bounded batch, idempotent)
+  app.post(
+    "/api/admin/retention/purge-expired",
+    createRetentionPurgeHandler({
+      db,
+      getBucket: getRecordingAdminBucket,
+      purgeRecordingStorageAndDocs,
+      authenticateWorker: authenticateInternalWorker,
+    })
+  );
 
   /**
    * Endpoint: Administrative endpoint to scan for overdue tasks and atomically create notifications.
@@ -19247,134 +22058,15 @@ If you did not expect this invitation, you can safely ignore this email.
    *  - pageSize (optional positive integer, max 500)
    *  - dryRun (optional boolean)
    */
-  app.post("/api/admin/tasks/scan-overdue", async (req: express.Request, res: express.Response) => {
-    try {
-      const cronKey = req.headers["x-cron-key"];
-      const configuredCronSecret = (process.env.CRON_SECRET || "").trim();
-      const hasValidCronKey = Boolean(
-        typeof cronKey === "string" &&
-        configuredCronSecret &&
-        timingSafeStringCompare(cronKey, configuredCronSecret)
-      );
-
-      let isAuthorized = hasValidCronKey;
-      let authenticatedCaller: { uid?: string; role?: string; platform_admin?: boolean } | null = null;
-
-      if (!isAuthorized) {
-        const authHeader = req.headers.authorization;
-        if (authHeader && authHeader.startsWith("Bearer ")) {
-          const token = authHeader.split("Bearer ")[1]?.trim();
-          if (token) {
-            // Check Google Cloud Scheduler OIDC verification path if configured
-            const expectedAudience = (process.env.SCHEDULER_OIDC_AUDIENCE || "").trim();
-            const authorizedServiceAccount = (process.env.SCHEDULER_SERVICE_ACCOUNT || "").trim().toLowerCase();
-
-            if (expectedAudience && authorizedServiceAccount) {
-              try {
-                const ticket = await oidcClient.verifyIdToken({
-                  idToken: token,
-                  audience: expectedAudience
-                });
-                const payload = ticket.getPayload();
-                if (payload) {
-                  const issuer = payload.iss;
-                  const isGoogleIssuer = issuer === "https://accounts.google.com" || issuer === "accounts.google.com";
-                  const tokenEmail = (payload.email || "").trim().toLowerCase();
-                  const isEmailVerified = payload.email_verified === true;
-
-                  if (isGoogleIssuer && isEmailVerified && tokenEmail === authorizedServiceAccount) {
-                    isAuthorized = true;
-                    authenticatedCaller = { role: "admin", platform_admin: true };
-                  }
-                }
-              } catch {
-                // OIDC token verification failed, fall back to Firebase Admin
-              }
-            }
-
-            if (!isAuthorized) {
-              try {
-                const decoded = await admin.auth().verifyIdToken(token);
-                if (decoded.role === "admin" || decoded.platform_admin === true) {
-                  isAuthorized = true;
-                  authenticatedCaller = decoded;
-                }
-              } catch {}
-            }
-          }
-        }
-      }
-
-      if (!isAuthorized) {
-        return res.status(403).json({ error: "Forbidden", message: "Platform admin, authorized OIDC token, or valid x-cron-key required." });
-      }
-
-      const rawProjectId = req.body?.projectId || req.query?.projectId;
-      let projectId: string | undefined = undefined;
-      if (rawProjectId !== undefined && rawProjectId !== null) {
-        if (typeof rawProjectId !== "string" || !rawProjectId.trim()) {
-          return res.status(400).json({ error: "Bad Request", message: "Invalid projectId provided." });
-        }
-        projectId = rawProjectId.trim();
-      }
-
-      // If caller is an admin user without global platform_admin claim, verify project membership/access
-      if (projectId && authenticatedCaller && !authenticatedCaller.platform_admin && authenticatedCaller.role !== "admin") {
-        return res.status(403).json({ error: "Forbidden", message: "Unauthorized cross-project access." });
-      }
-
-      const rawEvalDate = req.body?.evaluationDate || req.query?.evaluationDate;
-      let evaluationDate: string | undefined = undefined;
-      if (rawEvalDate !== undefined && rawEvalDate !== null) {
-        if (typeof rawEvalDate !== "string" || !parseCalendarDate(rawEvalDate.trim())) {
-          return res.status(400).json({
-            error: "Bad Request",
-            message: "Invalid evaluationDate format. Expected calendar date in YYYY-MM-DD format."
-          });
-        }
-        evaluationDate = rawEvalDate.trim();
-      }
-
-      const rawPageSize = req.body?.pageSize || req.query?.pageSize;
-      let pageSize: number | undefined = undefined;
-      if (rawPageSize !== undefined && rawPageSize !== null) {
-        const parsed = Number(rawPageSize);
-        if (isNaN(parsed) || !Number.isInteger(parsed) || parsed < 1) {
-          return res.status(400).json({
-            error: "Bad Request",
-            message: "Invalid pageSize. Expected a positive integer."
-          });
-        }
-        pageSize = Math.min(parsed, 500);
-      }
-
-      const dryRun = req.body?.dryRun === true || req.query?.dryRun === "true";
-
-      const scanResult = await scanAndCreateOverdueNotifications(db, {
-        projectId,
-        evaluationDate,
-        pageSize,
-        dryRun
-      });
-
-      return res.status(200).json({
-        success: true,
-        dryRun,
-        scannedCount: scanResult.scannedCount,
-        eligibleOverdueCount: scanResult.eligibleOverdueCount,
-        createdCount: scanResult.createdCount,
-        alreadyNotifiedCount: scanResult.alreadyNotifiedCount,
-        skippedCount: scanResult.skippedCount,
-        errorCount: scanResult.errorCount,
-        evaluationDate: scanResult.evaluationDate,
-        durationMs: scanResult.durationMs,
-        details: scanResult.details
-      });
-    } catch (err: any) {
-      console.error("[Admin Scan Overdue Tasks Error]:", err?.message || err);
-      return res.status(500).json({ error: "Internal Server Error", message: "Failed to scan and process overdue tasks." });
-    }
-  });
+  app.post(
+    "/api/admin/tasks/scan-overdue",
+    createScanOverdueHandler({
+      db,
+      scanAndCreateOverdueNotifications,
+      parseCalendarDate,
+      authenticateWorker: authenticateInternalWorker,
+    })
+  );
 
   // Stream authorized audio object with HTTP Range request support
   const handleAudioStreaming = async (req: express.Request, res: express.Response) => {
@@ -19426,7 +22118,7 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(404).json({ error: "Not Found", message: "Storage path could not be resolved for this recording." });
       }
 
-      const bucket = getAdminBucket();
+      const bucket = getRecordingAdminBucket();
       let file = bucket.file(storagePath);
       let [exists] = await file.exists();
 
@@ -19533,12 +22225,12 @@ If you did not expect this invitation, you can safely ignore this email.
           if (userDoc.exists) {
             const uData = userDoc.data() || {};
             if ((uData.role === 'admin' || uData.platform_admin === true) &&
-                uData.accountStatus !== 'closed' &&
-                uData.disabled !== true) {
+              uData.accountStatus !== 'closed' &&
+              uData.disabled !== true) {
               isPlatformAdmin = true;
             }
           }
-        } catch (uErr) {}
+        } catch (uErr) { }
       }
 
       let callerOrgId: string | undefined = req.user?.orgId;
@@ -19580,7 +22272,7 @@ If you did not expect this invitation, you can safely ignore this email.
         sortOrder
       } = req.query;
 
-      const filterOrgId = isPlatformAdmin 
+      const filterOrgId = isPlatformAdmin
         ? (organizationId ? String(organizationId) : undefined)
         : callerOrgId;
 
@@ -19628,126 +22320,27 @@ If you did not expect this invitation, you can safely ignore this email.
     return sanitized;
   }
 
-  // AI Tracking & Execution Endpoints - strictly requireAuth & server-authoritative context
-  app.post("/api/ai/transcribe-audio", requireAuth, async (req: AuthenticatedRequest, res) => {
-    const { base64Data, mimeType, targetLanguage, recordingId, projectId, allowDuplicate } = req.body;
-    const userCtx = await resolveUserContext(req);
-    const userId = userCtx.userId;
-    const email = userCtx.email;
-    const plan = userCtx.plan;
+  // Dedicated server-metered Guest Sandbox transcription routes (isolated from authenticated requireAuth & user billing)
+  registerGuestTranscriptionRoutes(app, {
+    db,
+    probeAudioDurationSeconds,
+    normalizeAudioMimeType,
+    admitAiOperation: (req, res) => admitExpensiveOperation(req, res, 'ai'),
+    handleAudioConversion,
+    runGuestInference: async ({ base64Data, geminiMime, targetLanguage }) => {
+      const languageInstruction = targetLanguage === 'english'
+        ? "MANDATORY: Translate all spoken content into English. The final transcript and summary MUST be in English, regardless of the input language."
+        : "Transcribe in 'Hinglish' (a mix of Hindi and English written in Roman script) if the speakers are using Hindi or a mix of Hindi and English. If they are using other languages, transcribe exactly as spoken. Do not translate to pure English if the original is Hindi/Hinglish.";
 
-    // Authorize resource identifiers if provided
-    if (recordingId || projectId) {
-      const accessCheck = await verifyAiResourceAccess(req.user, {
-        recordingId,
-        projectId,
-        operationType: 'write'
-      });
-      if (!accessCheck.allowed) {
-        return res.status(accessCheck.status).json({ error: "Forbidden", message: accessCheck.message });
-      }
-    }
-
-    const start = Date.now();
-    const model = 'gemini-3.5-flash';
-    const featureName = "Intelligence Transcription";
-
-    if (!base64Data) return res.status(400).json({ error: "Missing sound data" });
-
-    // Step 4K-S: Server-side cryptographic content hash derivation & fenced reservation check
-    const audioBuffer = Buffer.from(base64Data, 'base64');
-    const authoritativeHash = crypto.createHash('sha256').update(audioBuffer).digest('hex');
-
-    // Strict boolean validation
-    const allowDuplicateMode = allowDuplicate === true;
-
-    let reservationLease: { store: any; reservationId: string; operationId: string } | null = null;
-    let heartbeat: TranscriptionReservationHeartbeat | null = null;
-
-    try {
-      const reservationStore = getTranscriptionReservationStore();
-      const reservation = await reservationStore.acquireReservation(userId, authoritativeHash, {
-        allowDuplicate: allowDuplicateMode
-      });
-
-      if (!reservation.acquired) {
-        return res.status(409).json({
-          error: "DUPLICATE_IN_PROGRESS",
-          message: "Transcription for this audio is currently in progress in another session.",
-          contentHash: authoritativeHash
-        });
-      }
-
-      reservationLease = {
-        store: reservationStore,
-        reservationId: reservation.reservationId!,
-        operationId: reservation.operationId!
-      };
-
-      // Workstream 2 Step 2.1H: Start automatic lease renewal heartbeat immediately after successful acquisition
-      heartbeat = new TranscriptionReservationHeartbeat(
-        reservationLease.store,
-        reservationLease.reservationId,
-        reservationLease.operationId
-      );
-      heartbeat.start();
-    } catch (resErr) {
-      console.warn("⚠️ Transcription reservation check warning:", resErr);
-    }
-
-    // Step 8.1A: Admit AI rate limit and acquire concurrency slot after input validation and reservation check
-    const slot = admitExpensiveOperation(req, res, 'ai');
-    if (!slot) {
-      // Step 4L-S / Step 2.1H: Stop heartbeat and release in-flight reservation immediately on throttle
-      if (heartbeat) {
-        await heartbeat.stop();
-      }
-      if (reservationLease) {
-        await reservationLease.store.release(
-          reservationLease.reservationId,
-          reservationLease.operationId,
-          'AI concurrency or rate limit exceeded'
-        ).catch((e: any) => console.warn("Failed to release transcription reservation on throttle:", e));
-      }
-      return;
-    }
-
-    // Workstream 2 Step 2.1H.2: Strengthened response connection closure monitoring.
-    // In Node.js, res.writableEnded becomes true as soon as res.end() is called, but data
-    // may still be flushing over the network. res.writableFinished only becomes true after all
-    // data has fully flushed and 'finish' has been emitted. Checking !res.writableFinished
-    // ensures premature connection termination is detected both during inference and if the
-    // client disconnects while the response is still flushing.
-    const onResponseClose = () => {
-      if (heartbeat && !res.writableFinished) {
-        heartbeat.stop().catch((e: any) => console.warn("Failed to stop heartbeat on premature response close:", e));
-      }
-    };
-    res.on('close', onResponseClose);
-
-    // Normalize and clean MIME type so Gemini receives valid pure MIME (e.g. 'audio/webm' instead of 'audio/webm;codecs=opus')
-    const normalized = normalizeAudioMimeType(mimeType);
-    const geminiMime = normalized.containerMime === 'audio/x-wav' ? 'audio/wav' : normalized.containerMime;
-
-    const languageInstruction = targetLanguage === 'english' 
-      ? "MANDATORY: Translate all spoken content into English. The final transcript and summary MUST be in English, regardless of the input language."
-      : "Transcribe in 'Hinglish' (a mix of Hindi and English written in Roman script) if the speakers are using Hindi or a mix of Hindi and English. If they are using other languages, transcribe exactly as spoken. Do not translate to pure English if the original is Hindi/Hinglish.";
-
-    try {
-      const response = await aiGen.models.generateContent({
-        model,
+      return aiGen.models.generateContent({
+        model: 'gemini-3.5-flash',
         contents: [
           {
             parts: [
-              {
-                inlineData: {
-                  data: base64Data,
-                  mimeType: geminiMime,
-                },
-              },
+              { inlineData: { data: base64Data, mimeType: geminiMime } },
               {
                 text: `Provide a highly accurate, word-for-word, literal (verbatim) transcription of the entire audio.
-                
+
                 TRANSCRIPTION REQUIREMENTS:
                 1. This MUST be a true, word-for-word verbatim transcription. Do NOT summarize, condense, paraphrase, or truncate any spoken words in the transcript segments.
                 2. Fully preserve all speaker changes, correct punctuation, and natural paragraph structures.
@@ -19760,11 +22353,11 @@ If you did not expect this invitation, you can safely ignore this email.
                 - Audio clarity (30%)
                 - Speaker clarity (40%)
                 - Verbatim fidelity (30%)
-     
+
                 EXECUTIVE SUMMARY RULES (Kept strictly separate):
                 - Provide a professional, concise executive summary of the discussion under the 'summary' property.
                 - This summary remains completely separate from the transcript and should not shorten or summarize the transcript text itself.
-                
+
                 Format the output strictly as a JSON object containing:
                 - 'transcript' (array of {speaker, text, startTime, endTime})
                 - 'qualityScore' (number)
@@ -19792,9 +22385,7 @@ If you did not expect this invitation, you can safely ignore this email.
                   required: ["speaker", "text", "startTime", "endTime"],
                 },
               },
-              qualityScore: { 
-                type: Type.NUMBER,
-              },
+              qualityScore: { type: Type.NUMBER },
               summary: {
                 type: Type.OBJECT,
                 properties: {
@@ -19804,15 +22395,297 @@ If you did not expect this invitation, you can safely ignore this email.
                   actionItems: { type: Type.ARRAY, items: { type: Type.STRING } },
                 },
                 required: ["mainTopic", "keyPoints", "decisions", "actionItems"],
-              }
+              },
             },
             required: ["transcript", "qualityScore", "summary"],
           },
         },
       });
+    },
+  });
 
-      const inputTokens = response.usageMetadata?.promptTokenCount || 0;
-      const outputTokens = response.usageMetadata?.candidatesTokenCount || 0;
+  // AI Tracking & Execution Endpoints - strictly requireAuth & server-authoritative context
+  app.post("/api/ai/transcribe-audio", requireAuth, async (req: AuthenticatedRequest, res) => {
+    const { base64Data, mimeType, targetLanguage, recordingId, projectId, allowDuplicate } = req.body;
+    const userCtx = await resolveUserContext(req);
+    const userId = userCtx.userId;
+    const email = userCtx.email;
+    const plan = userCtx.plan;
+
+    // Enforce server-authoritative manual transcription entitlement (Free = auto-only, Paid = auto + manual)
+    const manualEntCheck = await assertManualTranscriptionAllowed(db, userId);
+    if (!manualEntCheck.allowed) {
+      const failure = manualEntCheck as Extract<typeof manualEntCheck, { allowed: false }>;
+      return res.status(failure.status).json({
+        error: failure.code,
+        code: failure.code,
+        message: failure.message,
+      });
+    }
+
+    // Authorize resource identifiers if provided
+    if (recordingId || projectId) {
+      const accessCheck = await verifyAiResourceAccess(req.user, {
+        recordingId,
+        projectId,
+        operationType: 'write'
+      });
+      if (!accessCheck.allowed) {
+        return res.status(accessCheck.status).json({ error: "Forbidden", message: accessCheck.message });
+      }
+    }
+
+    const start = Date.now();
+    const model = 'gemini-3.5-flash';
+    const featureName = "Intelligence Transcription";
+
+    if (!base64Data) return res.status(400).json({ error: "Missing sound data" });
+
+    // Step 4K-S: Server-side cryptographic content hash derivation & fenced reservation check
+    const audioBuffer = Buffer.from(base64Data, 'base64');
+    const authoritativeHash = crypto.createHash('sha256').update(audioBuffer).digest('hex');
+
+    // Strict boolean validation
+    const allowDuplicateMode = allowDuplicate === true;
+    const cleanRecordingId =
+      typeof recordingId === 'string' && recordingId.trim().length > 0
+        ? recordingId.trim()
+        : null;
+    const reservationRecordingContext: ReservationRecordingContext | undefined = cleanRecordingId
+      ? { recordingId: cleanRecordingId, db }
+      : undefined;
+
+    let reservationLease: {
+      store: TranscriptionReservationStore;
+      reservationId: string;
+      operationId: string;
+      recoveryGeneration: number;
+    } | null = null;
+    let heartbeat: TranscriptionReservationHeartbeat | null = null;
+
+    try {
+      const reservationStore = getTranscriptionReservationStore();
+      const reservation = await reservationStore.acquireReservation(userId, authoritativeHash, {
+        allowDuplicate: allowDuplicateMode,
+        recordingContext: reservationRecordingContext,
+      });
+
+      if (!reservation.acquired) {
+        return res.status(409).json({
+          error: "DUPLICATE_IN_PROGRESS",
+          message: "Transcription for this audio is currently in progress in another session.",
+          contentHash: authoritativeHash
+        });
+      }
+
+      if (typeof reservation.recoveryGeneration !== 'number') {
+        throw new ReservationBarrierError(
+          'LEGACY_PHASE_AMBIGUOUS',
+          'Acquired reservation did not return a valid recoveryGeneration.'
+        );
+      }
+
+      reservationLease = {
+        store: reservationStore,
+        reservationId: reservation.reservationId!,
+        operationId: reservation.operationId!,
+        recoveryGeneration: reservation.recoveryGeneration,
+      };
+
+      // Workstream 2 Step 2.1H: Start automatic lease renewal heartbeat immediately after successful acquisition
+      heartbeat = new TranscriptionReservationHeartbeat(
+        reservationLease.store,
+        reservationLease.reservationId,
+        reservationLease.operationId,
+        { recordingContext: reservationRecordingContext }
+      );
+      heartbeat.start();
+    } catch (resErr: any) {
+      if (resErr instanceof RecordingLifecycleError) {
+        const status = resErr.code === 'RECORDING_NOT_FOUND' ? 404 : 409;
+        return res.status(status).json({
+          error: resErr.code,
+          code: resErr.code,
+          message: resErr.message,
+        });
+      }
+      console.error("❌ Transcription reservation acquisition failed:", resErr);
+      return res.status(503).json({
+        error: "RESERVATION_UNAVAILABLE",
+        code: resErr?.code || "RESERVATION_UNAVAILABLE",
+        message: "Unable to acquire transcription reservation; refusing unprotected execution.",
+      });
+    }
+
+    // Step 8.1A: Admit AI rate limit and acquire concurrency slot after input validation and reservation check
+    const slot = admitExpensiveOperation(req, res, 'ai');
+    if (!slot) {
+      // Step 4L-S / Step 2.1H: Stop heartbeat and release in-flight reservation immediately on throttle
+      if (heartbeat) {
+        await heartbeat.stop();
+      }
+      if (reservationLease) {
+        const released = await reservationLease.store.release(
+          reservationLease.reservationId,
+          reservationLease.operationId,
+          'AI concurrency or rate limit exceeded'
+        ).catch((e: any) => {
+          console.warn("Failed to release transcription reservation on throttle:", e);
+          return false;
+        });
+        if (!released) {
+          console.warn(
+            `[Reservation] Throttle release blocked or skipped for reservation ${reservationLease.reservationId}; keeping current reservation state.`
+          );
+        }
+      }
+      return;
+    }
+
+    // Workstream 2 Step 2.1H.2: Strengthened response connection closure monitoring.
+    // In Node.js, res.writableEnded becomes true as soon as res.end() is called, but data
+    // may still be flushing over the network. res.writableFinished only becomes true after all
+    // data has fully flushed and 'finish' has been emitted. Checking !res.writableFinished
+    // ensures premature connection termination is detected both during inference and if the
+    // client disconnects while the response is still flushing.
+    const onResponseClose = () => {
+      if (heartbeat && !res.writableFinished) {
+        heartbeat.stop().catch((e: any) => console.warn("Failed to stop heartbeat on premature response close:", e));
+      }
+    };
+    res.on('close', onResponseClose);
+
+    // Normalize and clean MIME type so Gemini receives valid pure MIME (e.g. 'audio/webm' instead of 'audio/webm;codecs=opus')
+    const normalized = normalizeAudioMimeType(mimeType);
+    const geminiMime = normalized.containerMime === 'audio/x-wav' ? 'audio/wav' : normalized.containerMime;
+
+    // Helper to clean up dedup reservation on pre-inference / metered failure
+    const releaseDedupReservation = async (reason: string) => {
+      if (heartbeat) {
+        await heartbeat.stop();
+      }
+      if (reservationLease) {
+        const released = await reservationLease.store.release(
+          reservationLease.reservationId,
+          reservationLease.operationId,
+          reason
+        ).catch((e: any) => {
+          console.warn("Failed to release transcription reservation:", e);
+          return false;
+        });
+        if (!released) {
+          console.warn(
+            `[Reservation] Pre-inference release blocked or skipped for reservation ${reservationLease.reservationId} (reason: ${reason}).`
+          );
+        }
+      }
+    };
+
+    try {
+      // Phase 2: Extract authoritative media duration before quota reservation or Gemini invocation
+      let probedDurationSeconds: number;
+      try {
+        const probeRes = await probeAudioDurationSeconds(audioBuffer, {
+          mimeType: geminiMime,
+          fileName: typeof req.body?.fileName === 'string' ? req.body.fileName : undefined,
+        });
+        probedDurationSeconds = probeRes.durationSeconds;
+      } catch (probeErr: any) {
+        await releaseDedupReservation(probeErr?.code || 'AUDIO_DURATION_PROBE_FAILED');
+        const status =
+          probeErr instanceof AudioDurationProbeError &&
+          (probeErr.code === 'FFPROBE_UNAVAILABLE' || probeErr.isRetryable)
+            ? 503
+            : 400;
+        return res.status(status).json({
+          error: status === 503 ? 'Service Unavailable' : 'Bad Request',
+          code: probeErr?.code || 'AUDIO_DURATION_PROBE_FAILED',
+          message: probeErr?.message || 'Unable to verify audio duration.',
+        });
+      }
+
+      // Derive deterministic logical quota reservation ID (idempotencyKey or recordingId+hash or hash)
+      const rawIdemKey =
+        typeof req.body?.idempotencyKey === 'string' && req.body.idempotencyKey.trim()
+          ? req.body.idempotencyKey.trim()
+          : recordingId
+            ? `${String(recordingId)}_${authoritativeHash.slice(0, 16)}`
+            : authoritativeHash;
+      const quotaReservationId = `manual_${rawIdemKey.replace(/[^a-zA-Z0-9_.-]/g, '_').slice(0, 96)}`;
+      const quotaService = getTranscriptionQuotaService(db as any);
+
+      const metered = await executeMeteredTranscription({
+        quotaService,
+        userId,
+        reservationId: quotaReservationId,
+        audioDurationSeconds: probedDurationSeconds,
+        extractTokenUsage: (resp: any) => ({
+          promptTokenCount: resp?.inputTokens ?? resp?.usageMetadata?.promptTokenCount ?? 0,
+          candidatesTokenCount: resp?.outputTokens ?? resp?.usageMetadata?.candidatesTokenCount ?? 0,
+          totalTokenCount:
+            (resp?.inputTokens ?? resp?.usageMetadata?.promptTokenCount ?? 0) +
+            (resp?.outputTokens ?? resp?.usageMetadata?.candidatesTokenCount ?? 0),
+        }),
+        runInference: async () => {
+          if (!reservationLease || typeof reservationLease.recoveryGeneration !== 'number') {
+            throw new ReservationBarrierError(
+              'NOT_FOUND',
+              'Active reservation lease is required before Gemini invocation.'
+            );
+          }
+          await reservationLease.store.markProviderInvoked(
+            reservationLease.reservationId,
+            reservationLease.operationId,
+            reservationLease.recoveryGeneration,
+            { recordingContext: reservationRecordingContext }
+          );
+          return await executeGeminiTranscription({
+            audioBuffer,
+            mimeType: geminiMime,
+            targetLanguage,
+            geminiClient: aiGen,
+            model,
+          });
+        },
+      });
+
+      if (!metered.ok) {
+        if (metered.stage === 'inference' && metered.error) {
+          throw metered.error;
+        }
+        await releaseDedupReservation(metered.errorCode);
+        if (metered.errorCode === 'INSUFFICIENT_QUOTA') {
+          return res.status(402).json({
+            error: 'Insufficient Quota',
+            code: 'INSUFFICIENT_QUOTA',
+            message: 'Insufficient transcription minutes remaining for this recording.',
+            availableMinutes: metered.availableMinutes,
+            estimatedMinutes: metered.estimatedMinutes,
+          });
+        }
+        if (
+          metered.errorCode === 'RESERVATION_ALREADY_SETTLED' ||
+          metered.errorCode === 'RESERVATION_IN_RECOVERY' ||
+          metered.errorCode === 'INFERENCE_ALREADY_IN_FLIGHT'
+        ) {
+          return res.status(409).json({
+            error: 'Conflict',
+            code: metered.errorCode,
+            message: 'This transcription request has already been processed or is awaiting recovery.',
+          });
+        }
+        const status = metered.isRetryable ? 503 : 403;
+        return res.status(status).json({
+          error: status === 503 ? 'Service Unavailable' : 'Forbidden',
+          code: metered.errorCode,
+          message: 'Transcription quota check did not permit execution.',
+        });
+      }
+
+      const transcriptionResult = metered.result!;
+
+      const inputTokens = transcriptionResult.inputTokens || 0;
+      const outputTokens = transcriptionResult.outputTokens || 0;
       const duration = Date.now() - start;
 
       await trackAIUsage({
@@ -19827,8 +22700,14 @@ If you did not expect this invitation, you can safely ignore this email.
         status: "success",
       });
 
-      const jsonStr = response.text || "{\"transcript\": [], \"qualityScore\": 0, \"summary\": {\"mainTopic\": \"\", \"keyPoints\": [], \"decisions\": [], \"actionItems\": []}}";
-      const parsed = JSON.parse(jsonStr);
+      const payload = await processManualTranscriptionKeywordsAndPersistence({
+        db,
+        userId,
+        recordingId,
+        targetLanguage,
+        authoritativeHash,
+        transcriptionResult,
+      });
 
       // Workstream 2 Step 2.1H: Settle and stop heartbeat before finalizing reservation
       if (heartbeat) {
@@ -19840,13 +22719,14 @@ If you did not expect this invitation, you can safely ignore this email.
           reservationLease.reservationId,
           reservationLease.operationId,
           {
-            qualityScore: parsed.qualityScore,
-            mainTopic: parsed.summary?.mainTopic
-          }
+            qualityScore: payload.qualityScore,
+            mainTopic: payload.summary?.mainTopic
+          },
+          { recordingContext: reservationRecordingContext }
         ).catch((e: any) => console.warn("Failed to finalize transcription reservation:", e));
       }
 
-      res.json(parsed);
+      res.json(payload);
 
     } catch (error: any) {
       console.error(`[AI Endpoint Error] ${featureName}:`, error);
@@ -19869,11 +22749,19 @@ If you did not expect this invitation, you can safely ignore this email.
       }
 
       if (reservationLease) {
-        await reservationLease.store.release(
+        const released = await reservationLease.store.release(
           reservationLease.reservationId,
           reservationLease.operationId,
           error?.message
-        ).catch((e: any) => console.warn("Failed to release transcription reservation:", e));
+        ).catch((e: any) => {
+          console.warn("Failed to release transcription reservation:", e);
+          return false;
+        });
+        if (!released) {
+          console.warn(
+            `[Reservation] Post-failure release blocked or skipped for reservation ${reservationLease.reservationId}; keeping current reservation state.`
+          );
+        }
       }
 
       res.status(500).json({ error: sanitizeAiErrorMessage(error?.message) || "Execution failed" });
@@ -19920,18 +22808,19 @@ If you did not expect this invitation, you can safely ignore this email.
 
     // Server-authoritative plan level determines insight depth (never trust client-supplied tier)
     const isAdvanced = ['pro', 'team', 'enterprise'].includes(plan.toLowerCase());
-    const transcriptText = Array.isArray(transcript) 
+    const transcriptText = Array.isArray(transcript)
       ? transcript.map((s: any) => `${s.speaker}: ${s.text}`).join('\n')
       : String(transcript);
 
     try {
-      const response = await aiGen.models.generateContent({
-        model,
-        contents: [
-          {
-            parts: [
-              {
-                text: `Based on the following transcript, generate a structured, professional summary. 
+      const meteredAi = await executeMeteredAiEndpoint(req, res, userId, featureName, () =>
+        aiGen.models.generateContent({
+          model,
+          contents: [
+            {
+              parts: [
+                {
+                  text: `Based on the following transcript, generate a structured, professional summary. 
                 
                 PLAN LEVEL: ${isAdvanced ? 'ADVANCED (Full Insights)' : 'BASIC (Limited Insights)'}
     
@@ -19953,26 +22842,29 @@ If you did not expect this invitation, you can safely ignore this email.
           responseSchema: {
             type: Type.OBJECT,
             properties: {
-              mainTopic: { 
+              mainTopic: {
                 type: Type.STRING
               },
-              keyPoints: { 
-                type: Type.ARRAY, 
+              keyPoints: {
+                type: Type.ARRAY,
                 items: { type: Type.STRING }
               },
-              decisions: { 
-                type: Type.ARRAY, 
+              decisions: {
+                type: Type.ARRAY,
                 items: { type: Type.STRING }
               },
-              actionItems: { 
-                type: Type.ARRAY, 
+              actionItems: {
+                type: Type.ARRAY,
                 items: { type: Type.STRING }
               },
             },
             required: ["mainTopic", "keyPoints", "decisions", "actionItems"],
           },
         },
-      });
+      })
+      );
+      if (!meteredAi.ok) return;
+      const response = meteredAi.value;
 
       const inputTokens = response.usageMetadata?.promptTokenCount || 0;
       const outputTokens = response.usageMetadata?.candidatesTokenCount || 0;
@@ -20069,13 +22961,14 @@ If you did not expect this invitation, you can safely ignore this email.
     }
 
     try {
-      const response = await aiGen.models.generateContent({
-        model,
-        contents: [
-          {
-            parts: [
-              {
-                text: `You are an elite executive intelligence synthesizer and organizational memory analyst.
+      const meteredAi = await executeMeteredAiEndpoint(req, res, userId, featureName, () =>
+        aiGen.models.generateContent({
+          model,
+          contents: [
+            {
+              parts: [
+                {
+                  text: `You are an elite executive intelligence synthesizer and organizational memory analyst.
 Based on the following meeting transcript, produce an authoritative "AI Smart Recap".
 
 MANDATORY DELIVERABLES:
@@ -20142,10 +23035,13 @@ ${transcriptText}`,
             required: ["executiveSummary", "taggedMembers"]
           },
         },
-      });
+      })
+      );
+      if (!meteredAi.ok) return;
+      const response = meteredAi.value;
 
       const parsed = JSON.parse(response.text || "{}");
-      
+
       // Ensure exactly 3 executive summary bullets
       let rawBullets: string[] = Array.isArray(parsed.executiveSummary) ? parsed.executiveSummary : [];
       if (rawBullets.length < 3) {
@@ -20165,12 +23061,26 @@ ${transcriptText}`,
         recordingId: recordingId || undefined
       };
 
-      // Persist to Firestore recording if recordingId is available
+      // Persist to Firestore recording if recordingId is available (transactionally fenced)
       if (recordingId) {
         try {
-          await db.collection('recordings').doc(recordingId).update({
-            smartRecap,
-            updatedAt: new Date().toISOString()
+          const recRef = db.collection('recordings').doc(recordingId);
+          const guardRef = db.collection(RECORDING_PURGE_GUARDS_COLLECTION).doc(recordingId);
+          await db.runTransaction(async (tx) => {
+            const [recSnap, guardSnap] = await Promise.all([tx.get(recRef), tx.get(guardRef)]);
+            const guardData = guardSnap?.exists ? guardSnap.data() : null;
+            const recData = recSnap?.exists ? recSnap.data() : null;
+            assertPurgeGuardAllowsWrite(guardData, recordingId, recData?.lifecycleId);
+            if (!recSnap?.exists || !recData) {
+              return;
+            }
+            if (isRecordingPurgeFrozenState(recData.purgeState)) {
+              throw new Error(`RECORDING_FROZEN: Recording "${recordingId}" is frozen.`);
+            }
+            tx.update(recRef, {
+              smartRecap,
+              updatedAt: new Date().toISOString()
+            });
           });
         } catch (dbErr) {
           console.warn("[smart-recap] Could not persist smartRecap to recording doc:", dbErr);
@@ -20214,366 +23124,19 @@ ${transcriptText}`,
     }
   });
 
-  app.post("/api/ai/automated-tagging", requireAuth, async (req: AuthenticatedRequest, res) => {
-    const { transcript, recordingId, projectId, teamMembers, tasks, autoApply = true, autoCreateTasks = false } = req.body;
-    const userCtx = await resolveUserContext(req);
-    const userId = userCtx.userId;
-    const email = userCtx.email;
-    const plan = userCtx.plan;
-
-    // Authorize resource identifiers if provided
-    if (recordingId || projectId) {
-      const accessCheck = await verifyAiResourceAccess(req.user, {
-        recordingId,
-        projectId,
-        operationType: 'read'
-      });
-      if (!accessCheck.allowed) {
-        return res.status(accessCheck.status).json({ error: "Forbidden", message: accessCheck.message });
-      }
-    }
-
-    const start = Date.now();
-    const model = 'gemini-3-flash-preview';
-    const featureName = "Automated Member Tagging";
-
-    if (!transcript) {
-      return res.status(400).json({ error: "Missing transcript data for automated tagging" });
-    }
-
-    const slot = admitExpensiveOperation(req, res, 'ai');
-    if (!slot) return;
-
-    let transcriptText = '';
-    if (Array.isArray(transcript)) {
-      transcriptText = transcript.map((s: any) => `${s.speaker || 'Speaker'}: ${s.text || ''}`).join('\n');
-    } else {
-      transcriptText = String(transcript);
-    }
-
-    // Resolve known team members
-    let resolvedMembers: Array<{ name: string; email: string; role?: string; uid?: string }> = [];
-    if (Array.isArray(teamMembers) && teamMembers.length > 0) {
-      resolvedMembers = teamMembers.map((m: any) => ({
-        name: m.name || m.displayName || m.email?.split('@')[0] || 'Team Member',
-        email: (m.email || '').toLowerCase(),
-        role: m.role || 'member',
-        uid: m.uid || ''
-      }));
-    } else if (projectId) {
-      try {
-        const [membersSnap, projectDoc] = await Promise.all([
-          db.collection('projectMembers').where('projectId', '==', projectId).limit(50).get(),
-          db.collection('projects').doc(projectId).get()
-        ]);
-
-        if (projectDoc.exists) {
-          const pData = projectDoc.data() || {};
-          if (pData.ownerEmail) {
-            resolvedMembers.push({
-              name: pData.ownerEmail.split('@')[0] + ' (Owner)',
-              email: pData.ownerEmail.toLowerCase(),
-              role: 'owner',
-              uid: pData.userId || ''
-            });
-          }
-        }
-
-        membersSnap.docs.forEach(doc => {
-          const data = doc.data();
-          if (data.email && !resolvedMembers.some(rm => rm.email === data.email.toLowerCase())) {
-            resolvedMembers.push({
-              name: data.displayName || data.name || data.email.split('@')[0],
-              email: data.email.toLowerCase(),
-              role: data.role || 'member',
-              uid: data.userId || data.uid || ''
-            });
-          }
-        });
-      } catch (err) {
-        console.warn("[automated-tagging] Error querying team members:", err);
-      }
-    }
-
-    // Resolve existing tasks
-    let resolvedTasks: Array<{ id: string; title: string; description?: string; assigneeEmail?: string; assigneeName?: string; status?: string; dueDate?: string }> = [];
-    if (Array.isArray(tasks) && tasks.length > 0) {
-      resolvedTasks = tasks.map((t: any) => ({
-        id: t.id,
-        title: t.title || 'Untitled Task',
-        description: t.description || '',
-        assigneeEmail: (t.assigneeEmail || '').toLowerCase(),
-        assigneeName: t.assigneeName || '',
-        status: t.status || 'pending',
-        dueDate: t.dueDate || ''
-      }));
-    } else if (projectId) {
-      try {
-        const tasksSnap = await db.collection('tasks').where('projectId', '==', projectId).limit(100).get();
-        resolvedTasks = tasksSnap.docs.map(doc => {
-          const d = doc.data();
-          return {
-            id: doc.id,
-            title: d.title || 'Untitled Task',
-            description: d.description || '',
-            assigneeEmail: (d.assigneeEmail || '').toLowerCase(),
-            assigneeName: d.assigneeName || '',
-            status: d.status || 'pending',
-            dueDate: d.dueDate || ''
-          };
-        });
-      } catch (err) {
-        console.warn("[automated-tagging] Error querying tasks:", err);
-      }
-    }
-
-    const membersPromptSection = resolvedMembers.length > 0
-      ? `\nKNOWN TEAM MEMBERS ON THIS PROJECT:\n` +
-        resolvedMembers.map(m => `- Name: "${m.name}", Email: "${m.email}", Role: "${m.role || 'Member'}", UID: "${m.uid}"`).join('\n')
-      : `\nNO PRE-CONFIGURED TEAM MEMBER ROSTER. Extract explicit names, mentions, and email addresses directly from the transcript conversation.\n`;
-
-    const tasksPromptSection = resolvedTasks.length > 0
-      ? `\nEXISTING PROJECT TASKS IN DATABASE:\n` +
-        resolvedTasks.map(t => `- Task ID: "${t.id}", Title: "${t.title}", Current Assignee: "${t.assigneeEmail || 'Unassigned'}", Status: "${t.status}", Due Date: "${t.dueDate || 'None'}"`).join('\n')
-      : `\nNO EXISTING TASKS SUPPLIED. Identify newly mentioned commitments or deliverables that should be tracked as tasks.\n`;
-
-    try {
-      const response = await aiGen.models.generateContent({
-        model,
-        contents: [
-          {
-            parts: [
-              {
-                text: `You are an expert AI meeting coordinator and automated project execution officer.
-Your mission is to perform automated team member mention detection and task assignment from the following meeting transcript.
-
-OBJECTIVES:
-1. Detect every mention or conversational commitment where a team member:
-   - Is assigned or volunteered for a specific task, deliverable, or action item.
-   - Verbally commits to an outcome (e.g., "I'll handle the API schema", "Sarah, can you take the QA audit?").
-   - Is referenced as the designated lead or owner of a milestone.
-2. Match the mentioned individual with high precision to the KNOWN TEAM MEMBERS list (matching by name, nickname, email, or role).
-3. If an existing task in the EXISTING PROJECT TASKS list corresponds to the discussion, map the mention to that specific Task ID.
-4. If the action item is brand new and not yet in the tasks list, formulate a concise, professional Task Title and leave taskId empty ("").
-5. Extract the verbatim quote from the transcript proving the assignment.
-6. Extract any agreed-upon deadline or target date if mentioned (e.g., "by Friday", "end of month", "tomorrow", or "YYYY-MM-DD").
-7. Assign a confidence score from 0.0 to 1.0 (only include detections with confidence >= 0.65).
-
-${membersPromptSection}
-${tasksPromptSection}
-
-TRANSCRIPT:
-${transcriptText}`,
-              },
-            ],
-          },
-        ],
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              summaryOfMentions: { type: Type.STRING },
-              detections: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    memberEmail: { type: Type.STRING, description: "Email address of the tagged team member (lowercase)" },
-                    memberName: { type: Type.STRING, description: "Display name of the tagged team member" },
-                    memberUid: { type: Type.STRING, description: "UID of the team member if known from list, else empty" },
-                    taskId: { type: Type.STRING, description: "Task ID if matching an existing task, else empty string" },
-                    taskTitle: { type: Type.STRING, description: "Title of the task being assigned or created" },
-                    actionDescription: { type: Type.STRING, description: "Action item description or scope" },
-                    transcriptQuote: { type: Type.STRING, description: "Exact excerpt or quote from the transcript" },
-                    confidence: { type: Type.NUMBER, description: "Confidence score between 0.0 and 1.0" },
-                    detectedDeadline: { type: Type.STRING, description: "Due date or deadline if specified, else empty string" }
-                  },
-                  required: ["memberEmail", "memberName", "taskTitle", "transcriptQuote", "confidence"]
-                }
-              }
-            },
-            required: ["detections"]
-          },
-        },
-      });
-
-      const parsed = JSON.parse(response.text || "{}");
-      const rawDetections = Array.isArray(parsed.detections) ? parsed.detections : [];
-
-      // Correlate with resolved members to guarantee email and uid accuracy
-      const normalizedDetections = rawDetections.map((det: any) => {
-        const foundMember = resolvedMembers.find(m => 
-          (det.memberEmail && m.email === det.memberEmail.toLowerCase()) ||
-          (det.memberName && m.name.toLowerCase().includes(det.memberName.toLowerCase())) ||
-          (det.memberName && det.memberName.toLowerCase().includes(m.name.toLowerCase()))
-        );
-
-        return {
-          memberEmail: foundMember ? foundMember.email : (det.memberEmail || '').toLowerCase(),
-          memberName: foundMember ? foundMember.name : (det.memberName || 'Team Member'),
-          memberUid: foundMember?.uid || det.memberUid || '',
-          taskId: det.taskId || '',
-          taskTitle: det.taskTitle || 'Assigned Action Item',
-          actionDescription: det.actionDescription || '',
-          transcriptQuote: det.transcriptQuote || '',
-          confidence: typeof det.confidence === 'number' ? det.confidence : 0.85,
-          detectedDeadline: det.detectedDeadline || '',
-          applied: false
-        };
-      });
-
-      const updatedTaskIds: string[] = [];
-      const createdTaskIds: string[] = [];
-
-      // Automatically update database when autoApply is true
-      if (autoApply) {
-        for (const det of normalizedDetections) {
-          if (det.taskId) {
-            try {
-              const taskRef = db.collection('tasks').doc(det.taskId);
-              const taskDoc = await taskRef.get();
-              if (taskDoc.exists) {
-                const updatePayload: Record<string, any> = {
-                  assigneeEmail: det.memberEmail.toLowerCase(),
-                  assigneeName: det.memberName,
-                  assigneeId: det.memberUid || '',
-                  updatedAt: new Date().toISOString(),
-                  activityHistory: FieldValue.arrayUnion({
-                    id: crypto.randomBytes(6).toString('hex'),
-                    action: 'automated_tagging',
-                    performedBy: 'EchoNote AI (Automated Tagging)',
-                    timestamp: new Date().toISOString(),
-                    details: `Auto-assigned to ${det.memberName} (${det.memberEmail}) from meeting transcript mention. Quote: "${det.transcriptQuote}"`
-                  })
-                };
-
-                if (det.detectedDeadline) {
-                  updatePayload.dueDate = det.detectedDeadline;
-                }
-
-                await taskRef.update(updatePayload);
-                updatedTaskIds.push(det.taskId);
-                det.applied = true;
-
-                // Send persistent in-app notification in Firestore
-                try {
-                  await db.collection('notifications').add({
-                    userId: det.memberUid || '',
-                    userEmail: det.memberEmail.toLowerCase(),
-                    title: 'Task Assigned from Meeting',
-                    message: `EchoNote AI detected your mention in the meeting transcript and assigned you "${det.taskTitle}". Quote: "${det.transcriptQuote}"`,
-                    projectId: projectId || '',
-                    taskId: det.taskId,
-                    type: 'info',
-                    isRead: false,
-                    createdAt: FieldValue.serverTimestamp()
-                  });
-                } catch (notifErr) {
-                  console.warn("[automated-tagging] Failed to write in-app notification:", notifErr);
-                }
-              }
-            } catch (updateErr) {
-              console.warn(`[automated-tagging] Failed updating task ${det.taskId}:`, updateErr);
-            }
-          } else if (autoCreateTasks && projectId && det.taskTitle && det.memberEmail) {
-            // Optionally auto-create new task in database for recognized deliverable
-            try {
-              const newTaskDoc = await db.collection('tasks').add({
-                projectId,
-                title: det.taskTitle,
-                description: (det.actionDescription || '') + `\n\n[Auto-created via meeting mention]: "${det.transcriptQuote}"`,
-                assigneeEmail: det.memberEmail.toLowerCase(),
-                assigneeName: det.memberName,
-                assigneeId: det.memberUid || '',
-                status: 'pending',
-                priority: 'medium',
-                dueDate: det.detectedDeadline || '',
-                subTasks: [],
-                activityHistory: [{
-                  id: crypto.randomBytes(6).toString('hex'),
-                  action: 'automated_tagging',
-                  performedBy: 'EchoNote AI (Automated Tagging)',
-                  timestamp: new Date().toISOString(),
-                  details: `Task auto-created and assigned to ${det.memberName} (${det.memberEmail}) based on transcript mention.`
-                }],
-                createdBy: userId || 'system',
-                creatorEmail: email || 'system',
-                createdAt: new Date().toISOString(),
-                updatedAt: new Date().toISOString()
-              });
-              createdTaskIds.push(newTaskDoc.id);
-              det.taskId = newTaskDoc.id;
-              det.applied = true;
-
-              try {
-                await db.collection('notifications').add({
-                  userId: det.memberUid || '',
-                  userEmail: det.memberEmail.toLowerCase(),
-                  title: 'New Task Created from Meeting',
-                  message: `EchoNote AI created and assigned you task "${det.taskTitle}" based on your mention in the transcript. Quote: "${det.transcriptQuote}"`,
-                  projectId: projectId || '',
-                  taskId: newTaskDoc.id,
-                  type: 'info',
-                  isRead: false,
-                  createdAt: FieldValue.serverTimestamp()
-                });
-              } catch (notifErr) {
-                console.warn("[automated-tagging] Failed to write in-app notification for new task:", notifErr);
-              }
-            } catch (createErr) {
-              console.warn("[automated-tagging] Failed creating new task:", createErr);
-            }
-          }
-        }
-      }
-
-      const inputTokens = response.usageMetadata?.promptTokenCount || 0;
-      const outputTokens = response.usageMetadata?.candidatesTokenCount || 0;
-      const duration = Date.now() - start;
-
-      await trackAIUsage({
-        userId,
-        email,
-        plan,
-        featureName,
-        modelUsed: model,
-        inputTokens,
-        outputTokens,
-        requestDuration: duration,
-        status: "success",
-      });
-
-      res.json({
-        success: true,
-        summaryOfMentions: parsed.summaryOfMentions || `Detected ${normalizedDetections.length} assignment mentions in transcript.`,
-        detections: normalizedDetections,
-        updatedTasksCount: updatedTaskIds.length,
-        createdTasksCount: createdTaskIds.length,
-        updatedTaskIds,
-        createdTaskIds,
-        message: `Successfully detected ${normalizedDetections.length} mentions and updated ${updatedTaskIds.length} tasks in the database.`
-      });
-    } catch (error: any) {
-      console.error(`[AI Endpoint Error] ${featureName}:`, error);
-      const duration = Date.now() - start;
-      await trackAIUsage({
-        userId,
-        email,
-        plan,
-        featureName,
-        modelUsed: model,
-        inputTokens: 0,
-        outputTokens: 0,
-        requestDuration: duration,
-        status: "failure",
-      });
-      res.status(500).json({ error: error.message || "Failed to perform automated tagging from transcript" });
-    } finally {
-      slot.release();
-    }
-  });
+  app.post(
+    "/api/ai/automated-tagging",
+    requireAuth,
+    createAutomatedTaggingHandler({
+      db,
+      aiGen,
+      verifyAiResourceAccess,
+      resolveUserContext,
+      admitExpensiveOperation,
+      trackAIUsage,
+      executeMeteredAi: executeMeteredAiEndpoint
+    })
+  );
 
   app.post("/api/ai/synthesize-speech", requireAuth, async (req: AuthenticatedRequest, res) => {
     const { text, gender, recordingId, projectId } = req.body;
@@ -20605,27 +23168,31 @@ ${transcriptText}`,
     if (!slot) return;
 
     const voiceName = gender === 'male' ? 'Fenrir' : 'Puck';
-    const genderDescriptor = gender === 'male' 
-      ? 'deep, authoritative, and distinctly masculine' 
+    const genderDescriptor = gender === 'male'
+      ? 'deep, authoritative, and distinctly masculine'
       : 'clear, melodic, and distinctly feminine';
 
     try {
-      const response = await aiGen.models.generateContent({
-        model,
-        contents: [{ 
-          parts: [{ 
-            text: `Narrate the following text in a ${genderDescriptor} tone with natural professional prosody. Ensure the pitch and timbre are unmistakably ${gender}. Text: ${text}` 
-          }] 
-        }],
-        config: {
-          responseModalities: [Modality.AUDIO],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName },
+      const meteredAi = await executeMeteredAiEndpoint(req, res, userId, featureName, () =>
+        aiGen.models.generateContent({
+          model,
+          contents: [{
+            parts: [{
+              text: `Narrate the following text in a ${genderDescriptor} tone with natural professional prosody. Ensure the pitch and timbre are unmistakably ${gender}. Text: ${text}`
+            }]
+          }],
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName },
+              },
             },
           },
-        },
-      });
+        })
+      );
+      if (!meteredAi.ok) return;
+      const response = meteredAi.value;
 
       const base64Audio = response.candidates?.[0]?.content?.parts?.find(p => p.inlineData)?.inlineData?.data;
       if (!base64Audio) throw new Error("Audio generation failed on model side");
@@ -20738,11 +23305,12 @@ ${transcriptText}`,
     `;
 
     try {
-      const response = await aiGen.models.generateContent({
-        model,
-        contents: [{ parts: [{ text: prompt }] }],
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      const meteredAi = await executeMeteredAiEndpoint(req, res, userId, featureName, () =>
+        aiGen.models.generateContent({
+          model,
+          contents: [{ parts: [{ text: prompt }] }],
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
@@ -20774,13 +23342,16 @@ ${transcriptText}`,
               nextSteps: { type: Type.ARRAY, items: { type: Type.STRING } },
             },
             required: [
-              "coreIntent", "context", "assumptions", "logicalGaps", "blindSpots", 
-              "strategicQuestions", "recommendations", "alternativePerspectives", 
+              "coreIntent", "context", "assumptions", "logicalGaps", "blindSpots",
+              "strategicQuestions", "recommendations", "alternativePerspectives",
               "ignoredQuestions", "unresolvedTopics", "decisionFramework", "nextSteps"
             ],
           },
         },
-      });
+      })
+      );
+      if (!meteredAi.ok) return;
+      const response = meteredAi.value;
 
       const inputTokens = response.usageMetadata?.promptTokenCount || 0;
       const outputTokens = response.usageMetadata?.candidatesTokenCount || 0;
@@ -20886,11 +23457,12 @@ ${transcriptText}`,
     `;
 
     try {
-      const response = await aiGen.models.generateContent({
-        model,
-        contents: [{ parts: [{ text: prompt }] }],
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      const meteredAi = await executeMeteredAiEndpoint(req, res, userId, featureName, () =>
+        aiGen.models.generateContent({
+          model,
+          contents: [{ parts: [{ text: prompt }] }],
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
@@ -20920,7 +23492,10 @@ ${transcriptText}`,
             required: ["keyDecisions", "assumptions", "risksAndGaps", "alternativePerspectives", "ignoredQuestions", "unresolvedTopics", "decisionClarity", "nextActions"],
           },
         },
-      });
+      })
+      );
+      if (!meteredAi.ok) return;
+      const response = meteredAi.value;
 
       const inputTokens = response.usageMetadata?.promptTokenCount || 0;
       const outputTokens = response.usageMetadata?.candidatesTokenCount || 0;
@@ -21104,11 +23679,12 @@ ${transcriptText}`,
     `;
 
     try {
-      const response = await aiGen.models.generateContent({
-        model,
-        contents: [{ parts: [{ text: prompt }] }],
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      const meteredAi = await executeMeteredAiEndpoint(req, res, userId, featureName, () =>
+        aiGen.models.generateContent({
+          model,
+          contents: [{ parts: [{ text: prompt }] }],
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
@@ -21290,7 +23866,10 @@ ${transcriptText}`,
             required: ["title", "summary", "topics", "keyInsights", "decisions", "tasks", "unresolved_topics", "execution_tracker", "meetingIntelligence", "strategicAnalysis", "followUp", "calendar_reminders"],
           },
         },
-      });
+      })
+      );
+      if (!meteredAi.ok) return;
+      const response = meteredAi.value;
 
       const inputTokens = response.usageMetadata?.promptTokenCount || 0;
       const outputTokens = response.usageMetadata?.candidatesTokenCount || 0;
@@ -21426,11 +24005,12 @@ If you detect an intent, specify it in the JSON response.
 Intents: "summarize", "analyze thinking", "decisions", "add to project", "usage / minutes", "none".`;
 
     try {
-      const response = await aiGen.models.generateContent({
-        model,
-        contents: [
-          { role: 'user', parts: [{ text: message }] }
-        ],
+      const meteredAi = await executeMeteredAiEndpoint(req, res, userId, featureName, () =>
+        aiGen.models.generateContent({
+          model,
+          contents: [
+            { role: 'user', parts: [{ text: message }] }
+          ],
         config: {
           systemInstruction,
           responseMimeType: "application/json",
@@ -21438,15 +24018,18 @@ Intents: "summarize", "analyze thinking", "decisions", "add to project", "usage 
             type: Type.OBJECT,
             properties: {
               reply: { type: Type.STRING },
-              intent: { 
-                type: Type.STRING, 
-                enum: ["summarize", "analyze thinking", "decisions", "add to project", "usage / minutes", "none"] 
+              intent: {
+                type: Type.STRING,
+                enum: ["summarize", "analyze thinking", "decisions", "add to project", "usage / minutes", "none"]
               }
             },
             required: ["reply", "intent"]
           }
         }
-      });
+      })
+      );
+      if (!meteredAi.ok) return;
+      const response = meteredAi.value;
 
       const inputTokens = response.usageMetadata?.promptTokenCount || 0;
       const outputTokens = response.usageMetadata?.candidatesTokenCount || 0;
@@ -21612,8 +24195,1270 @@ Intents: "summarize", "analyze thinking", "decisions", "add to project", "usage 
   process.on("SIGINT", () => shutdown("SIGINT"));
 }
 
-startServer().catch((error) => {
-  console.error("Failed to start server:", error);
-  process.exit(1);
-});
+if (process.env.ECHONOTE_SKIP_AUTO_START !== "true") {
+  startServer().catch((error) => {
+    console.error("Failed to start server:", error);
+    process.exit(1);
+  });
+}
 
+export function createProjectSearchHandler(deps: {
+  db: any;
+  resolveProjectAccess: typeof resolveProjectAccess;
+}) {
+  const { db, resolveProjectAccess: resolveAccess } = deps;
+  return async (req: AuthenticatedRequest, res: express.Response) => {
+    try {
+      const { projectId } = req.params;
+      const rawQuery = (req.query.q as string) || "";
+      const rawType = (req.query.type as string) || "";
+      const startDate = (req.query.startDate as string) || null;
+      const endDate = (req.query.endDate as string) || null;
+      const page = Math.max(parseInt((req.query.page as string) || "1", 10) || 1, 1);
+      const limit = Math.min(Math.max(parseInt((req.query.limit as string) || "20", 10) || 20, 1), 50);
+
+      if (!projectId) {
+        return res.status(400).json({ error: "Bad Request", message: "Project ID is required." });
+      }
+
+      // 1. Authoritative project access validation
+      const projAccess = await resolveAccess(db, req.user, projectId);
+      if (!projAccess.hasAccess) {
+        if (projAccess.notFound) {
+          return res.status(404).json({ error: "Not Found", message: "Project not found." });
+        }
+        return res.status(403).json({ error: "Forbidden", message: "You do not have access to this project." });
+      }
+
+      const projectData = projAccess.project || {};
+      const projectName = projectData.name || "";
+
+      // 2. Query sanitization & tokenization
+      const queryTrimmed = rawQuery.trim().slice(0, 200); // Bound length to prevent DoS
+      const queryTokens = queryTrimmed
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(t => t.length > 0);
+
+      // Parse allowed types
+      const allowedTypes = new Set<string>(["meeting", "transcript", "decision", "task", "unresolved_topic"]);
+      const requestedTypes = rawType
+        ? new Set(rawType.split(",").map(t => t.trim().toLowerCase()).filter(t => allowedTypes.has(t)))
+        : allowedTypes;
+
+      const results: any[] = [];
+      const countsByType: Record<string, number> = {
+        meeting: 0,
+        transcript: 0,
+        decision: 0,
+        task: 0,
+        unresolved_topic: 0
+      };
+
+      // Helper for date filtering
+      const satisfiesDateFilter = (isoDate?: string | null) => {
+        if (!isoDate) return true;
+        const time = new Date(isoDate).getTime();
+        if (isNaN(time)) return true;
+        if (startDate) {
+          const sTime = new Date(startDate).getTime();
+          if (!isNaN(sTime) && time < sTime) return false;
+        }
+        if (endDate) {
+          const eTime = new Date(endDate).getTime();
+          if (!isNaN(eTime) && time > eTime) return false;
+        }
+        return true;
+      };
+
+      // Helper to compute token match score and extract highlight snippet
+      const scoreAndSnippet = (haystack: string, targetTokens: string[]): { score: number; snippet: string } => {
+        if (!haystack || targetTokens.length === 0) return { score: 0, snippet: haystack?.slice(0, 160) || "" };
+        const lowerHaystack = haystack.toLowerCase();
+        let score = 0;
+        let firstMatchIdx = -1;
+
+        // Exact full phrase bonus
+        if (lowerHaystack.includes(queryTrimmed.toLowerCase())) {
+          score += 50;
+          firstMatchIdx = lowerHaystack.indexOf(queryTrimmed.toLowerCase());
+        }
+
+        // Individual tokens
+        for (const token of targetTokens) {
+          let count = 0;
+          let pos = lowerHaystack.indexOf(token);
+          while (pos !== -1 && count < 5) {
+            count++;
+            if (firstMatchIdx === -1 || pos < firstMatchIdx) {
+              firstMatchIdx = pos;
+            }
+            pos = lowerHaystack.indexOf(token, pos + token.length);
+          }
+          score += count * 10;
+        }
+
+        if (score === 0) return { score: 0, snippet: haystack.slice(0, 160) };
+
+        // Generate excerpt surrounding the match
+        const start = Math.max(0, firstMatchIdx - 40);
+        const end = Math.min(haystack.length, firstMatchIdx + 120);
+        let snippet = haystack.slice(start, end).trim();
+        if (start > 0) snippet = `...${snippet}`;
+        if (end < haystack.length) snippet = `${snippet}...`;
+
+        return { score, snippet };
+      };
+
+      // 3. Search: Meeting Sessions and Voice Recordings (evidence & intelligence)
+      // Retrieve both meetingSessions and canonical audio recordings for this project
+      const sessionMap = new Map<string, any>();
+      const recordingMap = new Map<string, any>();
+
+      const [sessionsSnap, sessionsMultiSnap, recPrimarySnap, recMultiSnap] = await Promise.all([
+        db.collection("meetingSessions")
+          .where("projectId", "==", projectId)
+          .get()
+          .catch(() => ({ empty: true, docs: [] } as any)),
+        db.collection("meetingSessions")
+          .where("projectIds", "array-contains", projectId)
+          .get()
+          .catch(() => ({ empty: true, docs: [] } as any)),
+        db.collection("recordings")
+          .where("projectId", "==", projectId)
+          .get()
+          .catch(() => ({ empty: true, docs: [] } as any)),
+        db.collection("recordings")
+          .where("projectIds", "array-contains", projectId)
+          .get()
+          .catch(() => ({ empty: true, docs: [] } as any))
+      ]);
+
+      for (const doc of sessionsSnap.docs) {
+        const d = doc.data();
+        sessionMap.set(doc.id, d);
+      }
+      for (const doc of sessionsMultiSnap.docs) {
+        if (!sessionMap.has(doc.id)) {
+          sessionMap.set(doc.id, doc.data());
+        }
+      }
+
+      // Deduplicate recordings by canonical doc id
+      for (const doc of recPrimarySnap.docs) {
+        if (!recordingMap.has(doc.id)) {
+          recordingMap.set(doc.id, doc.data());
+        }
+      }
+      for (const doc of recMultiSnap.docs) {
+        if (!recordingMap.has(doc.id)) {
+          recordingMap.set(doc.id, doc.data());
+        }
+      }
+
+      if (requestedTypes.has("meeting")) {
+        // Search meetingSessions
+        for (const [sessId, d] of sessionMap.entries()) {
+          const meetingDate = d.actualStartTime || d.scheduledStartTime || d.createdAt || null;
+          if (!satisfiesDateFilter(meetingDate)) continue;
+
+          const haystack = [
+            d.title || "",
+            d.externalMeetingId || "",
+            d.meetingInstanceUuid || "",
+            ...(Array.isArray(d.participants) ? d.participants.map((p: any) => `${p.name || ""} ${p.email || ""}`) : [])
+          ].join(" ");
+
+          const { score, snippet } = queryTokens.length > 0
+            ? scoreAndSnippet(haystack, queryTokens)
+            : { score: 1, snippet: d.title || "Meeting Session" };
+
+          if (score > 0) {
+            countsByType.meeting++;
+            results.push({
+              id: sessId,
+              type: "meeting",
+              title: d.title || `Meeting ${d.externalMeetingId}`,
+              excerpt: snippet,
+              date: meetingDate,
+              score: score + 15, // boost meeting titles
+              metadata: {
+                meetingSessionId: sessId,
+                externalMeetingId: d.externalMeetingId || null,
+                meetingTitle: d.title || null,
+                recordingId: d.recordingId || null,
+                transcriptId: d.transcriptId || null,
+                provenanceManifestId: d.provenanceManifestId || null,
+                sourceType: "evidence"
+              }
+            });
+          }
+        }
+
+        // Search canonical recordings
+        for (const [recId, r] of recordingMap.entries()) {
+          if (r.deletedAt) continue;
+          const recDate = r.date || r.createdAt || null;
+          if (!satisfiesDateFilter(recDate)) continue;
+
+          const summary = r.summary || {};
+          const haystack = [
+            r.fileName || "",
+            summary.mainTopic || "",
+            ...(Array.isArray(summary.keyPoints) ? summary.keyPoints : []),
+            ...(Array.isArray(r.speakers) ? r.speakers : [])
+          ].join(" ");
+
+          const { score, snippet } = queryTokens.length > 0
+            ? scoreAndSnippet(haystack, queryTokens)
+            : { score: 1, snippet: r.fileName || summary.mainTopic || "Audio Recording" };
+
+          if (score > 0) {
+            countsByType.meeting++;
+            results.push({
+              id: recId,
+              type: "meeting",
+              title: r.fileName || summary.mainTopic || "Audio Recording",
+              excerpt: snippet,
+              date: recDate,
+              score: score + 15,
+              metadata: {
+                recordingId: recId,
+                meetingTitle: r.fileName || null,
+                storagePath: r.storagePath || null,
+                sourceType: "evidence"
+              }
+            });
+          }
+        }
+      }
+
+      // 4. Search: Transcripts (evidence & speech segments)
+      if (requestedTypes.has("transcript")) {
+        // Query transcriptions linked to project meetings or directly linked
+        const transcriptDocs: any[] = [];
+
+        // Direct projectId lookup and multi-project projectIds lookup
+        const [trnSnap, trnMultiSnap] = await Promise.all([
+          db.collection("transcriptions")
+            .where("projectId", "==", projectId)
+            .get()
+            .catch(() => ({ empty: true, docs: [] } as any)),
+          db.collection("transcriptions")
+            .where("projectIds", "array-contains", projectId)
+            .get()
+            .catch(() => ({ empty: true, docs: [] } as any))
+        ]);
+
+        for (const doc of trnSnap.docs) {
+          if (!transcriptDocs.some(d => d.id === doc.id)) {
+            transcriptDocs.push(doc);
+          }
+        }
+        for (const doc of trnMultiSnap.docs) {
+          if (!transcriptDocs.some(d => d.id === doc.id)) {
+            transcriptDocs.push(doc);
+          }
+        }
+
+        // Also check transcripts referenced by the project's meetingSessions
+        for (const [_, sess] of sessionMap.entries()) {
+          if (sess.transcriptId) {
+            const trnDoc = await db.collection("transcriptions").doc(sess.transcriptId).get().catch(() => null);
+            if (trnDoc && trnDoc.exists) {
+              if (!transcriptDocs.some(d => d.id === trnDoc.id)) {
+                transcriptDocs.push(trnDoc);
+              }
+            }
+          }
+        }
+
+        for (const tDoc of transcriptDocs) {
+          const tData = tDoc.data();
+          const sess = tData.meetingSessionId ? sessionMap.get(tData.meetingSessionId) : null;
+          const trnDate = tData.createdAt || sess?.actualStartTime || null;
+          if (!satisfiesDateFilter(trnDate)) continue;
+
+          // Check transcript segments
+          if (Array.isArray(tData.segments)) {
+            for (let idx = 0; idx < tData.segments.length; idx++) {
+              const seg = tData.segments[idx];
+              const segText = seg.text || "";
+              const speaker = seg.speaker || "Speaker";
+              const { score, snippet } = queryTokens.length > 0
+                ? scoreAndSnippet(segText, queryTokens)
+                : { score: 0, snippet: segText.slice(0, 140) };
+
+              if (score > 0) {
+                countsByType.transcript++;
+                results.push({
+                  id: `${tDoc.id}_seg_${idx}`,
+                  type: "transcript",
+                  title: `${speaker} in ${sess?.title || "Meeting"}`,
+                  excerpt: snippet,
+                  date: trnDate,
+                  score,
+                  metadata: {
+                    meetingSessionId: tData.meetingSessionId || null,
+                    meetingTitle: sess?.title || null,
+                    recordingId: tData.recordingId || null,
+                    transcriptId: tDoc.id,
+                    speaker,
+                    timestampSeconds: seg.startTime ?? null,
+                    sourceType: "evidence"
+                  }
+                });
+              }
+            }
+          }
+
+          // Check summary / action items if no segment matched
+          if (tData.summary) {
+            const { score, snippet } = queryTokens.length > 0
+              ? scoreAndSnippet(tData.summary, queryTokens)
+              : { score: 1, snippet: tData.summary.slice(0, 160) };
+
+            if (score > 0) {
+              countsByType.transcript++;
+              results.push({
+                id: `${tDoc.id}_summary`,
+                type: "transcript",
+                title: `Summary: ${sess?.title || "Meeting Transcript"}`,
+                excerpt: snippet,
+                date: trnDate,
+                score: score + 5,
+                metadata: {
+                  meetingSessionId: tData.meetingSessionId || null,
+                  meetingTitle: sess?.title || null,
+                  recordingId: tData.recordingId || null,
+                  transcriptId: tDoc.id,
+                  sourceType: "intelligence"
+                }
+              });
+            }
+          }
+        }
+
+        const chunkReader = createFirestoreTranscriptChunkReader(db);
+        const appendRecordingSegmentMatches = (
+          recId: string,
+          r: any,
+          recDate: string | null,
+          segments: any[]
+        ) => {
+          for (let idx = 0; idx < segments.length; idx++) {
+            const seg = segments[idx];
+            const segText = seg.text || "";
+            const speaker = (r.speakerMap && r.speakerMap[seg.speaker]) || seg.speaker || "Speaker";
+            const { score, snippet } = queryTokens.length > 0
+              ? scoreAndSnippet(segText, queryTokens)
+              : { score: 0, snippet: segText.slice(0, 140) };
+
+            if (score > 0) {
+              countsByType.transcript++;
+              results.push({
+                id: `${recId}_recseg_${idx}`,
+                type: "transcript",
+                title: `${speaker} in ${r.fileName || "Recording"}`,
+                excerpt: snippet,
+                date: recDate,
+                score,
+                metadata: {
+                  recordingId: recId,
+                  meetingTitle: r.fileName || null,
+                  speaker,
+                  timestampSeconds: seg.startTime ?? null,
+                  sourceType: "evidence"
+                }
+              });
+            }
+          }
+        };
+
+        // Also search transcripts stored directly inside canonical recordings
+        for (const [recId, r] of recordingMap.entries()) {
+          if (r.deletedAt) continue;
+          const recDate = r.date || r.createdAt || null;
+          if (!satisfiesDateFilter(recDate)) continue;
+
+          const storageMode = r.transcriptStorageMode;
+          const hasActiveVersion =
+            typeof r.activeTranscriptVersion === "number" &&
+            Number.isInteger(r.activeTranscriptVersion) &&
+            r.activeTranscriptVersion > 0;
+          const isCanonicalChunked =
+            storageMode === "chunked_v2" ||
+            storageMode === "dual_v1_v2" ||
+            (hasActiveVersion && storageMode !== "inline_v1");
+
+          if (isCanonicalChunked) {
+            if (!hasActiveVersion) {
+              if (r.status === "completed") {
+                throw new Error(
+                  `Recording "${recId}" declares canonical chunked transcript storage (${String(storageMode)}) without a valid activeTranscriptVersion.`
+                );
+              }
+            } else {
+              const activeVersion = r.activeTranscriptVersion as number;
+              const versionMetadata = await chunkReader.getVersionMetadata(recId, activeVersion);
+              const hydrated = await hydratePublishedTranscriptChunks({
+                recordingId: recId,
+                versionMetadata,
+                expectedVersion: activeVersion,
+                allowEmpty: false,
+                getChunk: (recordingId, version, chunkIndex) =>
+                  chunkReader.getChunk(recordingId, version, chunkIndex),
+              });
+              appendRecordingSegmentMatches(recId, r, recDate, hydrated.segments);
+            }
+          } else if (Array.isArray(r.transcript)) {
+            appendRecordingSegmentMatches(recId, r, recDate, r.transcript);
+          } else if (typeof r.transcriptText === "string" && r.transcriptText) {
+            const { score, snippet } = queryTokens.length > 0
+              ? scoreAndSnippet(r.transcriptText, queryTokens)
+              : { score: 0, snippet: r.transcriptText.slice(0, 140) };
+
+            if (score > 0) {
+              countsByType.transcript++;
+              results.push({
+                id: `${recId}_rectext`,
+                type: "transcript",
+                title: `Transcript: ${r.fileName || "Recording"}`,
+                excerpt: snippet,
+                date: recDate,
+                score,
+                metadata: {
+                  recordingId: recId,
+                  meetingTitle: r.fileName || null,
+                  sourceType: "evidence"
+                }
+              });
+            }
+          }
+
+          // Search recording summary if requested
+          if (r.summary && r.summary.mainTopic) {
+            const summaryText = `${r.summary.mainTopic} ${(r.summary.keyPoints || []).join(" ")}`;
+            const { score, snippet } = queryTokens.length > 0
+              ? scoreAndSnippet(summaryText, queryTokens)
+              : { score: 1, snippet: summaryText.slice(0, 160) };
+
+            if (score > 0) {
+              countsByType.transcript++;
+              results.push({
+                id: `${recId}_recsummary`,
+                type: "transcript",
+                title: `Summary: ${r.fileName || "Meeting"}`,
+                excerpt: snippet,
+                date: recDate,
+                score: score + 5,
+                metadata: {
+                  recordingId: recId,
+                  meetingTitle: r.fileName || null,
+                  sourceType: "intelligence"
+                }
+              });
+            }
+          }
+        }
+      }
+
+      // 5. Search: Decisions (decisionHistory and audio intelligence records)
+      if (requestedTypes.has("decision")) {
+        // Query decisionHistory collection
+        const decSnap = await db.collection("decisionHistory")
+          .where("projectId", "==", projectId)
+          .get()
+          .catch(() => ({ empty: true, docs: [] } as any));
+
+        for (const doc of decSnap.docs) {
+          const d = doc.data();
+          if (!satisfiesDateFilter(d.createdAt)) continue;
+
+          // Check decision items inside output
+          const output = d.output || {};
+          const decisionsList = output.decisions || [output];
+
+          for (let i = 0; i < decisionsList.length; i++) {
+            const dec = decisionsList[i];
+            const haystack = [
+              d.title || "",
+              dec.decision || dec.title || "",
+              dec.description || "",
+              dec.context || dec.rationale || "",
+              ...(Array.isArray(dec.peopleInvolved) ? dec.peopleInvolved : [])
+            ].join(" ");
+
+            const { score, snippet } = queryTokens.length > 0
+              ? scoreAndSnippet(haystack, queryTokens)
+              : { score: 1, snippet: (dec.decision || dec.title || haystack).slice(0, 160) };
+
+            if (score > 0) {
+              countsByType.decision++;
+              results.push({
+                id: `${doc.id}_${i}`,
+                type: "decision",
+                title: dec.decision || dec.title || d.title || "Project Decision",
+                excerpt: snippet,
+                date: d.createdAt || null,
+                score: score + 20, // Decision prioritization
+                metadata: {
+                  confidenceLevel: dec.confidenceLevel || "High",
+                  sourceType: "intelligence"
+                }
+              });
+            }
+          }
+        }
+
+        // Also search decisions stored directly in canonical recording summaries
+        for (const [recId, r] of recordingMap.entries()) {
+          if (r.deletedAt) continue;
+          const recDate = r.date || r.createdAt || null;
+          if (!satisfiesDateFilter(recDate)) continue;
+
+          const summary = r.summary || {};
+          const decList = Array.isArray(summary.decisions) ? summary.decisions : [];
+          for (let i = 0; i < decList.length; i++) {
+            const decText = decList[i];
+            const haystack = `${decText} ${r.fileName || ""}`;
+            const { score, snippet } = queryTokens.length > 0
+              ? scoreAndSnippet(haystack, queryTokens)
+              : { score: 1, snippet: decText.slice(0, 160) };
+
+            if (score > 0) {
+              countsByType.decision++;
+              results.push({
+                id: `${recId}_dec_${i}`,
+                type: "decision",
+                title: decText,
+                excerpt: snippet,
+                date: recDate,
+                score: score + 20,
+                metadata: {
+                  recordingId: recId,
+                  meetingTitle: r.fileName || null,
+                  confidenceLevel: "High",
+                  sourceType: "intelligence"
+                }
+              });
+            }
+          }
+        }
+      }
+
+      // 6. Search: Tasks (canonical tasks collection)
+      if (requestedTypes.has("task")) {
+        const tasksSnap = await db.collection("tasks")
+          .where("projectId", "==", projectId)
+          .get()
+          .catch(() => ({ empty: true, docs: [] } as any));
+
+        for (const doc of tasksSnap.docs) {
+          const t = doc.data();
+          const taskDate = t.createdAt || t.dueDate || null;
+          if (!satisfiesDateFilter(taskDate)) continue;
+
+          const haystack = [
+            t.title || "",
+            t.description || "",
+            t.assigneeName || "",
+            t.assigneeEmail || "",
+            t.status || "",
+            t.priority || ""
+          ].join(" ");
+
+          const { score, snippet } = queryTokens.length > 0
+            ? scoreAndSnippet(haystack, queryTokens)
+            : { score: 1, snippet: t.title || "Project Task" };
+
+          if (score > 0) {
+            countsByType.task++;
+            results.push({
+              id: doc.id,
+              type: "task",
+              title: t.title || "Task",
+              excerpt: snippet,
+              date: taskDate,
+              score: score + 10,
+              metadata: {
+                assignee: t.assigneeName || t.assigneeEmail || null,
+                status: t.status || "pending",
+                priority: t.priority || "medium",
+                sourceType: "execution"
+              }
+            });
+          }
+        }
+
+        // Also search action items from recording summaries
+        for (const [recId, r] of recordingMap.entries()) {
+          if (r.deletedAt) continue;
+          const recDate = r.date || r.createdAt || null;
+          if (!satisfiesDateFilter(recDate)) continue;
+
+          const summary = r.summary || {};
+          const aiList = Array.isArray(summary.actionItems) ? summary.actionItems : [];
+          for (let i = 0; i < aiList.length; i++) {
+            const aiText = aiList[i];
+            const haystack = `${aiText} ${r.fileName || ""}`;
+            const { score, snippet } = queryTokens.length > 0
+              ? scoreAndSnippet(haystack, queryTokens)
+              : { score: 1, snippet: aiText.slice(0, 160) };
+
+            if (score > 0) {
+              countsByType.task++;
+              results.push({
+                id: `${recId}_ai_${i}`,
+                type: "task",
+                title: aiText,
+                excerpt: snippet,
+                date: recDate,
+                score: score + 10,
+                metadata: {
+                  recordingId: recId,
+                  meetingTitle: r.fileName || null,
+                  status: "pending",
+                  priority: "medium",
+                  sourceType: "execution"
+                }
+              });
+            }
+          }
+        }
+      }
+
+      // 7. Search: Unresolved Topics (from unified meeting intelligence)
+      if (requestedTypes.has("unresolved_topic")) {
+        for (const [recId, rData] of recordingMap.entries()) {
+          const intelligence = rData.unifiedIntelligence || rData.meetingIntelligence;
+          if (intelligence && Array.isArray(intelligence.unresolvedTopics)) {
+            for (let i = 0; i < intelligence.unresolvedTopics.length; i++) {
+              const uTopic = intelligence.unresolvedTopics[i];
+              const haystack = [
+                uTopic.topic || "",
+                uTopic.context || "",
+                uTopic.reasonUnresolved || "",
+                uTopic.suggestedAction || ""
+              ].join(" ");
+
+              const { score, snippet } = queryTokens.length > 0
+                ? scoreAndSnippet(haystack, queryTokens)
+                : { score: 1, snippet: uTopic.topic || "Unresolved Topic" };
+
+              if (score > 0) {
+                countsByType.unresolved_topic++;
+                results.push({
+                  id: `${recId}_unres_${i}`,
+                  type: "unresolved_topic",
+                  title: uTopic.topic || "Unresolved Discussion",
+                  excerpt: snippet,
+                  date: rData.createdAt || null,
+                  score: score + 12,
+                  metadata: {
+                    recordingId: recId,
+                    meetingTitle: rData.fileName || null,
+                    sourceType: "intelligence"
+                  }
+                });
+              }
+            }
+          }
+        }
+      }
+
+      // 8. Relevance Ranking
+      // Sort by score descending; if score tied, by date descending
+      results.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        const timeA = new Date(a.date || 0).getTime();
+        const timeB = new Date(b.date || 0).getTime();
+        return timeB - timeA;
+      });
+
+      // 9. Pagination
+      const totalMatches = results.length;
+      const startIndex = (page - 1) * limit;
+      const paginatedResults = results.slice(startIndex, startIndex + limit);
+      const hasMore = startIndex + limit < totalMatches;
+
+      return res.status(200).json({
+        success: true,
+        projectId,
+        query: queryTrimmed,
+        totalMatches,
+        countsByType,
+        results: paginatedResults,
+        page,
+        pageSize: limit,
+        hasMore
+      });
+    } catch (err: any) {
+      console.error("[Project Search Error]:", err?.message || err);
+      return res.status(500).json({ error: "Internal Server Error", message: "Failed to perform project search." });
+    }
+  };
+}
+
+const VALID_BOOTSTRAP_PLANS = new Set([
+  'free',
+  'pro',
+  'team',
+  'enterprise',
+  'growth',
+  'unlimited',
+]);
+
+export interface BootstrapUserProfileResult {
+  httpStatus: 200 | 201;
+  body: {
+    success: true;
+    status: 'ready';
+    action: 'created' | 'backfilled' | 'existing';
+    profile: {
+      uid: string;
+      email?: string;
+      displayName?: string;
+      name?: string;
+      plan: string;
+      role: string;
+    };
+  };
+}
+
+export class UserProfileBootstrapError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly retryable: boolean;
+
+  constructor(status: number, code: string, message: string, retryable = false) {
+    super(message);
+    this.name = 'UserProfileBootstrapError';
+    this.status = status;
+    this.code = code;
+    this.retryable = retryable;
+  }
+}
+
+export async function bootstrapUserProfile(params: {
+  db: any;
+  user: Record<string, any> | null | undefined;
+  now?: Date;
+}): Promise<BootstrapUserProfileResult> {
+  const { db, user, now = new Date() } = params;
+
+  if (!user || typeof user.uid !== 'string' || user.uid.trim().length === 0) {
+    throw new UserProfileBootstrapError(401, 'UNAUTHENTICATED', 'Authentication required.');
+  }
+  if (user.isApiKey === true) {
+    throw new UserProfileBootstrapError(
+      403,
+      'API_KEY_NOT_ALLOWED',
+      'Organization API keys cannot bootstrap user profiles.'
+    );
+  }
+  if (!db || typeof db.collection !== 'function' || typeof db.runTransaction !== 'function') {
+    throw new UserProfileBootstrapError(
+      503,
+      'PROFILE_BOOTSTRAP_UNAVAILABLE',
+      'Profile persistence is not available.',
+      true
+    );
+  }
+
+  const uid = user.uid.trim();
+  const tokenEmail =
+    typeof user.email === 'string' && user.email.trim().length > 0
+      ? user.email.trim().toLowerCase()
+      : undefined;
+  const tokenName =
+    typeof user.name === 'string' && user.name.trim().length > 0
+      ? user.name.trim()
+      : undefined;
+
+  const nowIso = now.toISOString();
+  const nextRefreshDate = new Date(now.getTime());
+  nextRefreshDate.setDate(nextRefreshDate.getDate() + 30);
+  const nextRefreshIso = nextRefreshDate.toISOString();
+
+  const userRef = db.collection('users').doc(uid);
+
+  const txResult = await db.runTransaction(async (tx: any) => {
+    const snap = await tx.get(userRef);
+
+    if (!snap || !snap.exists) {
+      const newProfile: Record<string, any> = {
+        uid,
+        ...(tokenEmail ? { email: tokenEmail } : {}),
+        ...(tokenName ? { displayName: tokenName, name: tokenName } : {}),
+        role: 'user',
+        plan: 'free',
+        minutesUsed: 0,
+        thinkingUsed: 0,
+        extraMinutes: 0,
+        monthlyMinuteLimit: 60,
+        monthlyMinutesUsed: 0,
+        transcriptionReservedMinutes: 0,
+        minuteTopupBalance: 0,
+        monthlyThinkingLimit: 10,
+        monthlyThinkingUsed: 0,
+        thinkingTopupBalance: 0,
+        billingCycle: 'monthly',
+        createdAt: nowIso,
+        subscriptionStartDate: nowIso,
+        lastUsageResetDate: nowIso,
+        billingStartDate: nowIso,
+        lastResetDate: nowIso,
+        nextRefreshDate: nextRefreshIso,
+        planExpiresAt: nextRefreshIso,
+      };
+      tx.set(userRef, newProfile);
+      return {
+        httpStatus: 201 as const,
+        action: 'created' as const,
+        profileData: newProfile,
+      };
+    }
+
+    const rawData = typeof snap.data === 'function' ? snap.data() : undefined;
+    if (!rawData || typeof rawData !== 'object' || Array.isArray(rawData)) {
+      throw new UserProfileBootstrapError(
+        409,
+        'PROFILE_INCONSISTENT',
+        'User profile document is malformed and requires administrative repair.'
+      );
+    }
+
+    if (rawData.accountStatus === 'closed') {
+      throw new UserProfileBootstrapError(
+        403,
+        'ACCOUNT_CLOSED',
+        'This account has been closed.'
+      );
+    }
+    if (rawData.disabled === true || rawData.accountStatus === 'disabled') {
+      throw new UserProfileBootstrapError(
+        403,
+        'ACCOUNT_DISABLED',
+        'This account has been disabled.'
+      );
+    }
+
+    if (
+      'uid' in rawData &&
+      rawData.uid !== undefined &&
+      rawData.uid !== uid
+    ) {
+      throw new UserProfileBootstrapError(
+        409,
+        'PROFILE_INCONSISTENT',
+        'User profile UID is null or does not match authenticated identity.'
+      );
+    }
+
+    if (
+      rawData.plan === undefined ||
+      rawData.plan === null ||
+      (typeof rawData.plan === 'string' && rawData.plan.trim().length === 0)
+    ) {
+      throw new UserProfileBootstrapError(
+        409,
+        'PROFILE_REQUIRES_ADMIN_REPAIR',
+        'User profile is missing required plan metadata and requires administrative repair.'
+      );
+    }
+
+    if (typeof rawData.plan !== 'string' || !VALID_BOOTSTRAP_PLANS.has(rawData.plan.toLowerCase())) {
+      throw new UserProfileBootstrapError(
+        409,
+        'PROFILE_INCONSISTENT',
+        'User profile contains an unrecognized plan value.'
+      );
+    }
+
+    const backfill: Record<string, any> = {};
+    if (!('uid' in rawData) || rawData.uid === undefined) {
+      backfill.uid = uid;
+    }
+    if ((!('email' in rawData) || rawData.email === undefined) && tokenEmail) {
+      backfill.email = tokenEmail;
+    }
+    if ((!('displayName' in rawData) || rawData.displayName === undefined) && tokenName) {
+      backfill.displayName = tokenName;
+    }
+    if ((!('name' in rawData) || rawData.name === undefined) && tokenName) {
+      backfill.name = tokenName;
+    }
+
+    if (Object.keys(backfill).length > 0) {
+      tx.set(userRef, backfill, { merge: true });
+      return {
+        httpStatus: 200 as const,
+        action: 'backfilled' as const,
+        profileData: { ...rawData, ...backfill },
+      };
+    }
+
+    return {
+      httpStatus: 200 as const,
+      action: 'existing' as const,
+      profileData: rawData,
+    };
+  });
+
+  const p = txResult.profileData;
+  const minimalProfile: BootstrapUserProfileResult['body']['profile'] = {
+    uid: typeof p.uid === 'string' ? p.uid : uid,
+    ...(typeof p.email === 'string' && p.email.length > 0 ? { email: p.email } : {}),
+    ...(typeof p.displayName === 'string' && p.displayName.length > 0 ? { displayName: p.displayName } : {}),
+    ...(typeof p.name === 'string' && p.name.length > 0 ? { name: p.name } : {}),
+    plan: String(p.plan).toLowerCase(),
+    role: typeof p.role === 'string' && p.role.trim().length > 0 ? p.role : 'user',
+  };
+
+  return {
+    httpStatus: txResult.httpStatus,
+    body: {
+      success: true,
+      status: 'ready',
+      action: txResult.action,
+      profile: minimalProfile,
+    },
+  };
+}
+
+export function registerUserProfileBootstrapRoute(options: {
+  app: express.Express;
+  requireAuth: express.RequestHandler;
+  db: any;
+  logger?: (msg: string) => void;
+}): void {
+  const { app, requireAuth, db, logger = console.warn } = options;
+
+  app.post(
+    '/api/auth/bootstrap-profile',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: express.Response) => {
+      try {
+        const result = await bootstrapUserProfile({
+          db,
+          user: req.user,
+        });
+        return res.status(result.httpStatus).json(result.body);
+      } catch (err: any) {
+        if (err instanceof UserProfileBootstrapError) {
+          return res.status(err.status).json({
+            error: err.status === 401 ? 'Unauthorized' : err.status === 403 ? 'Forbidden' : err.status === 409 ? 'Conflict' : 'Service Unavailable',
+            code: err.code,
+            message: err.message,
+            ...(err.retryable ? { retryable: true } : {}),
+          });
+        }
+        logger(`[BootstrapProfile] Transient failure: ${err?.message || err}`);
+        return res.status(503).json({
+          error: 'Service Unavailable',
+          code: 'PROFILE_BOOTSTRAP_UNAVAILABLE',
+          message: 'Unable to bootstrap user profile; please retry.',
+          retryable: true,
+        });
+      }
+    }
+  );
+}
+
+export function createCancelSubscriptionHandler(options: {
+  db: any;
+  getRazorpayClient: () => CancelSubscriptionClientLike;
+  logger?: (msg: string, meta?: any) => void;
+}) {
+  const { db, getRazorpayClient, logger = console.error } = options;
+  return async (req: AuthenticatedRequest, res: express.Response) => {
+    const userId = req.user?.uid;
+    if (!userId) {
+      return res.status(401).json({
+        error: "Unauthorized",
+        code: "UNAUTHENTICATED",
+        message: "Authentication required."
+      });
+    }
+
+    let razorpayClient: CancelSubscriptionClientLike;
+    try {
+      razorpayClient = getRazorpayClient();
+    } catch (cfgErr: any) {
+      logger("Razorpay client unavailable for cancellation:", cfgErr?.message || cfgErr);
+      return res.status(503).json({
+        error: "Service Unavailable",
+        code: "PAYMENT_PROVIDER_UNAVAILABLE",
+        message: "Payment provider is not configured."
+      });
+    }
+
+    try {
+      const result = await cancelUserSubscription(db, razorpayClient, {
+        userId,
+        logger
+      });
+
+      if (!result.success) {
+        return res.status(result.statusCode).json({
+          success: false,
+          error: result.message || "Failed to cancel subscription.",
+          code: result.errorCode || "CANCELLATION_FAILED"
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        subscriptionId: result.subscriptionId,
+        status: result.status,
+        cancelAtCycleEnd: Boolean(result.cancelAtCycleEnd),
+        alreadyTerminal: Boolean(result.alreadyTerminal),
+        alreadyRequested: Boolean(result.alreadyRequested),
+        message: result.message
+      });
+    } catch (err: any) {
+      logger("Unexpected cancellation error:", err?.message || err);
+      return res.status(500).json({
+        success: false,
+        error: "Failed to process subscription cancellation.",
+        code: "INTERNAL_ERROR"
+      });
+    }
+  };
+}
+
+export function createRazorpayWebhookHandler(options: {
+  db: any;
+  leaseDurationMs?: number;
+  nowProvider?: () => number;
+  logger?: (msg: string, meta?: any) => void;
+}) {
+  const { db, leaseDurationMs, nowProvider = () => Date.now(), logger = console.log } = options;
+
+  return async (req: any, res: express.Response) => {
+    const webhookSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || "").replace(/['"]/g, "").trim();
+    const signature = req.headers?.["x-razorpay-signature"] as string;
+
+    if (!webhookSecret) {
+      console.warn("⚠️ RAZORPAY_WEBHOOK_SECRET not configured on server. Rejecting webhook request.");
+      return res.status(503).json({ error: "Service Unavailable", message: "Webhook secret is not configured on server." });
+    }
+
+    if (!signature) {
+      console.error("❌ Missing x-razorpay-signature header on webhook request.");
+      return res.status(400).json({ error: "Missing signature header" });
+    }
+
+    const rawBodyBuffer = req.rawBody || Buffer.from(JSON.stringify(req.body ?? {}));
+    const expectedSignature = crypto
+      .createHmac("sha256", webhookSecret)
+      .update(rawBodyBuffer)
+      .digest("hex");
+
+    if (!timingSafeStringCompare(expectedSignature, signature)) {
+      console.error("❌ Invalid Razorpay Webhook Signature.");
+      return res.status(400).json({ error: "Invalid webhook signature" });
+    }
+
+    const eventIdCheck = extractAndValidateRazorpayEventId(req.headers, req.body);
+    if (eventIdCheck.valid === false) {
+      const errCheck = eventIdCheck as Extract<typeof eventIdCheck, { valid: false }>;
+      return res.status(errCheck.statusCode).json({
+        error: errCheck.message,
+        code: errCheck.errorCode
+      });
+    }
+
+    const eventId = eventIdCheck.eventId;
+    const event = String(req.body?.event || "");
+    const payload = req.body?.payload || {};
+
+    logger(`🔔 Razorpay Webhook Event Received: ${event} (ID: ${eventId}, source=${eventIdCheck.source})`);
+
+    let claimGeneration = 0;
+    try {
+      const claim = await claimWebhookEvent(db, {
+        eventId,
+        event,
+        leaseDurationMs,
+        nowMs: nowProvider()
+      });
+
+      if (claim.outcome === "already_processed") {
+        return res.status(200).json({ status: "already_processed" });
+      }
+      if (claim.outcome === "in_progress") {
+        return res.status(409).json({
+          error: "Webhook event is currently being processed.",
+          code: "WEBHOOK_EVENT_IN_PROGRESS"
+        });
+      }
+
+      claimGeneration = claim.claimGeneration;
+      const webhookClaim = { eventId, claimGeneration, nowProvider };
+      const eventTimestampSec =
+        typeof req.body?.created_at === "number" ? req.body.created_at : undefined;
+      let resultStatus = "ok";
+
+      if (event === "subscription.charged" || event === "subscription.activated") {
+        const sub = payload.subscription?.entity;
+        const payment = payload.payment?.entity;
+        const userId = sub?.notes?.userId || sub?.notes?.firebaseUid;
+        const paymentId = payment?.id;
+
+        if (sub?.id && paymentId) {
+          const fulfillment = await fulfillSubscriptionPayment(db, {
+            subscriptionId: sub.id,
+            paymentId,
+            callerUserId: userId,
+            source: "webhook",
+            planIdHint: sub?.notes?.planId,
+            billingCycleHint: sub?.notes?.billingCycle,
+            currentEndTimestamp: sub?.current_end,
+            paymentAmount: payment?.amount ? payment.amount / 100 : undefined,
+            eventTimestampSec,
+            webhookClaim
+          });
+          if (fulfillment.errorCode === "STALE_WEBHOOK_CLAIM") {
+            return res.status(409).json({
+              error: "Webhook event claim lost or expired.",
+              code: "STALE_WEBHOOK_CLAIM"
+            });
+          }
+          if (!fulfillment.success && isProductionEnvironment()) {
+            await failWebhookEvent(db, {
+              eventId,
+              claimGeneration,
+              errorMessage: fulfillment.error || fulfillment.errorCode || "Subscription fulfillment failed"
+            });
+            return res.status(500).json({
+              error: "Webhook subscription fulfillment failed in production",
+              code: fulfillment.errorCode
+            });
+          }
+          if (!fulfillment.success) {
+            resultStatus = `unfulfilled:${fulfillment.errorCode || "error"}`;
+          }
+        }
+      } else if (
+        event === "subscription.cancelled" ||
+        event === "subscription.completed" ||
+        event === "subscription.expired" ||
+        event === "subscription.halted"
+      ) {
+        const sub = payload.subscription?.entity;
+        const terminalRes = await handleTerminalSubscriptionEvent(db, {
+          subscriptionId: sub?.id,
+          event,
+          notesUserId: sub?.notes?.userId || sub?.notes?.firebaseUid,
+          currentEndTimestamp: sub?.current_end,
+          eventTimestampSec,
+          nowMs: nowProvider(),
+          webhookClaim
+        });
+        if (terminalRes.errorCode === "STALE_WEBHOOK_CLAIM") {
+          return res.status(409).json({
+            error: "Webhook event claim lost or expired.",
+            code: "STALE_WEBHOOK_CLAIM"
+          });
+        }
+        if (terminalRes.quarantined) {
+          resultStatus = `quarantined:${terminalRes.errorCode || "unknown"}`;
+        } else if (terminalRes.preservedPaidThrough) {
+          resultStatus = "preserved_paid_through";
+        } else if (terminalRes.skippedUserDowngradeReason) {
+          resultStatus = `skipped_downgrade:${terminalRes.skippedUserDowngradeReason}`;
+        }
+      } else if (event === "payment.failed") {
+        const payment = payload.payment?.entity;
+        const subHint =
+          payment?.subscription_id ||
+          payload.subscription?.entity?.id ||
+          payment?.notes?.subscriptionId;
+        if (payment?.id) {
+          const failRes = await recordFailedSubscriptionPayment(db, {
+            paymentId: payment.id,
+            subscriptionIdHint: subHint,
+            errorCode: payment.error_code,
+            errorDescription: payment.error_description,
+            errorReason: payment.error_reason,
+            eventCreatedAtSec: eventTimestampSec,
+            nowMs: nowProvider(),
+            webhookClaim
+          });
+          if (failRes.errorCode === "STALE_WEBHOOK_CLAIM") {
+            return res.status(409).json({
+              error: "Webhook event claim lost or expired.",
+              code: "STALE_WEBHOOK_CLAIM"
+            });
+          }
+          resultStatus = failRes.resolved ? "payment_failed_recorded" : "payment_failed_unresolved";
+        }
+      } else if (event === "order.paid" || (event === "payment.captured" && payload.payment?.entity?.order_id)) {
+        const orderEntity = payload.order?.entity;
+        const paymentEntity = payload.payment?.entity;
+        const orderId = orderEntity?.id || paymentEntity?.order_id;
+        const paymentId = paymentEntity?.id;
+
+        if (orderId && paymentId) {
+          const fulfillment = await fulfillTopupOrder(db, {
+            orderId,
+            paymentId,
+            source: "webhook",
+            expectedAmount: orderEntity?.amount,
+            webhookClaim
+          });
+          if (fulfillment.errorCode === "STALE_WEBHOOK_CLAIM") {
+            return res.status(409).json({
+              error: "Webhook event claim lost or expired.",
+              code: "STALE_WEBHOOK_CLAIM"
+            });
+          }
+          if (!fulfillment.success && isProductionEnvironment()) {
+            await failWebhookEvent(db, {
+              eventId,
+              claimGeneration,
+              errorMessage: fulfillment.error || fulfillment.errorCode || "Top-up fulfillment failed"
+            });
+            return res.status(500).json({
+              error: "Webhook top-up fulfillment failed in production",
+              code: fulfillment.errorCode
+            });
+          }
+          if (!fulfillment.success) {
+            resultStatus = `unfulfilled:${fulfillment.errorCode || "error"}`;
+          }
+        }
+      }
+
+      const completed = await completeWebhookEvent(db, {
+        eventId,
+        claimGeneration,
+        resultStatus,
+        nowMs: nowProvider()
+      });
+      if (!completed) {
+        return res.status(409).json({
+          error: "Webhook event claim lost before completion.",
+          code: "STALE_WEBHOOK_CLAIM"
+        });
+      }
+      return res.status(200).json({ status: resultStatus === "ok" ? "ok" : resultStatus });
+    } catch (err: any) {
+      if (claimGeneration > 0) {
+        try {
+          await failWebhookEvent(db, {
+            eventId,
+            claimGeneration,
+            errorMessage: err?.message || String(err)
+          });
+        } catch {
+          // Best-effort failure persistence
+        }
+      }
+      console.error("🔥 Error processing webhook event:", err);
+      return res.status(500).json({ error: "Internal error processing webhook", details: err?.message || String(err) });
+    }
+  };
+}

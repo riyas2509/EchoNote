@@ -1,14 +1,15 @@
 
 import React, { useState } from 'react';
-import { Brain, Sparkles, Copy, RotateCcw, FileText, Lightbulb, AlertTriangle, HelpCircle, CheckCircle, ArrowRight, ChevronDown, Lock } from 'lucide-react';
+import { Brain, Sparkles, Copy, RotateCcw, FileText, Lightbulb, AlertTriangle, HelpCircle, CheckCircle, ArrowRight, ChevronDown, Lock, FolderKanban } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { AudioToTextRecord, AuthStatus, UserProfile, DecisionIntelligenceResult, ProductEventName } from '../types';
+import { AudioToTextRecord, AuthStatus, UserProfile, DecisionIntelligenceResult, ProductEventName, Project } from '../types';
 import { analyzeDecisionIntelligence } from '../services/geminiService';
-import { db, collection, addDoc, serverTimestamp, OperationType, handleFirestoreError, doc, updateDoc, increment } from '../firebase';
+import { saveProjectDecision } from '../lib/apiClient';
 import { PLAN_FEATURES } from '../config/planConfig';
 import UnresolvedTopicsDetector from './UnresolvedTopicsDetector';
 import { logAction } from '../services/auditService';
 import { trackProductEvent, trackDecisionSaved } from '../services/productAnalyticsService';
+import { resolveSpeakerDisplayName } from '../lib/speakerMapping';
 
 interface DecisionIntelligenceProps {
   audioHistory: AudioToTextRecord[];
@@ -21,6 +22,8 @@ interface DecisionIntelligenceProps {
   onLogActivity?: (projectId: string, actionType: any, description: string) => Promise<void>;
   orgId?: string;
   orgName?: string;
+  projects?: Project[];
+  projectId?: string;
 }
 
 const DecisionIntelligence: React.FC<DecisionIntelligenceProps> = ({
@@ -33,13 +36,17 @@ const DecisionIntelligence: React.FC<DecisionIntelligenceProps> = ({
   incrementThinkingUsage,
   onLogActivity,
   orgId,
-  orgName
+  orgName,
+  projects,
+  projectId
 }) => {
   const [inputType, setInputType] = useState<'transcript' | 'summary'>(initialInput?.type || 'transcript');
   const [inputText, setInputText] = useState(initialInput?.text || '');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [result, setResult] = useState<DecisionIntelligenceResult | null>(null);
   const [showTranscriptPicker, setShowTranscriptPicker] = useState(false);
+  const [selectedRecordId, setSelectedRecordId] = useState<string | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<string>(projectId || (projects && projects[0]?.id) || '');
 
   const handleAnalyze = async () => {
     if (!inputText.trim() || !userProfile) return;
@@ -96,34 +103,52 @@ const DecisionIntelligence: React.FC<DecisionIntelligenceProps> = ({
         source: inputType
       });
 
-      // Save to Decision History
+      // Save to Decision History via authenticated server route
       const title = inputText.split(/\s+/).slice(0, 10).join(' ') + (inputText.split(/\s+/).length > 10 ? '...' : '');
-      
-      let decisionProjectId = '';
-      let decisionProjectName = '';
-      const matchingRecord = audioHistory.find(r => r.transcript === inputText || r.unifiedIntelligence?.summary === inputText);
-      if (matchingRecord) {
-        decisionProjectId = matchingRecord.projectId || '';
-        decisionProjectName = matchingRecord.group || '';
+
+      let decisionProjectId = selectedProjectId || projectId || '';
+      let effectiveRecordingId = selectedRecordId;
+
+      if (!decisionProjectId) {
+        const matchingRecord = audioHistory.find(r => 
+          r.id === selectedRecordId || 
+          (r.fileName && inputText.includes(r.fileName)) ||
+          (r.transcriptText && r.transcriptText === inputText)
+        );
+        if (matchingRecord) {
+          decisionProjectId = matchingRecord.projectId || (Array.isArray(matchingRecord.projectIds) && matchingRecord.projectIds[0]) || '';
+          effectiveRecordingId = matchingRecord.id;
+        }
+      }
+
+      if (!decisionProjectId && projects && projects.length > 0) {
+        decisionProjectId = projects[0].id;
+      }
+
+      if (!decisionProjectId) {
+        addNotification({
+          title: 'Project Required',
+          message: 'Please associate this decision analysis with a project to persist it.',
+          type: 'warning'
+        });
+        return;
       }
 
       try {
-        // Atomic update of usage count and save history
-        const docRef = await addDoc(collection(db, 'decisionHistory'), {
-          userId: userProfile.uid,
+        const saveRes = await saveProjectDecision(decisionProjectId, {
           title,
           inputType,
           inputText,
           output: data,
-          projectId: decisionProjectId,
-          projectName: decisionProjectName,
-          createdAt: serverTimestamp()
+          recordingId: effectiveRecordingId || undefined
         });
+
+        const savedDecisionId = saveRes.decision?.id || 'unknown';
 
         trackDecisionSaved({
           userId: userProfile.uid,
           organizationId: orgId,
-          entityId: docRef.id,
+          entityId: savedDecisionId,
           source: inputType,
           decisionCount: data.keyDecisions?.length || 1
         });
@@ -131,9 +156,9 @@ const DecisionIntelligence: React.FC<DecisionIntelligenceProps> = ({
         if (onLogActivity) {
           const uName = userProfile.displayName || userProfile.email.split('@')[0] || 'Someone';
           await onLogActivity(
-            decisionProjectId || 'general',
+            decisionProjectId,
             'generate_decision',
-            `${uName} generated Decision Intelligence for "${title}"`
+            `${uName} recorded Decision Intelligence for "${title}"`
           );
         }
 
@@ -141,20 +166,27 @@ const DecisionIntelligence: React.FC<DecisionIntelligenceProps> = ({
           await logAction(orgId, {
             action: 'Decision Intelligence Generated',
             actor: userProfile?.email || 'Someone',
-            project: decisionProjectName || 'Global',
+            project: saveRes.decision?.projectName || 'Project',
             details: `Generated strategic analysis/decision for "${title}" using type "${inputType}".`,
             organizationName: orgName
           });
         }
-      } catch (saveError) {
-        handleFirestoreError(saveError, OperationType.WRITE, 'decisionHistory/users');
-      }
 
-      addNotification({
-        title: 'Analysis Complete',
-        message: 'Decision Intelligence has processed your thinking and saved to history.',
-        type: 'success'
-      });
+        addNotification({
+          title: 'Analysis Complete',
+          message: saveRes.isDuplicateReused
+            ? 'Decision Intelligence processed; existing decision record reused.'
+            : 'Decision Intelligence has processed your thinking and saved to history.',
+          type: 'success'
+        });
+      } catch (saveError: any) {
+        console.error('Failed to persist decision to project:', saveError);
+        addNotification({
+          title: 'Save Failed',
+          message: saveError?.message || 'Failed to persist decision to project. The analysis is displayed below.',
+          type: 'error'
+        });
+      }
     } catch (error) {
       console.error('Analysis failed:', error);
       addNotification({
@@ -176,8 +208,16 @@ const DecisionIntelligence: React.FC<DecisionIntelligenceProps> = ({
     });
   };
 
-  const handleUseTranscript = (transcript: string) => {
-    setInputText(transcript);
+  const handleUseTranscript = (record: AudioToTextRecord) => {
+    setSelectedRecordId(record.id);
+    const transcriptText = Array.isArray(record.transcript)
+      ? record.transcript.map(s => `${resolveSpeakerDisplayName(record.speakerMap, s.speaker)}: ${s.text}`).join('\n')
+      : (record.transcriptText || '');
+    setInputText(transcriptText);
+    const targetProj = record.projectId || (Array.isArray(record.projectIds) && record.projectIds[0]) || '';
+    if (targetProj) {
+      setSelectedProjectId(targetProj);
+    }
     setShowTranscriptPicker(false);
   };
 
@@ -199,8 +239,8 @@ const DecisionIntelligence: React.FC<DecisionIntelligenceProps> = ({
       {/* Input Section */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
         <div className="p-6 space-y-6">
-          {/* Toggle */}
-          <div className="flex items-center justify-between">
+          {/* Toggle and Project Selector */}
+          <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex bg-slate-100 p-1 rounded-xl">
               <button
                 onClick={() => setInputType('transcript')}
@@ -224,48 +264,66 @@ const DecisionIntelligence: React.FC<DecisionIntelligenceProps> = ({
               </button>
             </div>
 
-            {inputType === 'transcript' && (
-              <div className="relative">
-                <button
-                  onClick={() => setShowTranscriptPicker(!showTranscriptPicker)}
-                  className="flex items-center space-x-2 text-brand-primary text-sm font-bold hover:underline"
-                >
-                  <FileText size={16} />
-                  <span>Use from Transcript</span>
-                  <ChevronDown size={14} className={`transition-transform ${showTranscriptPicker ? 'rotate-180' : ''}`} />
-                </button>
-                
-                <AnimatePresence>
-                  {showTranscriptPicker && (
-                    <motion.div
-                      initial={{ opacity: 0, y: 10 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={{ opacity: 0, y: 10 }}
-                      className="absolute right-0 mt-2 w-72 bg-white border border-slate-200 rounded-xl shadow-xl z-50 overflow-hidden"
-                    >
-                      <div className="p-2 space-y-1 max-h-60 overflow-y-auto custom-scrollbar">
-                        {audioHistory.length === 0 ? (
-                          <p className="text-slate-400 text-xs italic text-center py-4">No transcripts found.</p>
-                        ) : (
-                          audioHistory.filter(h => !h.deletedAt).map(record => (
-                            <button
-                              key={record.id}
-                              onClick={() => handleUseTranscript(record.transcript.map(s => `${record.speakerMap[s.speaker] || s.speaker}: ${s.text}`).join('\n'))}
-                              className="w-full text-left p-3 rounded-lg hover:bg-slate-50 transition-all group"
-                            >
-                              <div className="flex flex-col">
-                                <span className="text-xs font-bold text-slate-700 group-hover:text-brand-primary truncate">{record.fileName}</span>
-                                <span className="text-[9px] text-slate-400 uppercase font-bold tracking-widest">{new Date(record.date).toLocaleDateString()}</span>
-                              </div>
-                            </button>
-                          ))
-                        )}
-                      </div>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
-              </div>
-            )}
+            <div className="flex items-center space-x-3">
+              {projects && projects.length > 0 && (
+                <div className="flex items-center space-x-2">
+                  <FolderKanban size={16} className="text-slate-400" />
+                  <span className="text-xs font-bold text-slate-500">Project:</span>
+                  <select
+                    value={selectedProjectId || (projects[0]?.id || '')}
+                    onChange={(e) => setSelectedProjectId(e.target.value)}
+                    className="text-xs font-semibold bg-slate-100 border border-slate-200 rounded-lg px-2.5 py-1.5 text-slate-700 focus:outline-none focus:ring-1 focus:ring-brand-primary cursor-pointer"
+                  >
+                    {projects.map(p => (
+                      <option key={p.id} value={p.id}>{p.name}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {inputType === 'transcript' && (
+                <div className="relative">
+                  <button
+                    onClick={() => setShowTranscriptPicker(!showTranscriptPicker)}
+                    className="flex items-center space-x-2 text-brand-primary text-sm font-bold hover:underline"
+                  >
+                    <FileText size={16} />
+                    <span>Use from Transcript</span>
+                    <ChevronDown size={14} className={`transition-transform ${showTranscriptPicker ? 'rotate-180' : ''}`} />
+                  </button>
+                  
+                  <AnimatePresence>
+                    {showTranscriptPicker && (
+                      <motion.div
+                        initial={{ opacity: 0, y: 10 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: 10 }}
+                        className="absolute right-0 mt-2 w-72 bg-white border border-slate-200 rounded-xl shadow-xl z-50 overflow-hidden"
+                      >
+                        <div className="p-2 space-y-1 max-h-60 overflow-y-auto custom-scrollbar">
+                          {audioHistory.length === 0 ? (
+                            <p className="text-slate-400 text-xs italic text-center py-4">No transcripts found.</p>
+                          ) : (
+                            audioHistory.filter(h => !h.deletedAt).map(record => (
+                              <button
+                                key={record.id}
+                                onClick={() => handleUseTranscript(record)}
+                                className="w-full text-left p-3 rounded-lg hover:bg-slate-50 transition-all group"
+                              >
+                                <div className="flex flex-col">
+                                  <span className="text-xs font-bold text-slate-700 group-hover:text-brand-primary truncate">{record.fileName}</span>
+                                  <span className="text-[9px] text-slate-400 uppercase font-bold tracking-widest">{new Date(record.date).toLocaleDateString()}</span>
+                                </div>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Textarea */}

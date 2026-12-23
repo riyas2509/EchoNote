@@ -108,14 +108,30 @@ FROM node:22-bookworm-slim AS runner
 
 WORKDIR /app
 
-# Ensure curl is available for local container healthchecks (Cloud Run uses native HTTP probes)
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+# Ensure curl is available for local container healthchecks (Cloud Run uses native HTTP probes),
+# install system ffmpeg/ffprobe for deterministic media processing,
+# and install Chromium + Noto fonts for multilingual server-side PDF rendering
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    ca-certificates \
+    ffmpeg \
+    chromium \
+    fontconfig \
+    fonts-noto-core \
+    fonts-noto-cjk \
+    fonts-noto-ui-core \
+    && fc-cache -f \
     && rm -rf /var/lib/apt/lists/*
 
 ENV NODE_ENV=production
 ENV PORT=3000
+ENV FFMPEG_PATH=/usr/bin/ffmpeg
+ENV FFPROBE_PATH=/usr/bin/ffprobe
+ENV FFMPEG_BIN=/usr/bin/ffmpeg
+ENV CHROMIUM_PATH=/usr/bin/chromium
+ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
 
-# Install production dependencies only (including ffmpeg-static and firebase-admin)
+# Install production dependencies only (ffmpeg-static skips GitHub download via FFMPEG_BIN)
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
