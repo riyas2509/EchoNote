@@ -2,7 +2,11 @@ name: EchoNote Container Build and Runtime Validation
 
 on:
   push:
-    branches: [main, master]
+    branches:
+      - main
+      - master
+      - 'integration/**'
+      - 'audit/**'
   pull_request:
     branches: [main, master]
   workflow_dispatch:
@@ -24,23 +28,25 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: 'npm'
 
-      - name: Install Dependencies
-        run: npm ci
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install Dependencies from Committed Bun Lockfile
+        run: bun install --frozen-lockfile
 
       - name: TypeScript Type Checking
-        run: npx tsc --noEmit
+        run: bunx tsc --noEmit
 
       - name: Application Production Build
-        run: npm run build
+        run: bun run build
 
       - name: Run Focused Container Architecture & Startup Audit Tests
         run: |
-          npx tsx tests/test_ah192_container_validation.ts
-          npx tsx tests/test_ah193_container_ci_readiness.ts
-          npx tsx tests/test_dockerfile_and_tag_safety.ts
-          npx tsx tests/test_audio_utils_executable_resolution.ts
+          bunx tsx tests/test_ah192_container_validation.ts
+          bunx tsx tests/test_ah193_container_ci_readiness.ts
+          bunx tsx tests/test_dockerfile_and_tag_safety.ts
+          bunx tsx tests/test_audio_utils_executable_resolution.ts
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
