@@ -184,6 +184,10 @@ export const TEST_SUITES: TestSuiteDefinition[] = [
     name: 'Personal Paid-to-Free Downgrade Cycle-End Preservation',
     filePath: 'tests/test_personal_downgrade_cycle_end.ts',
   },
+  {
+    name: 'Organization Audit Client Action Allowlist',
+    filePath: 'tests/test_org_audit_action_allowlist.ts',
+  },
   // ========================================================================
   // Workstream 4: WS3-to-UI Closure & API Consolidation
   // ========================================================================
