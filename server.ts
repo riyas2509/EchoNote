@@ -9066,7 +9066,7 @@ If you did not expect this invitation, you can safely ignore this email.
     }
   });
 
-  // Downgrade Plan - Protected with requireAuth (Immediate paid-to-free downgrade only)
+  // Downgrade Plan - Protected with requireAuth (cycle-end paid-to-free cancellation only)
   app.post("/api/downgrade-plan", requireAuth, createDowngradePlanHandler({ db, getRazorpayClient }));
 
   // API Routes
