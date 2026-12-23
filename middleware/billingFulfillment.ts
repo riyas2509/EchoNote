@@ -772,11 +772,11 @@ export async function fulfillSubscriptionPayment(
 
     // Monotonic event ordering: compare incoming payment timestamp against every prior
     // payment and lifecycle marker (lastPaymentEventTimestampMs, paidThroughCancellationEventTimestampMs,
-    // terminalEventTimestampMs). Runs AFTER Check 1 (payment-ledger idempotency) so legitimate
+    // terminalEventTimestampMs, haltedEventTimestampMs). Runs AFTER Check 1 (payment-ledger idempotency) so legitimate
     // duplicate deliveries of an already-processed paymentId still return idempotent success.
     // Equal-timestamp policy: fail-closed (eventTsMs <= latestPriorMarkerMs is rejected).
     const currentSubStatus = String(subData.status || "").toLowerCase();
-    const isTerminalSub = ["cancelled", "completed", "expired", "halted"].includes(currentSubStatus);
+    const isTerminalSub = ["cancelled", "completed", "expired"].includes(currentSubStatus);
     const eventTsMs =
       typeof eventTimestampSec === "number" && Number.isFinite(eventTimestampSec) && eventTimestampSec > 0
         ? eventTimestampSec * 1000
@@ -802,8 +802,10 @@ export async function fulfillSubscriptionPayment(
       typeof subData.paidThroughCancellationEventTimestampMs === "number"
         ? subData.paidThroughCancellationEventTimestampMs
         : undefined;
+    const haltedEventTsMs =
+      typeof subData.haltedEventTimestampMs === "number" ? subData.haltedEventTimestampMs : undefined;
 
-    const priorMarkers = [lastPayTsMs, terminalTsMs, paidThroughCancelTsMs].filter(
+    const priorMarkers = [lastPayTsMs, terminalTsMs, paidThroughCancelTsMs, haltedEventTsMs].filter(
       (v): v is number => typeof v === "number" && Number.isFinite(v)
     );
     const latestPriorMarkerMs = priorMarkers.length > 0 ? Math.max(...priorMarkers) : undefined;
@@ -1270,11 +1272,12 @@ export async function handleTerminalSubscriptionEvent(
 
     // Monotonic event ordering: compare incoming terminal/lifecycle event against EVERY prior
     // payment and lifecycle marker (lastPaymentEventTimestampMs, paidThroughCancellationEventTimestampMs,
-    // terminalEventTimestampMs). Reject older or equal timestamps (<=) without mutating state.
+    // terminalEventTimestampMs, haltedEventTimestampMs). Reject older or equal timestamps (<=) without mutating state.
     const priorMarkers = [
       subData.lastPaymentEventTimestampMs,
       subData.paidThroughCancellationEventTimestampMs,
-      subData.terminalEventTimestampMs
+      subData.terminalEventTimestampMs,
+      subData.haltedEventTimestampMs
     ].filter((v): v is number => typeof v === "number" && Number.isFinite(v));
     const latestPriorMarkerMs = priorMarkers.length > 0 ? Math.max(...priorMarkers) : undefined;
 
@@ -1315,7 +1318,8 @@ export async function handleTerminalSubscriptionEvent(
             ...(eventTsMs !== undefined ? { paidThroughCancellationEventTimestampMs: eventTsMs } : {})
           }
         : {}),
-      ...(eventTsMs !== undefined && !preservePaidThrough ? { terminalEventTimestampMs: eventTsMs } : {})
+      ...(eventTsMs !== undefined && !preservePaidThrough && targetStatus !== "halted" ? { terminalEventTimestampMs: eventTsMs } : {}),
+      ...(eventTsMs !== undefined && targetStatus === "halted" ? { haltedEventTimestampMs: eventTsMs } : {})
     };
     if (paidThroughMs > 0) {
       subUpdate.currentPeriodEnd = new Date(paidThroughMs).toISOString();
@@ -1339,6 +1343,16 @@ export async function handleTerminalSubscriptionEvent(
         userId: ownerUserId,
         downgradedUser: false,
         skippedUserDowngradeReason: "SUBSCRIPTION_ID_MISMATCH"
+      };
+    }
+
+    if (targetStatus === "halted") {
+      return {
+        success: true,
+        subscriptionId,
+        userId: ownerUserId,
+        downgradedUser: false,
+        skippedUserDowngradeReason: "PAYMENT_SUSPENDED"
       };
     }
 
