@@ -5,7 +5,7 @@
  * (127.0.0.1:8088, projectId: demo-echonote-test) with repository `firestore.rules`.
  *
  * - Strictly local & offline: zero network access to live Firebase / GCP.
- * - Uses `Bearer owner` ONLY for controlled Admin test-data setup & server-only index queries.
+ * - Uses `Bearer owner` ONLY for controlled emulator privileged-owner REST test-data setup & index queries.
  * - Uses unsigned emulator JWTs (`alg: "none"`) for all authenticated client rule assertions.
  * - Keeps emulator tests separate from `scripts/run-all-tests.ts`.
  */
@@ -145,14 +145,14 @@ export async function httpRequest(options: {
   });
 }
 
-async function adminSeedDoc(collectionPath: string, docId: string, data: Record<string, any>): Promise<void> {
+async function emulatorOwnerSeedDoc(collectionPath: string, docId: string, data: Record<string, any>): Promise<void> {
   const res = await httpRequest({
     method: 'PATCH',
     path: `/v1/projects/${DEMO_PROJECT_ID}/databases/(default)/documents/${collectionPath}/${docId}`,
     token: 'owner',
     body: { fields: toFirestoreFields(data) },
   });
-  assert.strictEqual(res.status, 200, `Admin seed failed for ${collectionPath}/${docId}: ${JSON.stringify(res.body)}`);
+  assert.strictEqual(res.status, 200, `Emulator privileged-owner seed failed for ${collectionPath}/${docId}: ${JSON.stringify(res.body)}`);
 }
 
 async function clearEmulatorData(): Promise<void> {
@@ -289,36 +289,36 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
 
   await clearEmulatorData();
 
-  // Controlled Admin SDK seed setup
-  await adminSeedDoc('users', 'owner_alpha', { email: 'owner@alpha.example.com', role: 'user', displayName: 'Owner Alpha' });
-  await adminSeedDoc('users', 'editor_alpha', { email: 'editor@alpha.example.com', role: 'user', displayName: 'Editor Alpha' });
-  await adminSeedDoc('users', 'viewer_alpha', { email: 'viewer@alpha.example.com', role: 'user', displayName: 'Viewer Alpha' });
-  await adminSeedDoc('users', 'assignee_alpha', { email: 'assignee@alpha.example.com', role: 'user', displayName: 'Assignee Alpha' });
-  await adminSeedDoc('users', 'viewer_beta', { email: 'viewer@beta.example.com', role: 'user', displayName: 'Viewer Beta' });
-  await adminSeedDoc('users', 'viewer_gamma', { email: 'viewer@gamma.example.com', role: 'user', displayName: 'Viewer Gamma' });
-  await adminSeedDoc('users', 'outsider_1', { email: 'outsider@evil.example.com', role: 'user', displayName: 'Outsider' });
-  await adminSeedDoc('users', 'plat_admin', { email: 'admin@echonote.example.com', role: 'admin', accountStatus: 'active', disabled: false });
+  // Controlled emulator privileged-owner REST seed setup
+  await emulatorOwnerSeedDoc('users', 'owner_alpha', { email: 'owner@alpha.example.com', role: 'user', displayName: 'Owner Alpha' });
+  await emulatorOwnerSeedDoc('users', 'editor_alpha', { email: 'editor@alpha.example.com', role: 'user', displayName: 'Editor Alpha' });
+  await emulatorOwnerSeedDoc('users', 'viewer_alpha', { email: 'viewer@alpha.example.com', role: 'user', displayName: 'Viewer Alpha' });
+  await emulatorOwnerSeedDoc('users', 'assignee_alpha', { email: 'assignee@alpha.example.com', role: 'user', displayName: 'Assignee Alpha' });
+  await emulatorOwnerSeedDoc('users', 'viewer_beta', { email: 'viewer@beta.example.com', role: 'user', displayName: 'Viewer Beta' });
+  await emulatorOwnerSeedDoc('users', 'viewer_gamma', { email: 'viewer@gamma.example.com', role: 'user', displayName: 'Viewer Gamma' });
+  await emulatorOwnerSeedDoc('users', 'outsider_1', { email: 'outsider@evil.example.com', role: 'user', displayName: 'Outsider' });
+  await emulatorOwnerSeedDoc('users', 'plat_admin', { email: 'admin@echonote.example.com', role: 'admin', accountStatus: 'active', disabled: false });
 
-  await adminSeedDoc('organizations', 'org_alpha', { id: 'org_alpha', name: 'Alpha Org', ownerId: 'owner_alpha', ownerEmail: 'owner@alpha.example.com' });
-  await adminSeedDoc('organizations', 'org_beta', { id: 'org_beta', name: 'Beta Org', ownerId: 'viewer_beta', ownerEmail: 'viewer@beta.example.com' });
-  await adminSeedDoc('orgMembers', 'owner_alpha_org_alpha', { userId: 'owner_alpha', orgId: 'org_alpha', role: 'owner', status: 'active' });
-  await adminSeedDoc('orgMembers', 'org_admin_alpha_org_alpha', { userId: 'org_admin_alpha', orgId: 'org_alpha', role: 'org_admin', status: 'active' });
-  await adminSeedDoc('orgMembers', 'editor_alpha_org_alpha', { userId: 'editor_alpha', orgId: 'org_alpha', role: 'member', status: 'active' });
-  await adminSeedDoc('orgMembers', 'viewer_alpha_org_alpha', { userId: 'viewer_alpha', orgId: 'org_alpha', role: 'member', status: 'active' });
-  await adminSeedDoc('orgMembers', 'assignee_alpha_org_alpha', { userId: 'assignee_alpha', orgId: 'org_alpha', role: 'member', status: 'active' });
-  await adminSeedDoc('orgMembers', 'viewer_beta_org_beta', { userId: 'viewer_beta', orgId: 'org_beta', role: 'owner', status: 'active' });
+  await emulatorOwnerSeedDoc('organizations', 'org_alpha', { id: 'org_alpha', name: 'Alpha Org', ownerId: 'owner_alpha', ownerEmail: 'owner@alpha.example.com' });
+  await emulatorOwnerSeedDoc('organizations', 'org_beta', { id: 'org_beta', name: 'Beta Org', ownerId: 'viewer_beta', ownerEmail: 'viewer@beta.example.com' });
+  await emulatorOwnerSeedDoc('orgMembers', 'owner_alpha_org_alpha', { userId: 'owner_alpha', orgId: 'org_alpha', role: 'owner', status: 'active' });
+  await emulatorOwnerSeedDoc('orgMembers', 'org_admin_alpha_org_alpha', { userId: 'org_admin_alpha', orgId: 'org_alpha', role: 'org_admin', status: 'active' });
+  await emulatorOwnerSeedDoc('orgMembers', 'editor_alpha_org_alpha', { userId: 'editor_alpha', orgId: 'org_alpha', role: 'member', status: 'active' });
+  await emulatorOwnerSeedDoc('orgMembers', 'viewer_alpha_org_alpha', { userId: 'viewer_alpha', orgId: 'org_alpha', role: 'member', status: 'active' });
+  await emulatorOwnerSeedDoc('orgMembers', 'assignee_alpha_org_alpha', { userId: 'assignee_alpha', orgId: 'org_alpha', role: 'member', status: 'active' });
+  await emulatorOwnerSeedDoc('orgMembers', 'viewer_beta_org_beta', { userId: 'viewer_beta', orgId: 'org_beta', role: 'owner', status: 'active' });
 
-  await adminSeedDoc('projects', 'proj_alpha', { id: 'proj_alpha', name: 'Alpha Project', userId: 'owner_alpha', organizationId: 'org_alpha' });
-  await adminSeedDoc('projects', 'proj_beta', { id: 'proj_beta', name: 'Beta Project', userId: 'viewer_beta', organizationId: 'org_beta' });
-  await adminSeedDoc('projects', 'proj_gamma', { id: 'proj_gamma', name: 'Gamma Project', userId: 'viewer_gamma' });
+  await emulatorOwnerSeedDoc('projects', 'proj_alpha', { id: 'proj_alpha', name: 'Alpha Project', userId: 'owner_alpha', organizationId: 'org_alpha' });
+  await emulatorOwnerSeedDoc('projects', 'proj_beta', { id: 'proj_beta', name: 'Beta Project', userId: 'viewer_beta', organizationId: 'org_beta' });
+  await emulatorOwnerSeedDoc('projects', 'proj_gamma', { id: 'proj_gamma', name: 'Gamma Project', userId: 'viewer_gamma' });
 
-  await adminSeedDoc('projectMembers', 'editor_alpha_proj_alpha', { userId: 'editor_alpha', projectId: 'proj_alpha', role: 'editor' });
-  await adminSeedDoc('projectMembers', 'viewer_alpha_proj_alpha', { userId: 'viewer_alpha', projectId: 'proj_alpha', role: 'viewer' });
-  await adminSeedDoc('projectMembers', 'assignee_alpha_proj_alpha', { userId: 'assignee_alpha', projectId: 'proj_alpha', role: 'viewer' });
-  await adminSeedDoc('projectMembers', 'viewer_beta_proj_beta', { userId: 'viewer_beta', projectId: 'proj_beta', role: 'viewer' });
-  await adminSeedDoc('projectMembers', 'viewer_gamma_proj_gamma', { userId: 'viewer_gamma', projectId: 'proj_gamma', role: 'viewer' });
+  await emulatorOwnerSeedDoc('projectMembers', 'editor_alpha_proj_alpha', { userId: 'editor_alpha', projectId: 'proj_alpha', role: 'editor' });
+  await emulatorOwnerSeedDoc('projectMembers', 'viewer_alpha_proj_alpha', { userId: 'viewer_alpha', projectId: 'proj_alpha', role: 'viewer' });
+  await emulatorOwnerSeedDoc('projectMembers', 'assignee_alpha_proj_alpha', { userId: 'assignee_alpha', projectId: 'proj_alpha', role: 'viewer' });
+  await emulatorOwnerSeedDoc('projectMembers', 'viewer_beta_proj_beta', { userId: 'viewer_beta', projectId: 'proj_beta', role: 'viewer' });
+  await emulatorOwnerSeedDoc('projectMembers', 'viewer_gamma_proj_gamma', { userId: 'viewer_gamma', projectId: 'proj_gamma', role: 'viewer' });
 
-  await adminSeedDoc('tasks', 'task_uid_assigned', {
+  await emulatorOwnerSeedDoc('tasks', 'task_uid_assigned', {
     id: 'task_uid_assigned',
     projectId: 'proj_alpha',
     title: 'UID Assigned Task',
@@ -327,7 +327,7 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
     status: 'pending',
     createdBy: 'owner_alpha',
   });
-  await adminSeedDoc('tasks', 'task_email_only', {
+  await emulatorOwnerSeedDoc('tasks', 'task_email_only', {
     id: 'task_email_only',
     projectId: 'proj_alpha',
     title: 'Email-Only Assigned Task',
@@ -336,7 +336,7 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
     status: 'pending',
     createdBy: 'owner_alpha',
   });
-  await adminSeedDoc('trackingMonitoringJobs', 'job_alpha_1', {
+  await emulatorOwnerSeedDoc('trackingMonitoringJobs', 'job_alpha_1', {
     id: 'job_alpha_1',
     projectId: 'proj_alpha',
     status: 'queued',
@@ -596,7 +596,7 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
   // 4C. Search History (Server-Only)
   // =========================================================================
   console.log('\n--- Section 4C: Search History ---');
-  await adminSeedDoc('searchHistory', 'sh_alpha_1', {
+  await emulatorOwnerSeedDoc('searchHistory', 'sh_alpha_1', {
     id: 'sh_alpha_1',
     userId: 'owner_alpha',
     scope: 'global',
@@ -619,7 +619,7 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
   // 4D. Decision History
   // =========================================================================
   console.log('\n--- Section 4D: Decision History ---');
-  await adminSeedDoc('decisionHistory', 'dec_personal_1', {
+  await emulatorOwnerSeedDoc('decisionHistory', 'dec_personal_1', {
     id: 'dec_personal_1',
     userId: 'owner_alpha',
     projectId: null,
@@ -629,7 +629,7 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
     output: { summary: 'Ok' },
     createdAt: '2026-11-12T09:00:00.000Z',
   });
-  await adminSeedDoc('decisionHistory', 'dec_project_1', {
+  await emulatorOwnerSeedDoc('decisionHistory', 'dec_project_1', {
     id: 'dec_project_1',
     userId: 'owner_alpha',
     projectId: 'proj_alpha',
@@ -663,14 +663,14 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
   // 4E. Recordings & Meeting Sessions
   // =========================================================================
   console.log('\n--- Section 4E: Recordings & Meeting Sessions ---');
-  await adminSeedDoc('recordings', 'rec_personal_1', {
+  await emulatorOwnerSeedDoc('recordings', 'rec_personal_1', {
     id: 'rec_personal_1',
     userId: 'owner_alpha',
     projectId: null,
     title: 'Personal Recording',
     createdAt: '2026-11-12T08:00:00.000Z',
   });
-  await adminSeedDoc('recordings', 'rec_shared_1', {
+  await emulatorOwnerSeedDoc('recordings', 'rec_shared_1', {
     id: 'rec_shared_1',
     userId: 'owner_alpha',
     projectId: 'proj_alpha',
@@ -679,7 +679,7 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
     title: 'Shared Alpha Recording',
     createdAt: '2026-11-12T09:00:00.000Z',
   });
-  await adminSeedDoc('meetingSessions', 'sess_shared_1', {
+  await emulatorOwnerSeedDoc('meetingSessions', 'sess_shared_1', {
     id: 'sess_shared_1',
     userId: 'owner_alpha',
     projectId: 'proj_alpha',
@@ -900,7 +900,7 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
   ];
 
   for (const target of serverOnlyPaths) {
-    await adminSeedDoc(target.col, target.id, {
+    await emulatorOwnerSeedDoc(target.col, target.id, {
       id: target.id,
       userId: 'owner_alpha',
       projectId: 'proj_alpha',
@@ -930,7 +930,7 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
   // 5. Actual Firestore Query & Index Verification
   // =========================================================================
   console.log('\n--- Section 5: Index Query Execution Verification ---');
-  await adminSeedDoc('searchHistory', 'sh_idx_1', {
+  await emulatorOwnerSeedDoc('searchHistory', 'sh_idx_1', {
     id: 'sh_idx_1',
     userId: 'owner_alpha',
     scope: 'project',
@@ -938,7 +938,7 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
     query: 'q1',
     lastUsedAt: '2026-11-12T10:05:00.000Z',
   });
-  await adminSeedDoc('searchHistory', 'sh_idx_2', {
+  await emulatorOwnerSeedDoc('searchHistory', 'sh_idx_2', {
     id: 'sh_idx_2',
     userId: 'owner_alpha',
     scope: 'global',
@@ -946,12 +946,12 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
     query: 'q2',
     lastUsedAt: '2026-11-12T10:10:00.000Z',
   });
-  await adminSeedDoc('recurringSchedules', 'rs_due_1', {
+  await emulatorOwnerSeedDoc('recurringSchedules', 'rs_due_1', {
     id: 'rs_due_1',
     active: true,
     nextRunAt: '2026-11-12T09:00:00.000Z',
   });
-  await adminSeedDoc('transactions', 'tx_1', {
+  await emulatorOwnerSeedDoc('transactions', 'tx_1', {
     id: 'tx_1',
     userId: 'owner_alpha',
     amount: 1900,
@@ -959,7 +959,7 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
     status: 'paid',
   });
 
-  // 5.1 searchHistory: userId ==, orderBy lastUsedAt DESC (Admin SDK query)
+  // 5.1 searchHistory: userId ==, orderBy lastUsedAt DESC (emulator privileged-owner REST query)
   const qSh1 = await runQuery(
     '',
     {
@@ -1170,7 +1170,7 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
 
   // Scenario A: Team profile
   const tokTeamUser = makeMockJwt({ uid: 'user_team_1', email: 'team1@alpha.example.com' });
-  await adminSeedDoc('users', 'user_team_1', {
+  await emulatorOwnerSeedDoc('users', 'user_team_1', {
     uid: 'user_team_1',
     email: 'team1@alpha.example.com',
     role: 'user',
@@ -1181,11 +1181,11 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
   const teamAuxRes = await clientUpdateDoc(
     'users',
     'user_team_1',
-    { billingStartDate: '2026-01-01T00:00:00.000Z' },
+    { photoURL: 'https://example.com/team1.png' },
     tokTeamUser,
-    ['billingStartDate']
+    ['photoURL']
   );
-  check('7.1 (Scenario A) Team profile updating billingStartDate succeeds (200)', teamAuxRes.status === 200);
+  check('7.1 (Scenario A) Team profile updating photoURL succeeds (200)', teamAuxRes.status === 200);
 
   const teamNameRes = await clientUpdateDoc(
     'users',
@@ -1216,7 +1216,7 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
 
   // Scenario B: Absent email
   const tokNoEmail = makeMockJwt({ uid: 'user_no_email', email: '', email_verified: false });
-  await adminSeedDoc('users', 'user_no_email', {
+  await emulatorOwnerSeedDoc('users', 'user_no_email', {
     uid: 'user_no_email',
     role: 'user',
     plan: 'free',
@@ -1226,11 +1226,11 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
   const noEmailAuxRes = await clientUpdateDoc(
     'users',
     'user_no_email',
-    { billingStartDate: '2026-01-01T00:00:00.000Z' },
+    { photoURL: 'https://example.com/noemail.png' },
     tokNoEmail,
-    ['billingStartDate']
+    ['photoURL']
   );
-  check('7.5 (Scenario B) Absent-email profile updating billingStartDate succeeds (200)', noEmailAuxRes.status === 200);
+  check('7.5 (Scenario B) Absent-email profile updating photoURL succeeds (200)', noEmailAuxRes.status === 200);
 
   const noEmailNameRes = await clientUpdateDoc(
     'users',
@@ -1306,7 +1306,7 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
 
   // Scenario C: Empty email
   const tokEmptyEmail = makeMockJwt({ uid: 'user_empty_email', email: '', email_verified: false });
-  await adminSeedDoc('users', 'user_empty_email', {
+  await emulatorOwnerSeedDoc('users', 'user_empty_email', {
     uid: 'user_empty_email',
     email: '',
     role: 'user',
@@ -1317,11 +1317,11 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
   const emptyEmailAuxRes = await clientUpdateDoc(
     'users',
     'user_empty_email',
-    { billingStartDate: '2026-01-01T00:00:00.000Z' },
+    { photoURL: 'https://example.com/emptyemail.png' },
     tokEmptyEmail,
-    ['billingStartDate']
+    ['photoURL']
   );
-  check('7.11 (Scenario C) Empty-email profile updating billingStartDate succeeds (200)', emptyEmailAuxRes.status === 200);
+  check('7.11 (Scenario C) Empty-email profile updating photoURL succeeds (200)', emptyEmailAuxRes.status === 200);
 
   const emptyEmailNameRes = await clientUpdateDoc(
     'users',
@@ -1390,6 +1390,203 @@ export async function runEmulatorVerificationSuite(): Promise<{ passed: number; 
     ['displayName']
   );
   check('7.19 (Scenario E) Cross-user update of user_team_1 is denied (403)', crossUpdateTeam.status === 403);
+
+  // -------------------------------------------------------------------------
+  // Section 8: Workstream 4B Batch 1 — Firestore Billing Security Remediation
+  // -------------------------------------------------------------------------
+  console.log('\n[Section 8] Verifying WS4B Batch 1 Billing Security Rules...');
+
+  const tokBillingUser = makeMockJwt({ uid: 'billing_user_1', email: 'billing1@alpha.example.com' });
+  await emulatorOwnerSeedDoc('users', 'billing_user_1', {
+    uid: 'billing_user_1',
+    email: 'billing1@alpha.example.com',
+    role: 'user',
+    plan: 'free',
+    displayName: 'Billing User',
+    monthlyMinuteLimit: 60,
+    monthlyThinkingLimit: 10,
+    minuteTopupBalance: 15,
+    extraMinutes: 15,
+    thinkingTopupBalance: 5,
+    monthlyMinutesUsed: 42,
+    minutesUsed: 42,
+    monthlyThinkingUsed: 7,
+    thinkingUsed: 7,
+    aiRequestReservedCount: 2,
+    aiTopupReservedCount: 1,
+    transcriptionReservedMinutes: 5,
+    billingCycle: 'monthly',
+    nextRefreshDate: '2026-12-01T00:00:00.000Z',
+    planExpiresAt: '2026-12-01T00:00:00.000Z',
+    subscriptionStartDate: '2026-11-01T00:00:00.000Z',
+    billingStartDate: '2026-11-01T00:00:00.000Z',
+  });
+
+  // 8.1-8.3: Top-up balance tampering
+  check(
+    '8.1 User cannot increase minuteTopupBalance (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { minuteTopupBalance: 9999 }, tokBillingUser, ['minuteTopupBalance'])).status === 403
+  );
+  check(
+    '8.2 User cannot increase extraMinutes (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { extraMinutes: 9999 }, tokBillingUser, ['extraMinutes'])).status === 403
+  );
+  check(
+    '8.3 User cannot increase thinkingTopupBalance (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { thinkingTopupBalance: 5000 }, tokBillingUser, ['thinkingTopupBalance'])).status === 403
+  );
+
+  // 8.4-8.7: Usage counter reset tampering
+  check(
+    '8.4 User cannot reset monthlyMinutesUsed (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { monthlyMinutesUsed: 0 }, tokBillingUser, ['monthlyMinutesUsed'])).status === 403
+  );
+  check(
+    '8.5 User cannot reset minutesUsed (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { minutesUsed: 0 }, tokBillingUser, ['minutesUsed'])).status === 403
+  );
+  check(
+    '8.6 User cannot reset monthlyThinkingUsed (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { monthlyThinkingUsed: 0 }, tokBillingUser, ['monthlyThinkingUsed'])).status === 403
+  );
+  check(
+    '8.7 User cannot reset thinkingUsed (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { thinkingUsed: 0 }, tokBillingUser, ['thinkingUsed'])).status === 403
+  );
+
+  // 8.8-8.10: Reservation counter tampering
+  check(
+    '8.8 User cannot modify aiRequestReservedCount (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { aiRequestReservedCount: 0 }, tokBillingUser, ['aiRequestReservedCount'])).status === 403
+  );
+  check(
+    '8.9 User cannot modify aiTopupReservedCount (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { aiTopupReservedCount: 0 }, tokBillingUser, ['aiTopupReservedCount'])).status === 403
+  );
+  check(
+    '8.10 User cannot modify transcriptionReservedMinutes (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { transcriptionReservedMinutes: 0 }, tokBillingUser, ['transcriptionReservedMinutes'])).status === 403
+  );
+
+  // 8.11-8.15: Billing-cycle & expiry tampering
+  check(
+    '8.11 User cannot modify billingCycle (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { billingCycle: 'yearly' }, tokBillingUser, ['billingCycle'])).status === 403
+  );
+  check(
+    '8.12 User cannot modify nextRefreshDate (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { nextRefreshDate: '2099-01-01T00:00:00.000Z' }, tokBillingUser, ['nextRefreshDate'])).status === 403
+  );
+  check(
+    '8.13 User cannot modify planExpiresAt (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { planExpiresAt: '2099-01-01T00:00:00.000Z' }, tokBillingUser, ['planExpiresAt'])).status === 403
+  );
+  check(
+    '8.14 User cannot modify subscriptionStartDate (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { subscriptionStartDate: '2020-01-01T00:00:00.000Z' }, tokBillingUser, ['subscriptionStartDate'])).status === 403
+  );
+  check(
+    '8.15 User cannot modify billingStartDate (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { billingStartDate: '2020-01-01T00:00:00.000Z' }, tokBillingUser, ['billingStartDate'])).status === 403
+  );
+
+  // 8.16-8.18: Existing restrictions preserved
+  check(
+    '8.16 User cannot modify plan (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { plan: 'enterprise' }, tokBillingUser, ['plan'])).status === 403
+  );
+  check(
+    '8.17 User cannot modify subscriptionId (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { subscriptionId: 'sub_fake_123' }, tokBillingUser, ['subscriptionId'])).status === 403
+  );
+  check(
+    '8.18 User cannot modify monthlyMinuteLimit or monthlyThinkingLimit (403)',
+    (await clientUpdateDoc('users', 'billing_user_1', { monthlyMinuteLimit: 99999, monthlyThinkingLimit: 99999 }, tokBillingUser, ['monthlyMinuteLimit', 'monthlyThinkingLimit'])).status === 403
+  );
+
+  // 8.19-8.22: User document creation billing protection & legitimate registration
+  const tokNewCreateTopup = makeMockJwt({ uid: 'new_create_topup', email: 'newtopup@alpha.example.com' });
+  check(
+    '8.19 User cannot set minuteTopupBalance during profile creation (403)',
+    (await clientCreateDoc('users', 'new_create_topup', { email: 'newtopup@alpha.example.com', role: 'user', plan: 'free', minuteTopupBalance: 500 }, tokNewCreateTopup)).status === 403
+  );
+  const tokNewCreateUsage = makeMockJwt({ uid: 'new_create_usage', email: 'newusage@alpha.example.com' });
+  check(
+    '8.20 User cannot set usage/reservation counters during profile creation (403)',
+    (await clientCreateDoc('users', 'new_create_usage', { email: 'newusage@alpha.example.com', role: 'user', plan: 'free', monthlyMinutesUsed: 0, aiRequestReservedCount: 0 }, tokNewCreateUsage)).status === 403
+  );
+  const tokNewCreateCycle = makeMockJwt({ uid: 'new_create_cycle', email: 'newcycle@alpha.example.com' });
+  check(
+    '8.21 User cannot set billingCycle or planExpiresAt during profile creation (403)',
+    (await clientCreateDoc('users', 'new_create_cycle', { email: 'newcycle@alpha.example.com', role: 'user', plan: 'free', billingCycle: 'yearly', planExpiresAt: '2099-01-01T00:00:00.000Z' }, tokNewCreateCycle)).status === 403
+  );
+  const tokNewCreateLegit = makeMockJwt({ uid: 'new_create_legit', email: 'newlegit@alpha.example.com' });
+  check(
+    '8.22 Legitimate user registration document creation succeeds (200)',
+    (await clientCreateDoc('users', 'new_create_legit', { email: 'newlegit@alpha.example.com', displayName: 'New Legit User', role: 'user', plan: 'free' }, tokNewCreateLegit)).status === 200
+  );
+
+  // 8.23: Legitimate user profile update
+  check(
+    '8.23 Legitimate user profile update (displayName, photoURL) succeeds (200)',
+    (await clientUpdateDoc('users', 'billing_user_1', { displayName: 'Billing User Updated', photoURL: 'https://example.com/avatar.png' }, tokBillingUser, ['displayName', 'photoURL'])).status === 200
+  );
+
+  // 8.24-8.28: Organization billingSettings protection & legitimate org admin
+  await emulatorOwnerSeedDoc('organizations', 'org_alpha', {
+    id: 'org_alpha',
+    name: 'Alpha Org',
+    ownerId: 'owner_alpha',
+    ownerEmail: 'owner@alpha.example.com',
+    billingSettings: {
+      seats: 5,
+      minutesIncluded: 60,
+      thinkingRequestsIncluded: 10,
+      topUpBalance: 0,
+      billingContactName: 'Finance Admin',
+      billingContactEmail: 'finance@alpha.example.com',
+    },
+  });
+
+  check(
+    '8.24 Org admin cannot replace billingSettings map (403)',
+    (await clientUpdateDoc('organizations', 'org_alpha', { billingSettings: { topUpBalance: 9999, seats: 500 } }, tokOrgAdminAlpha, ['billingSettings'])).status === 403
+  );
+  check(
+    '8.25 Org admin cannot update nested billingSettings.topUpBalance (403)',
+    (await clientUpdateDoc('organizations', 'org_alpha', { billingSettings: { topUpBalance: 9999 } }, tokOrgAdminAlpha, ['billingSettings.topUpBalance'])).status === 403
+  );
+  check(
+    '8.26 Org admin cannot update nested billingSettings.minutesIncluded (403)',
+    (await clientUpdateDoc('organizations', 'org_alpha', { billingSettings: { minutesIncluded: 50000 } }, tokOrgAdminAlpha, ['billingSettings.minutesIncluded'])).status === 403
+  );
+  check(
+    '8.27 Org admin cannot create organization with billingSettings (403)',
+    (await clientCreateDoc('organizations', 'org_bad_bs', { id: 'org_bad_bs', name: 'Bad Org', ownerId: 'owner_alpha', ownerEmail: 'owner@alpha.example.com', billingSettings: { topUpBalance: 5000 } }, tokOwnerAlpha)).status === 403
+  );
+  check(
+    '8.28 Legitimate org admin profile update (name) succeeds (200)',
+    (await clientUpdateDoc('organizations', 'org_alpha', { name: 'Alpha Org Renamed' }, tokOrgAdminAlpha, ['name'])).status === 200
+  );
+
+  // 8.29-8.30: Firestore Emulator privileged owner bypass (`Bearer owner`)
+  // Note: REST requests with `Authorization: Bearer owner` exercise the Firestore Emulator's
+  // privileged owner bypass rather than the Firebase Admin SDK directly.
+  const ownerBypassUserUpdateRes = await httpRequest({
+    method: 'PATCH',
+    path: `/v1/projects/${DEMO_PROJECT_ID}/databases/(default)/documents/users/billing_user_1?updateMask.fieldPaths=minuteTopupBalance&updateMask.fieldPaths=monthlyMinutesUsed`,
+    token: 'owner',
+    body: { fields: toFirestoreFields({ minuteTopupBalance: 100, monthlyMinutesUsed: 0 }) },
+  });
+  check('8.29 Emulator privileged owner bypass (Bearer owner) can update user billing fields (200)', ownerBypassUserUpdateRes.status === 200);
+
+  const ownerBypassOrgUpdateRes = await httpRequest({
+    method: 'PATCH',
+    path: `/v1/projects/${DEMO_PROJECT_ID}/databases/(default)/documents/organizations/org_alpha?updateMask.fieldPaths=billingSettings.topUpBalance`,
+    token: 'owner',
+    body: { fields: toFirestoreFields({ billingSettings: { topUpBalance: 250 } }) },
+  });
+  check('8.30 Emulator privileged owner bypass (Bearer owner) can update org billingSettings (200)', ownerBypassOrgUpdateRes.status === 200);
 
   await clearEmulatorData();
 

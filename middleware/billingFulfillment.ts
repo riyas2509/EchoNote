@@ -174,6 +174,51 @@ export function isPermissionError(err: any): boolean {
   );
 }
 
+export type DurableBillingOwnerResult =
+  | { ownerType: "personal" }
+  | { ownerType: "organization"; organizationId: string }
+  | { ownerType: "invalid"; reason: string };
+
+/**
+ * Classifies durable billing ownership for subscription and order records.
+ * Valid personal ownership requires billingOwnerType === "personal" and organizationId === null | undefined.
+ * Valid organization ownership requires billingOwnerType === "organization" and a non-empty string organizationId.
+ * Conflicting, missing, or malformed ownership metadata fails closed as "organization" or "invalid".
+ */
+export function classifyDurableBillingOwner(record: Record<string, any> | null | undefined): DurableBillingOwnerResult {
+  if (!record || typeof record !== "object") {
+    return { ownerType: "invalid", reason: "Billing record is missing or malformed." };
+  }
+
+  const rawOwnerType = record.billingOwnerType;
+  const rawOrgId = record.organizationId;
+
+  if (rawOrgId !== undefined && rawOrgId !== null) {
+    if (typeof rawOrgId !== "string") {
+      return { ownerType: "invalid", reason: "organizationId must be a string or null." };
+    }
+    const trimmedOrgId = rawOrgId.trim();
+    if (trimmedOrgId.length > 0) {
+      return { ownerType: "organization", organizationId: trimmedOrgId };
+    }
+    return { ownerType: "invalid", reason: "organizationId cannot be an empty or whitespace string." };
+  }
+
+  if (typeof rawOwnerType !== "string") {
+    return { ownerType: "invalid", reason: "billingOwnerType is missing or invalid." };
+  }
+
+  if (rawOwnerType === "organization") {
+    return { ownerType: "invalid", reason: "Organization billing record is missing a valid organizationId." };
+  }
+
+  if (rawOwnerType === "personal") {
+    return { ownerType: "personal" };
+  }
+
+  return { ownerType: "invalid", reason: `Unsupported billingOwnerType: ${rawOwnerType}` };
+}
+
 export interface FulfillTopupResult {
   success: boolean;
   alreadyProcessed: boolean;
@@ -212,24 +257,6 @@ export async function fulfillTopupOrder(
     };
   }
 
-  // Fast check: in-memory idempotency ledger (non-production dev/sandbox only)
-  // In production, idempotency is strictly verified via durable Firestore transaction records.
-  if (!isProductionEnvironment() && processedPaymentsStore.has(paymentId)) {
-    const cached = processedPaymentsStore.get(paymentId);
-    console.log(`ℹ️ [${source.toUpperCase()}] Top-up payment ${paymentId} already processed (non-prod memory cache).`);
-    return {
-      success: true,
-      alreadyProcessed: true,
-      orderId,
-      paymentId,
-      userId: cached.userId,
-      type: cached.type,
-      minutes: cached.minutes,
-      requests: cached.requests,
-      amount: cached.amount
-    };
-  }
-
   try {
     return await db.runTransaction(async (transaction) => {
     const txnRef = db.collection("transactions").doc(paymentId);
@@ -253,7 +280,73 @@ export async function fulfillTopupOrder(
       };
     }
 
-    // Check 1: Idempotency via transaction ledger
+    // Check 1: Order document must exist in Firestore (Firestore is the sole ownership authority)
+    const orderData: any = orderDoc.exists ? (orderDoc.data() || {}) : null;
+
+    if (!orderData) {
+      console.warn(`⚠️ [${source.toUpperCase()}] Order ${orderId} not found in Firestore.`);
+      return {
+        success: false,
+        alreadyProcessed: false,
+        orderId,
+        paymentId,
+        error: `Order record ${orderId} not found.`,
+        errorCode: "ORDER_NOT_FOUND",
+        statusCode: 404
+      };
+    }
+
+    // Check 2: Durable billing ownership validation MUST precede any idempotency or cache return
+    const ownerClassification = classifyDurableBillingOwner(orderData);
+    if (ownerClassification.ownerType === "organization") {
+      return {
+        success: false,
+        alreadyProcessed: false,
+        orderId,
+        paymentId,
+        error: "Organization orders must be fulfilled via organization billing.",
+        errorCode: "ORGANIZATION_BILLING_REQUIRED",
+        statusCode: 403
+      };
+    }
+    if (ownerClassification.ownerType === "invalid") {
+      return {
+        success: false,
+        alreadyProcessed: false,
+        orderId,
+        paymentId,
+        error: ownerClassification.reason,
+        errorCode: "INVALID_BILLING_OWNER_METADATA",
+        statusCode: 400
+      };
+    }
+
+    // Check 3: Non-prod memory cache (only after durable personal ownership is verified)
+    const durableOrderUserId = typeof orderData.userId === "string" ? orderData.userId.trim() : "";
+    if (!isProductionEnvironment() && processedPaymentsStore.has(paymentId)) {
+      const cached = processedPaymentsStore.get(paymentId);
+      if (
+        cached &&
+        cached.orderId === orderId &&
+        durableOrderUserId.length > 0 &&
+        cached.userId === orderData.userId
+      ) {
+        console.log(`ℹ️ [${source.toUpperCase()}] Top-up payment ${paymentId} already processed (non-prod memory cache).`);
+        return {
+          success: true,
+          alreadyProcessed: true,
+          orderId,
+          paymentId,
+          userId: cached.userId,
+          type: cached.type,
+          minutes: cached.minutes,
+          requests: cached.requests,
+          amount: cached.amount
+        };
+      }
+    }
+
+    // Check 4: Idempotency via transaction ledger
     if (txnDoc.exists && txnDoc.data()?.status === "success") {
       const data = txnDoc.data() || {};
       console.log(`ℹ️ [${source.toUpperCase()}] Top-up payment ${paymentId} already processed in transaction ledger.`);
@@ -270,28 +363,7 @@ export async function fulfillTopupOrder(
       };
     }
 
-    // Check 2: Order document must exist in Firestore (or fallback memory store in non-prod dev only)
-    let orderData: any = null;
-    if (orderDoc.exists) {
-      orderData = orderDoc.data() || {};
-    } else if (!isProductionEnvironment() && pendingOrdersStore.has(orderId)) {
-      orderData = pendingOrdersStore.get(orderId);
-    }
-
-    if (!orderData) {
-      console.warn(`⚠️ [${source.toUpperCase()}] Order ${orderId} not found in ${isProductionEnvironment() ? "production Firestore" : "database or memory store"}.`);
-      return {
-        success: false,
-        alreadyProcessed: false,
-        orderId,
-        paymentId,
-        error: `Order record ${orderId} not found.`,
-        errorCode: "ORDER_NOT_FOUND",
-        statusCode: 404
-      };
-    }
-
-    // Check 3: Idempotency via order status
+    // Check 5: Idempotency via order status
     if (orderData.status === "paid") {
       console.log(`ℹ️ [${source.toUpperCase()}] Order ${orderId} is already marked as paid.`);
       const ent = orderData.entitlementGranted || {};
@@ -469,11 +541,11 @@ export async function fulfillTopupOrder(
     };
   });
   } catch (err: any) {
-    // FAIL CLOSED IN PRODUCTION:
-    // Production Cloud Run MUST NEVER allow in-memory fallback when Firestore fails.
-    // Protects ledger integrity and prevents unbacked entitlement granting.
-    if (isProductionEnvironment()) {
-      console.error(`🚨 [${source.toUpperCase()}] CRITICAL: Firestore transaction failed in PRODUCTION for order ${orderId}:`, {
+    // FAIL CLOSED:
+    // Never grant entitlements or write processedPaymentsStore when Firestore fails
+    // and durable ownership cannot be established.
+    if (isProductionEnvironment() || isPermissionError(err)) {
+      console.error(`🚨 [${source.toUpperCase()}] Firestore transaction failed for order ${orderId}:`, {
         orderId,
         paymentId,
         error: err?.message || String(err),
@@ -484,48 +556,9 @@ export async function fulfillTopupOrder(
         alreadyProcessed: false,
         orderId,
         paymentId,
-        error: "Production database transaction failed. Entitlement was NOT granted. Please contact support.",
+        error: "Database transaction failed. Entitlement was NOT granted. Please contact support.",
         errorCode: "DATABASE_TRANSACTION_FAILED",
         statusCode: 500
-      };
-    }
-
-    // NON-PRODUCTION DEV/SANDBOX ONLY FALLBACK:
-    // Restricted to non-production environments where Firestore Admin IAM may be unavailable.
-    if (isPermissionError(err)) {
-      console.info(`ℹ️ [NON-PROD DEV ONLY] [${source.toUpperCase()}] Applying non-production in-memory fallback for top-up:`, {
-        orderId,
-        paymentId
-      });
-      const memOrder = pendingOrdersStore.get(orderId);
-      const verifiedAmount = Number(memOrder?.amount || 0);
-      const resolvedType = memOrder?.type || "minutes";
-      const isMinutes = resolvedType === "minutes";
-      const validatedMinutes = isMinutes ? (memOrder?.minutes || (verifiedAmount === 29900 ? 350 : 100)) : 0;
-      const validatedRequests = !isMinutes ? (memOrder?.requests || (verifiedAmount === 99900 ? 1500 : (verifiedAmount === 39900 ? 500 : 100))) : 0;
-      const targetUserId = memOrder?.userId || callerUserId || "unknown";
-
-      processedPaymentsStore.set(paymentId, {
-        orderId,
-        paymentId,
-        userId: targetUserId,
-        type: resolvedType,
-        minutes: validatedMinutes,
-        requests: validatedRequests,
-        amount: verifiedAmount,
-        status: "success"
-      });
-
-      return {
-        success: true,
-        alreadyProcessed: false,
-        orderId,
-        paymentId,
-        userId: targetUserId,
-        type: resolvedType,
-        minutes: validatedMinutes,
-        requests: validatedRequests,
-        amount: verifiedAmount
       };
     }
     throw err;
@@ -581,22 +614,6 @@ export async function fulfillSubscriptionPayment(
     };
   }
 
-  // Fast check: in-memory idempotency ledger (non-production dev/sandbox only)
-  // In production, idempotency is strictly verified via durable Firestore transaction records.
-  if (!isProductionEnvironment() && processedPaymentsStore.has(paymentId)) {
-    const cached = processedPaymentsStore.get(paymentId);
-    console.log(`ℹ️ [${source.toUpperCase()}] Subscription payment ${paymentId} already processed (non-prod memory cache).`);
-    return {
-      success: true,
-      alreadyProcessed: true,
-      subscriptionId,
-      paymentId,
-      userId: cached.userId,
-      planId: cached.planId,
-      billingCycle: cached.billingCycle
-    };
-  }
-
   try {
     return await db.runTransaction(async (transaction) => {
     const txnRef = db.collection("transactions").doc(paymentId);
@@ -620,7 +637,71 @@ export async function fulfillSubscriptionPayment(
       };
     }
 
-    // Check 1: Idempotency via transaction ledger
+    // Check 1: Subscription document must exist in Firestore (Firestore is the sole ownership authority)
+    const subData: any = subDoc.exists ? (subDoc.data() || {}) : null;
+
+    if (!subData) {
+      console.warn(`⚠️ [${source.toUpperCase()}] Subscription ${subscriptionId} not found in Firestore.`);
+      return {
+        success: false,
+        alreadyProcessed: false,
+        subscriptionId,
+        paymentId,
+        error: `Subscription record ${subscriptionId} not found.`,
+        errorCode: "SUBSCRIPTION_NOT_FOUND",
+        statusCode: 404
+      };
+    }
+
+    // Check 2: Durable billing ownership validation MUST precede any idempotency or cache return
+    const ownerClassification = classifyDurableBillingOwner(subData);
+    if (ownerClassification.ownerType === "organization") {
+      return {
+        success: false,
+        alreadyProcessed: false,
+        subscriptionId,
+        paymentId,
+        error: "Organization subscriptions must be fulfilled via organization billing.",
+        errorCode: "ORGANIZATION_BILLING_REQUIRED",
+        statusCode: 403
+      };
+    }
+    if (ownerClassification.ownerType === "invalid") {
+      return {
+        success: false,
+        alreadyProcessed: false,
+        subscriptionId,
+        paymentId,
+        error: ownerClassification.reason,
+        errorCode: "INVALID_BILLING_OWNER_METADATA",
+        statusCode: 400
+      };
+    }
+
+    // Check 3: Non-prod memory cache (only after durable personal ownership is verified)
+    const durableSubUserId = typeof subData.userId === "string" ? subData.userId.trim() : "";
+    if (!isProductionEnvironment() && processedPaymentsStore.has(paymentId)) {
+      const cached = processedPaymentsStore.get(paymentId);
+      if (
+        cached &&
+        cached.subscriptionId === subscriptionId &&
+        durableSubUserId.length > 0 &&
+        cached.userId === subData.userId
+      ) {
+        console.log(`ℹ️ [${source.toUpperCase()}] Subscription payment ${paymentId} already processed (non-prod memory cache).`);
+        return {
+          success: true,
+          alreadyProcessed: true,
+          subscriptionId,
+          paymentId,
+          userId: cached.userId,
+          planId: cached.planId,
+          billingCycle: cached.billingCycle
+        };
+      }
+    }
+
+    // Check 4: Idempotency via transaction ledger
     if (txnDoc.exists && txnDoc.data()?.status === "success") {
       const data = txnDoc.data() || {};
       console.log(`ℹ️ [${source.toUpperCase()}] Subscription payment ${paymentId} already processed.`);
@@ -635,27 +716,7 @@ export async function fulfillSubscriptionPayment(
       };
     }
 
-    let subData: any = null;
-    if (subDoc.exists) {
-      subData = subDoc.data() || {};
-    } else if (!isProductionEnvironment() && pendingSubscriptionsStore.has(subscriptionId)) {
-      subData = pendingSubscriptionsStore.get(subscriptionId) || {};
-    }
-
-    if (!subData) {
-      console.warn(`⚠️ [${source.toUpperCase()}] Subscription ${subscriptionId} not found in ${isProductionEnvironment() ? "production Firestore" : "database or memory store"}.`);
-      return {
-        success: false,
-        alreadyProcessed: false,
-        subscriptionId,
-        paymentId,
-        error: `Subscription record ${subscriptionId} not found.`,
-        errorCode: "SUBSCRIPTION_NOT_FOUND",
-        statusCode: 404
-      };
-    }
-
-    // Check 2: User ownership validation
+    // Check 5: User ownership validation
     const targetUserId = subData.userId || callerUserId;
     if (callerUserId && subData.userId && callerUserId !== subData.userId) {
       console.error(`🚨 [${source.toUpperCase()}] User mismatch on subscription ${subscriptionId}: caller=${callerUserId}, owner=${subData.userId}`);
@@ -679,6 +740,30 @@ export async function fulfillSubscriptionPayment(
         error: "Subscription record missing target userId.",
         errorCode: "INVALID_SUBSCRIPTION_STATE",
         statusCode: 400
+      };
+    }
+
+    if (subData.downgradeInProgress === true) {
+      return {
+        success: false,
+        alreadyProcessed: false,
+        subscriptionId,
+        paymentId,
+        error: "Subscription downgrade is in progress; payment fulfillment is fenced.",
+        errorCode: "DOWNGRADE_IN_PROGRESS",
+        statusCode: 409
+      };
+    }
+
+    if (subData.permanentlyDowngraded === true) {
+      return {
+        success: false,
+        alreadyProcessed: false,
+        subscriptionId,
+        paymentId,
+        error: "Subscription was permanently downgraded to free and cannot accept new payments.",
+        errorCode: "SUBSCRIPTION_PERMANENTLY_DOWNGRADED",
+        statusCode: 409
       };
     }
 
@@ -838,11 +923,11 @@ export async function fulfillSubscriptionPayment(
     };
   });
   } catch (err: any) {
-    // FAIL CLOSED IN PRODUCTION:
-    // Production Cloud Run MUST NEVER allow in-memory fallback when Firestore fails.
-    // Protects ledger integrity and prevents unbacked tier upgrades.
-    if (isProductionEnvironment()) {
-      console.error(`🚨 [${source.toUpperCase()}] CRITICAL: Firestore transaction failed in PRODUCTION for subscription ${subscriptionId}:`, {
+    // FAIL CLOSED:
+    // Never upgrade subscriptions or write processedPaymentsStore when Firestore fails
+    // and durable ownership cannot be established.
+    if (isProductionEnvironment() || isPermissionError(err)) {
+      console.error(`🚨 [${source.toUpperCase()}] Firestore transaction failed for subscription ${subscriptionId}:`, {
         subscriptionId,
         paymentId,
         error: err?.message || String(err),
@@ -853,41 +938,9 @@ export async function fulfillSubscriptionPayment(
         alreadyProcessed: false,
         subscriptionId,
         paymentId,
-        error: "Production database transaction failed. Subscription tier was NOT upgraded. Please contact support.",
+        error: "Database transaction failed. Subscription tier was NOT upgraded. Please contact support.",
         errorCode: "DATABASE_TRANSACTION_FAILED",
         statusCode: 500
-      };
-    }
-
-    // NON-PRODUCTION DEV/SANDBOX ONLY FALLBACK:
-    // Restricted to non-production environments where Firestore Admin IAM may be unavailable.
-    if (isPermissionError(err)) {
-      console.info(`ℹ️ [NON-PROD DEV ONLY] [${source.toUpperCase()}] Applying non-production in-memory fallback for subscription:`, {
-        subscriptionId,
-        paymentId
-      });
-      const memSub = pendingSubscriptionsStore.get(subscriptionId);
-      const targetUserId = memSub?.userId || callerUserId || "unknown";
-      const planId = (memSub?.planId || planIdHint || "pro").toLowerCase();
-      const billingCycle = (memSub?.billingCycle || billingCycleHint || "monthly").toLowerCase();
-
-      processedPaymentsStore.set(paymentId, {
-        subscriptionId,
-        paymentId,
-        userId: targetUserId,
-        planId,
-        billingCycle,
-        status: "success"
-      });
-
-      return {
-        success: true,
-        alreadyProcessed: false,
-        subscriptionId,
-        paymentId,
-        userId: targetUserId,
-        planId,
-        billingCycle
       };
     }
     throw err;
@@ -1193,6 +1246,25 @@ export async function handleTerminalSubscriptionEvent(
         subscriptionId,
         userId: ownerUserId,
         errorCode: "OWNERSHIP_MISMATCH"
+      };
+    }
+
+    // If an immediate downgrade is already in progress, do not independently finalize
+    // or clear the durable downgrade intent; record provider confirmation for recovery.
+    if (subData.downgradeInProgress === true) {
+      tx.set(subRef, {
+        providerTerminalConfirmed: true,
+        providerTerminalEvent: event,
+        providerTerminalStatus: targetStatus,
+        providerTerminalConfirmedAtMs: nowMs,
+        updatedAt: FieldValue.serverTimestamp()
+      }, { merge: true });
+      return {
+        success: true,
+        subscriptionId,
+        userId: ownerUserId,
+        downgradedUser: false,
+        skippedUserDowngradeReason: "DOWNGRADE_IN_PROGRESS"
       };
     }
 
@@ -1539,4 +1611,431 @@ export async function cancelUserSubscription(
     cancelAtCycleEnd: true,
     message: "Subscription will be cancelled at the end of the current billing cycle."
   };
+}
+
+// =============================================================================
+// WORKSTREAM 4B BATCH 3: RECOVERABLE PERSONAL PAID-TO-FREE DOWNGRADE
+// =============================================================================
+
+export interface DowngradeSubscriptionClientLike {
+  subscriptions: {
+    cancel(subscriptionId: string, cancelAtCycleEnd?: boolean | number): Promise<any>;
+    fetch?(subscriptionId: string): Promise<any>;
+  };
+}
+
+export interface DowngradeUserPlanResult {
+  success: boolean;
+  statusCode: number;
+  plan?: "free";
+  previousPlan?: string;
+  subscriptionId?: string | null;
+  alreadyDowngraded?: boolean;
+  errorCode?: string;
+  message?: string;
+}
+
+const TERMINAL_RAZORPAY_SUBSCRIPTION_STATUSES = new Set([
+  "cancelled",
+  "completed",
+  "expired",
+  "halted"
+]);
+
+function isTerminalRazorpayStatus(status: unknown): boolean {
+  return typeof status === "string" && TERMINAL_RAZORPAY_SUBSCRIPTION_STATUSES.has(status.trim().toLowerCase());
+}
+
+/**
+ * Performs a 3-phase recoverable immediate paid-to-free downgrade:
+ * 1. Transaction 1: Persist durable downgrade intent & fence payment fulfillment.
+ * 2. External call (outside tx): Cancel subscription immediately at Razorpay and confirm terminal state.
+ * 3. Transaction 2: Atomically mark subscription cancelled and downgrade user to 'free' with SERVER_PLAN_LIMITS.free.
+ */
+export async function downgradeUserPlanToFree(
+  db: Firestore,
+  getRazorpayClient: () => DowngradeSubscriptionClientLike,
+  params: {
+    userId: string;
+    targetPlanId: string;
+    nowProvider?: () => number;
+    operationIdGenerator?: () => string;
+    logger?: (msg: string, meta?: any) => void;
+  }
+): Promise<DowngradeUserPlanResult> {
+  const {
+    userId,
+    targetPlanId,
+    nowProvider = () => Date.now(),
+    operationIdGenerator = () => `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
+    logger = console.error
+  } = params;
+
+  if (!userId || typeof userId !== "string") {
+    return {
+      success: false,
+      statusCode: 401,
+      errorCode: "UNAUTHENTICATED",
+      message: "Authentication required."
+    };
+  }
+
+  const normalizedTarget = typeof targetPlanId === "string" ? targetPlanId.trim().toLowerCase() : "";
+  if (normalizedTarget !== "free") {
+    return {
+      success: false,
+      statusCode: 400,
+      errorCode: "INVALID_DOWNGRADE_TARGET",
+      message: "Only immediate downgrade to 'free' is supported."
+    };
+  }
+
+  const userRef = db.collection("users").doc(userId);
+  const generatedOpId = operationIdGenerator();
+  const phase1NowMs = nowProvider();
+
+  // -------------------------------------------------------------------------
+  // Phase 1: Durable intent & fencing (Firestore Transaction 1)
+  // -------------------------------------------------------------------------
+  let phase1State: {
+    previousPlan: string;
+    subscriptionId: string | null;
+    operationId: string;
+    requestedAtMs: number;
+    alreadyFree: boolean;
+  };
+
+  try {
+    const tx1Result = await db.runTransaction(async (tx) => {
+      const userSnap = await tx.get(userRef);
+      if (!userSnap.exists) {
+        return {
+          ok: false as const,
+          statusCode: 404,
+          errorCode: "USER_NOT_FOUND",
+          message: "User profile not found."
+        };
+      }
+
+      const userData = userSnap.data() || {};
+      const currentPlan = typeof userData.plan === "string" ? userData.plan.trim().toLowerCase() : "";
+      if (!currentPlan || !(currentPlan in SERVER_PLAN_LIMITS)) {
+        return {
+          ok: false as const,
+          statusCode: 400,
+          errorCode: "INVALID_CURRENT_PLAN",
+          message: `Cannot downgrade from unrecognized plan '${currentPlan || "missing"}'.`
+        };
+      }
+
+      const rawSubId = typeof userData.subscriptionId === "string" ? userData.subscriptionId.trim() : "";
+      const subscriptionId = rawSubId.length > 0 ? rawSubId : null;
+
+      if (currentPlan === "free" && !subscriptionId && userData.downgradeInProgress !== true) {
+        return {
+          ok: false as const,
+          statusCode: 400,
+          errorCode: "ALREADY_FREE_PLAN",
+          message: "Target plan must be a lower tier for downgrades."
+        };
+      }
+
+      if (userData.downgradeInProgress === true && userData.downgradeTargetPlan && userData.downgradeTargetPlan !== "free") {
+        return {
+          ok: false as const,
+          statusCode: 409,
+          errorCode: "DOWNGRADE_CONFLICT",
+          message: "A different downgrade operation is already in progress."
+        };
+      }
+
+      let activeOpId = typeof userData.downgradeOperationId === "string" && userData.downgradeOperationId
+        ? userData.downgradeOperationId
+        : generatedOpId;
+      let requestedAtMs = typeof userData.downgradeRequestedAtMs === "number"
+        ? userData.downgradeRequestedAtMs
+        : phase1NowMs;
+
+      if (subscriptionId) {
+        const subRef = db.collection("subscriptions").doc(subscriptionId);
+        const subSnap = await tx.get(subRef);
+        if (subSnap.exists) {
+          const subData = subSnap.data() || {};
+          if (subData.userId && subData.userId !== userId) {
+            return {
+              ok: false as const,
+              statusCode: 403,
+              errorCode: "FORBIDDEN",
+              message: "Subscription does not belong to the authenticated user."
+            };
+          }
+          if (subData.downgradeInProgress === true) {
+            if (subData.downgradeTargetPlan && subData.downgradeTargetPlan !== "free") {
+              return {
+                ok: false as const,
+                statusCode: 409,
+                errorCode: "DOWNGRADE_CONFLICT",
+                message: "A different downgrade operation is already in progress on this subscription."
+              };
+            }
+            activeOpId = typeof subData.downgradeOperationId === "string" && subData.downgradeOperationId
+              ? subData.downgradeOperationId
+              : activeOpId;
+            requestedAtMs = typeof subData.downgradeRequestedAtMs === "number"
+              ? subData.downgradeRequestedAtMs
+              : requestedAtMs;
+          }
+
+          const existingTerminalTs = typeof subData.terminalEventTimestampMs === "number"
+            ? subData.terminalEventTimestampMs
+            : 0;
+
+          tx.set(subRef, {
+            downgradeInProgress: true,
+            downgradeTargetPlan: "free",
+            downgradeOperationId: activeOpId,
+            downgradeRequestedAtMs: requestedAtMs,
+            terminalEventTimestampMs: Math.max(existingTerminalTs, requestedAtMs),
+            updatedAt: FieldValue.serverTimestamp()
+          }, { merge: true });
+        }
+      }
+
+      tx.set(userRef, {
+        downgradeInProgress: true,
+        downgradeTargetPlan: "free",
+        downgradeOperationId: activeOpId,
+        downgradeRequestedAtMs: requestedAtMs
+      }, { merge: true });
+
+      return {
+        ok: true as const,
+        previousPlan: currentPlan,
+        subscriptionId,
+        operationId: activeOpId,
+        requestedAtMs,
+        alreadyFree: currentPlan === "free"
+      };
+    });
+
+    if (!tx1Result.ok) {
+      return {
+        success: false,
+        statusCode: tx1Result.statusCode,
+        errorCode: tx1Result.errorCode,
+        message: tx1Result.message
+      };
+    }
+
+    phase1State = tx1Result;
+  } catch (err: any) {
+    logger("Phase 1 downgrade intent persistence failed:", { userId, error: err?.message || String(err) });
+    return {
+      success: false,
+      statusCode: 500,
+      errorCode: "DOWNGRADE_INTENT_FAILED",
+      message: "Database error while initiating downgrade."
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 2: Razorpay immediate cancellation (Outside all Firestore transactions)
+  // -------------------------------------------------------------------------
+  if (phase1State.subscriptionId) {
+    let razorpayClient: DowngradeSubscriptionClientLike;
+    try {
+      razorpayClient = getRazorpayClient();
+    } catch (cfgErr: any) {
+      logger("Razorpay client unavailable during downgrade:", {
+        userId,
+        subscriptionId: phase1State.subscriptionId,
+        error: cfgErr?.message || String(cfgErr)
+      });
+      return {
+        success: false,
+        statusCode: 503,
+        errorCode: "PAYMENT_PROVIDER_UNAVAILABLE",
+        message: "Payment provider is unavailable; downgrade remains pending and can be retried."
+      };
+    }
+
+    const subId = phase1State.subscriptionId;
+    let providerConfirmedTerminal = false;
+
+    try {
+      const cancelRes = await razorpayClient.subscriptions.cancel(subId, false);
+      if (isTerminalRazorpayStatus(cancelRes?.status)) {
+        providerConfirmedTerminal = true;
+      } else if (typeof razorpayClient.subscriptions?.fetch === "function") {
+        const fetched = await razorpayClient.subscriptions.fetch(subId);
+        providerConfirmedTerminal = isTerminalRazorpayStatus(fetched?.status);
+      }
+    } catch (cancelErr: any) {
+      // Do not assume HTTP 400 means cancelled; fetch authoritative provider state.
+      if (typeof razorpayClient.subscriptions?.fetch === "function") {
+        try {
+          const fetched = await razorpayClient.subscriptions.fetch(subId);
+          if (isTerminalRazorpayStatus(fetched?.status)) {
+            providerConfirmedTerminal = true;
+          }
+        } catch (fetchErr: any) {
+          logger("Razorpay subscription fetch fallback failed during downgrade:", {
+            userId,
+            subscriptionId: subId,
+            cancelError: cancelErr?.message || cancelErr?.error?.description || String(cancelErr),
+            fetchError: fetchErr?.message || fetchErr?.error?.description || String(fetchErr)
+          });
+        }
+      }
+
+      if (!providerConfirmedTerminal) {
+        logger("Razorpay immediate subscription cancellation failed:", {
+          userId,
+          subscriptionId: subId,
+          error: cancelErr?.message || cancelErr?.error?.description || String(cancelErr)
+        });
+        return {
+          success: false,
+          statusCode: 502,
+          errorCode: "RAZORPAY_CANCEL_FAILED",
+          message: "Unable to confirm subscription cancellation with payment provider. Downgrade remains pending; please retry."
+        };
+      }
+    }
+
+    if (!providerConfirmedTerminal) {
+      return {
+        success: false,
+        statusCode: 502,
+        errorCode: "RAZORPAY_CANCEL_NOT_CONFIRMED",
+        message: "Payment provider did not confirm a terminal subscription state. Downgrade remains pending; please retry."
+      };
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 3: Atomic Firestore finalization (Firestore Transaction 2)
+  // -------------------------------------------------------------------------
+  try {
+    const finalNowMs = nowProvider();
+    const freeLimits = SERVER_PLAN_LIMITS.free;
+
+    const tx2Result = await db.runTransaction(async (tx) => {
+      const userSnap = await tx.get(userRef);
+      if (!userSnap.exists) {
+        return {
+          ok: false as const,
+          statusCode: 404,
+          errorCode: "USER_NOT_FOUND",
+          message: "User profile not found during finalization."
+        };
+      }
+
+      const userData = userSnap.data() || {};
+
+      // Already finalized by a concurrent or prior retry
+      if (userData.plan === "free" && !userData.subscriptionId && userData.downgradeInProgress !== true) {
+        return {
+          ok: true as const,
+          alreadyDowngraded: true
+        };
+      }
+
+      if (userData.downgradeInProgress === true && userData.downgradeOperationId && userData.downgradeOperationId !== phase1State.operationId) {
+        return {
+          ok: false as const,
+          statusCode: 409,
+          errorCode: "DOWNGRADE_CONFLICT",
+          message: "Downgrade intent belongs to another operation."
+        };
+      }
+
+      if (phase1State.subscriptionId) {
+        const subRef = db.collection("subscriptions").doc(phase1State.subscriptionId);
+        const subSnap = await tx.get(subRef);
+
+        if (userData.subscriptionId && userData.subscriptionId !== phase1State.subscriptionId) {
+          return {
+            ok: false as const,
+            statusCode: 409,
+            errorCode: "SUBSCRIPTION_CHANGED",
+            message: "User subscription changed during downgrade."
+          };
+        }
+
+        if (subSnap.exists) {
+          const subData = subSnap.data() || {};
+          if (subData.downgradeInProgress === true && subData.downgradeOperationId && subData.downgradeOperationId !== phase1State.operationId) {
+            return {
+              ok: false as const,
+              statusCode: 409,
+              errorCode: "DOWNGRADE_CONFLICT",
+              message: "Subscription downgrade intent belongs to another operation."
+            };
+          }
+
+          const existingTerminalTs = typeof subData.terminalEventTimestampMs === "number"
+            ? subData.terminalEventTimestampMs
+            : 0;
+
+          tx.set(subRef, {
+            status: "cancelled",
+            downgradeInProgress: false,
+            permanentlyDowngraded: true,
+            downgradeCompletedAtMs: finalNowMs,
+            cancelledAt: FieldValue.serverTimestamp(),
+            terminalEventTimestampMs: Math.max(existingTerminalTs, phase1State.requestedAtMs, finalNowMs),
+            updatedAt: FieldValue.serverTimestamp()
+          }, { merge: true });
+        }
+      }
+
+      tx.set(userRef, {
+        plan: "free",
+        monthlyMinuteLimit: freeLimits.minutes,
+        monthlyThinkingLimit: freeLimits.thinking,
+        subscriptionId: null,
+        subscriptionStatus: "free",
+        downgradeInProgress: false,
+        downgradedAt: FieldValue.serverTimestamp(),
+        lastDowngradedAt: FieldValue.serverTimestamp()
+      }, { merge: true });
+
+      return {
+        ok: true as const,
+        alreadyDowngraded: false
+      };
+    });
+
+    if (!tx2Result.ok) {
+      return {
+        success: false,
+        statusCode: tx2Result.statusCode,
+        errorCode: tx2Result.errorCode,
+        message: tx2Result.message
+      };
+    }
+
+    return {
+      success: true,
+      statusCode: 200,
+      plan: "free",
+      previousPlan: phase1State.previousPlan,
+      subscriptionId: null,
+      alreadyDowngraded: tx2Result.alreadyDowngraded,
+      message: "Successfully downgraded to free"
+    };
+  } catch (err: any) {
+    logger("Phase 3 downgrade finalization failed:", {
+      userId,
+      subscriptionId: phase1State.subscriptionId,
+      error: err?.message || String(err)
+    });
+    return {
+      success: false,
+      statusCode: 500,
+      errorCode: "DATABASE_FINALIZATION_FAILED",
+      message: "Subscription was cancelled with provider, but saving downgrade state failed. Please retry."
+    };
+  }
 }

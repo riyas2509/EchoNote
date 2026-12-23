@@ -6641,6 +6641,843 @@ async function runTests() {
     assert.strictEqual(conflict.errorCode, 'RESERVATION_IN_INTEGRITY_HOLD');
   });
 
+  // --------------------------------------------------------------------------
+  // TC-105 to TC-116: Workstream 4B Batch 5 — Authoritative Entitlement Alignment
+  // --------------------------------------------------------------------------
+  await test('TC-105: Active Pro subscription with future expiry grants paid monthly quota', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+    const now = Date.now();
+    setupUser(db, 'user-ent-105', {
+      plan: 'pro',
+      monthlyMinuteLimit: 1200,
+      monthlyMinutesUsed: 0,
+      subscriptionId: 'sub-ent-105',
+    });
+    db.setDocDirect('subscriptions', 'sub-ent-105', {
+      subscriptionId: 'sub-ent-105',
+      userId: 'user-ent-105',
+      status: 'active',
+      currentPeriodEnd: new Date(now + 86400_000).toISOString(),
+    });
+
+    const status = await service.getUserQuotaStatus('user-ent-105');
+    assert.strictEqual(status.plan, 'pro');
+    assert.strictEqual(status.monthlyLimit, 1200);
+    assert.strictEqual(status.availableMinutes, 1200);
+
+    const res = await service.reserveQuota({
+      userId: 'user-ent-105',
+      reservationId: 'res-ent-105',
+      estimatedMinutes: 500,
+      now,
+    });
+    assert.strictEqual(res.success, true);
+    const rec = db.getDocDirect(QUOTA_RESERVATIONS_COLLECTION, 'user-ent-105_res-ent-105');
+    assert.strictEqual(rec?.billingPeriodSnapshot?.plan, 'pro');
+    assert.strictEqual(rec?.billingPeriodSnapshot?.monthlyMinuteLimit, 1200);
+  });
+
+  await test('TC-106: Expired Pro subscription caps monthly base entitlement at 60 despite stored 1200', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+    const now = 1_760_000_000_000;
+    setupUser(db, 'user-ent-106', {
+      plan: 'pro',
+      monthlyMinuteLimit: 1200,
+      monthlyMinutesUsed: 0,
+      subscriptionId: 'sub-ent-106',
+    });
+    db.setDocDirect('subscriptions', 'sub-ent-106', {
+      subscriptionId: 'sub-ent-106',
+      userId: 'user-ent-106',
+      status: 'active',
+      currentPeriodEnd: new Date(now - 1000).toISOString(),
+    });
+
+    const status = await service.getUserQuotaStatus('user-ent-106');
+    assert.strictEqual(status.plan, 'free');
+    assert.strictEqual(status.monthlyLimit, 60);
+    assert.strictEqual(status.availableMinutes, 60);
+
+    const resDenied = await service.reserveQuota({
+      userId: 'user-ent-106',
+      reservationId: 'res-ent-106-over',
+      estimatedMinutes: 75,
+      now,
+    });
+    assert.strictEqual(resDenied.success, false);
+    assert.strictEqual(resDenied.errorCode, 'INSUFFICIENT_QUOTA');
+
+    const resAllowed = await service.reserveQuota({
+      userId: 'user-ent-106',
+      reservationId: 'res-ent-106-ok',
+      estimatedMinutes: 50,
+      now,
+    });
+    assert.strictEqual(resAllowed.success, true);
+    const rec = db.getDocDirect(QUOTA_RESERVATIONS_COLLECTION, 'user-ent-106_res-ent-106-ok');
+    assert.strictEqual(rec?.billingPeriodSnapshot?.plan, 'free');
+    assert.strictEqual(rec?.billingPeriodSnapshot?.monthlyMinuteLimit, 60);
+  });
+
+  await test('TC-107: Terminal statuses (cancelled, expired, halted) resolve to Free entitlement', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+    const now = Date.now();
+
+    for (const termStatus of ['cancelled', 'expired', 'halted']) {
+      const uid = `user-ent-107-${termStatus}`;
+      const subId = `sub-ent-107-${termStatus}`;
+      setupUser(db, uid, {
+        plan: 'team',
+        monthlyMinuteLimit: 5000,
+        monthlyMinutesUsed: 0,
+        subscriptionId: subId,
+      });
+      db.setDocDirect('subscriptions', subId, {
+        subscriptionId: subId,
+        userId: uid,
+        status: termStatus,
+        currentPeriodEnd: new Date(now + 86400_000).toISOString(),
+      });
+
+      const status = await service.getUserQuotaStatus(uid);
+      assert.strictEqual(status.plan, 'free');
+      assert.strictEqual(status.monthlyLimit, 60);
+
+      const res = await service.reserveQuota({
+        userId: uid,
+        reservationId: `res-${termStatus}`,
+        estimatedMinutes: 100,
+        now,
+      });
+      assert.strictEqual(res.success, false);
+      assert.strictEqual(res.errorCode, 'INSUFFICIENT_QUOTA');
+    }
+  });
+
+  await test('TC-108: Top-up balances remain available after subscription expiry or terminal downgrade', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+    const now = 1_760_000_000_000;
+    setupUser(db, 'user-ent-108', {
+      plan: 'pro',
+      monthlyMinuteLimit: 1200,
+      monthlyMinutesUsed: 60,
+      minuteTopupBalance: 200,
+      extraMinutes: 200,
+      subscriptionId: 'sub-ent-108',
+    });
+    db.setDocDirect('subscriptions', 'sub-ent-108', {
+      subscriptionId: 'sub-ent-108',
+      userId: 'user-ent-108',
+      status: 'cancelled',
+      currentPeriodEnd: new Date(now - 5000).toISOString(),
+    });
+
+    const status = await service.getUserQuotaStatus('user-ent-108');
+    assert.strictEqual(status.plan, 'free');
+    assert.strictEqual(status.monthlyLimit, 60);
+    assert.strictEqual(status.topupBalance, 200);
+    assert.strictEqual(status.availableMinutes, 200);
+
+    const res = await service.reserveQuota({
+      userId: 'user-ent-108',
+      reservationId: 'res-ent-108',
+      estimatedMinutes: 150,
+      now,
+    });
+    assert.strictEqual(res.success, true);
+  });
+
+  await test('TC-109: Missing referenced subscription document fails closed without reservation or balance mutation', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+    setupUser(db, 'user-ent-109', {
+      plan: 'pro',
+      monthlyMinuteLimit: 1200,
+      subscriptionId: 'sub-missing-109',
+    });
+
+    const res = await service.reserveQuota({
+      userId: 'user-ent-109',
+      reservationId: 'res-ent-109',
+      estimatedMinutes: 10,
+    });
+    assert.strictEqual(res.success, false);
+    assert.strictEqual(res.errorCode, 'SUBSCRIPTION_NOT_FOUND');
+    assert.strictEqual(db.getDocDirect(USERS_COLLECTION, 'user-ent-109')?.transcriptionReservedMinutes, 0);
+    assert.strictEqual(db.getDocDirect(QUOTA_RESERVATIONS_COLLECTION, 'user-ent-109_res-ent-109'), undefined);
+
+    await assert.rejects(
+      () => service.getUserQuotaStatus('user-ent-109'),
+      /SUBSCRIPTION_NOT_FOUND/
+    );
+  });
+
+  await test('TC-110: Invalid subscription status or malformed expiry fails closed', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+
+    setupUser(db, 'user-ent-110a', { plan: 'pro', monthlyMinuteLimit: 1200, subscriptionId: 'sub-ent-110a' });
+    db.setDocDirect('subscriptions', 'sub-ent-110a', {
+      subscriptionId: 'sub-ent-110a',
+      userId: 'user-ent-110a',
+      status: 'bogus_status',
+      currentPeriodEnd: '2099-01-01T00:00:00.000Z',
+    });
+    const resStatus = await service.reserveQuota({ userId: 'user-ent-110a', reservationId: 'r1', estimatedMinutes: 10 });
+    assert.strictEqual(resStatus.success, false);
+    assert.strictEqual(resStatus.errorCode, 'SUBSCRIPTION_STATUS_INVALID');
+    await assert.rejects(() => service.getUserQuotaStatus('user-ent-110a'), /SUBSCRIPTION_STATUS_INVALID/);
+
+    setupUser(db, 'user-ent-110b', { plan: 'pro', monthlyMinuteLimit: 1200, subscriptionId: 'sub-ent-110b' });
+    db.setDocDirect('subscriptions', 'sub-ent-110b', {
+      subscriptionId: 'sub-ent-110b',
+      userId: 'user-ent-110b',
+      status: 'active',
+      currentPeriodEnd: 'not-a-valid-date',
+    });
+    const resExp = await service.reserveQuota({ userId: 'user-ent-110b', reservationId: 'r2', estimatedMinutes: 10 });
+    assert.strictEqual(resExp.success, false);
+    assert.strictEqual(resExp.errorCode, 'SUBSCRIPTION_EXPIRY_INVALID');
+    await assert.rejects(() => service.getUserQuotaStatus('user-ent-110b'), /SUBSCRIPTION_EXPIRY_INVALID/);
+  });
+
+  await test('TC-111: Stored Free plan with stale monthlyMinuteLimit 5000 is capped at 60', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+    setupUser(db, 'user-ent-111', {
+      plan: 'free',
+      monthlyMinuteLimit: 5000,
+      monthlyMinutesUsed: 0,
+    });
+
+    const status = await service.getUserQuotaStatus('user-ent-111');
+    assert.strictEqual(status.plan, 'free');
+    assert.strictEqual(status.monthlyLimit, 60);
+    assert.strictEqual(status.availableMinutes, 60);
+
+    const resOver = await service.reserveQuota({
+      userId: 'user-ent-111',
+      reservationId: 'res-ent-111',
+      estimatedMinutes: 61,
+    });
+    assert.strictEqual(resOver.success, false);
+    assert.strictEqual(resOver.errorCode, 'INSUFFICIENT_QUOTA');
+  });
+
+  await test('TC-112: Lower Free monthly limits (including zero) remain respected', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+
+    setupUser(db, 'user-ent-112a', { plan: 'free', monthlyMinuteLimit: 0, monthlyMinutesUsed: 0 });
+    const statusZero = await service.getUserQuotaStatus('user-ent-112a');
+    assert.strictEqual(statusZero.monthlyLimit, 0);
+    assert.strictEqual(statusZero.availableMinutes, 0);
+
+    setupUser(db, 'user-ent-112b', { plan: 'free', monthlyMinuteLimit: 25, monthlyMinutesUsed: 0 });
+    const status25 = await service.getUserQuotaStatus('user-ent-112b');
+    assert.strictEqual(status25.monthlyLimit, 25);
+    assert.strictEqual(status25.availableMinutes, 25);
+  });
+
+  await test('TC-113: Legacy Pro user without subscriptionId retains existing behavior', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+    setupUser(db, 'user-ent-113', {
+      plan: 'pro',
+      monthlyMinuteLimit: 1200,
+      monthlyMinutesUsed: 100,
+    });
+
+    const status = await service.getUserQuotaStatus('user-ent-113');
+    assert.strictEqual(status.plan, 'pro');
+    assert.strictEqual(status.monthlyLimit, 1200);
+    assert.strictEqual(status.availableMinutes, 1100);
+
+    const res = await service.reserveQuota({
+      userId: 'user-ent-113',
+      reservationId: 'res-ent-113',
+      estimatedMinutes: 200,
+    });
+    assert.strictEqual(res.success, true);
+  });
+
+  await test('TC-114: Existing reservation created before expiry can still be committed successfully', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+    const t0 = 1_760_000_000_000;
+    const expiryMs = t0 + 60_000;
+
+    setupUser(db, 'user-ent-114', {
+      plan: 'pro',
+      monthlyMinuteLimit: 1200,
+      monthlyMinutesUsed: 0,
+      subscriptionId: 'sub-ent-114',
+    });
+    db.setDocDirect('subscriptions', 'sub-ent-114', {
+      subscriptionId: 'sub-ent-114',
+      userId: 'user-ent-114',
+      status: 'active',
+      currentPeriodEnd: new Date(expiryMs).toISOString(),
+    });
+
+    const res = await service.reserveQuota({
+      userId: 'user-ent-114',
+      reservationId: 'res-ent-114',
+      estimatedMinutes: 100,
+      now: t0,
+    });
+    assert.strictEqual(res.success, true);
+
+    // Subscription expires after reservation was created
+    const settleRes = await service.settleQuota({
+      userId: 'user-ent-114',
+      reservationId: 'res-ent-114',
+      operationId: res.operationId!,
+      actualMinutes: 80,
+      now: expiryMs + 10_000,
+    });
+    assert.strictEqual(settleRes.success, true);
+    assert.strictEqual(settleRes.monthlyMinutesUsed, 80);
+    assert.strictEqual(db.getDocDirect(USERS_COLLECTION, 'user-ent-114')?.transcriptionReservedMinutes, 0);
+  });
+
+  // --------------------------------------------------------------------------
+  // TC-115 to TC-118: Batch 5 Corrective Pass 1 — Snapshot Entitlement Preservation
+  // --------------------------------------------------------------------------
+  await test('TC-115: Ordinary settlement after profile downgrade uses recorded snapshot entitlement', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+    const t0 = Date.now();
+
+    setupUser(db, 'user-ent-115', {
+      plan: 'pro',
+      monthlyMinuteLimit: 1200,
+      monthlyMinutesUsed: 50,
+      minuteTopupBalance: 100,
+      extraMinutes: 100,
+      subscriptionId: 'sub-ent-115',
+    });
+    db.setDocDirect('subscriptions', 'sub-ent-115', {
+      subscriptionId: 'sub-ent-115',
+      userId: 'user-ent-115',
+      status: 'active',
+      currentPeriodEnd: new Date(t0 + 86400_000).toISOString(),
+    });
+
+    const res = await service.reserveQuota({
+      userId: 'user-ent-115',
+      reservationId: 'res-ent-115',
+      estimatedMinutes: 100,
+      now: t0,
+    });
+    assert.strictEqual(res.success, true);
+
+    // Simulate completed immediate downgrade while inference is running
+    db.setDocDirect(USERS_COLLECTION, 'user-ent-115', {
+      ...db.getDocDirect(USERS_COLLECTION, 'user-ent-115'),
+      plan: 'free',
+      monthlyMinuteLimit: 60,
+      subscriptionId: null,
+    });
+
+    // Actual duration 120m exceeds estimate (100m) and Free limit (60m),
+    // but fits within recorded Pro snapshot (1200m - 50m used = 1150m available monthly)
+    const settleRes = await service.settleQuota({
+      userId: 'user-ent-115',
+      reservationId: 'res-ent-115',
+      operationId: res.operationId!,
+      actualMinutes: 120,
+      now: t0 + 5000,
+    });
+    assert.strictEqual(settleRes.success, true);
+    assert.strictEqual(settleRes.monthlyMinutesUsed, 170);
+    assert.strictEqual(settleRes.minuteTopupBalance, 100);
+
+    const userAfter = db.getDocDirect(USERS_COLLECTION, 'user-ent-115');
+    assert.strictEqual(userAfter?.plan, 'free');
+    assert.strictEqual(userAfter?.monthlyMinuteLimit, 60);
+    assert.strictEqual(userAfter?.transcriptionReservedMinutes, 0);
+    assert.strictEqual(userAfter?.minuteTopupBalance, 100);
+  });
+
+  await test('TC-116: Recovery settlement after profile downgrade uses recorded snapshot entitlement', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+    const t0 = Date.now() - 20_000;
+
+    setupUser(db, 'user-ent-116', {
+      plan: 'pro',
+      monthlyMinuteLimit: 1200,
+      monthlyMinutesUsed: 50,
+      minuteTopupBalance: 100,
+      extraMinutes: 100,
+      subscriptionId: 'sub-ent-116',
+    });
+    db.setDocDirect('subscriptions', 'sub-ent-116', {
+      subscriptionId: 'sub-ent-116',
+      userId: 'user-ent-116',
+      status: 'active',
+      currentPeriodEnd: new Date(t0 + 86400_000).toISOString(),
+    });
+
+    const res = await service.reserveQuota({
+      userId: 'user-ent-116',
+      reservationId: 'res-ent-116',
+      estimatedMinutes: 100,
+      leaseDurationMs: 1000,
+      now: t0,
+    });
+    assert.strictEqual(res.success, true);
+
+    const infRes = await service.startInference({
+      userId: 'user-ent-116',
+      reservationId: 'res-ent-116',
+      operationId: res.operationId!,
+      leaseDurationMs: 1000,
+      now: t0 + 100,
+    });
+    assert.strictEqual(infRes.success, true);
+
+    // Transition to recovery_required via reaper after lease expires
+    await service.reapExpiredReservations({ now: t0 + 5000 });
+    const recMid = db.getDocDirect(QUOTA_RESERVATIONS_COLLECTION, 'user-ent-116_res-ent-116');
+    assert.strictEqual(recMid?.status, 'recovery_required');
+
+    // Simulate completed downgrade to Free
+    db.setDocDirect(USERS_COLLECTION, 'user-ent-116', {
+      ...db.getDocDirect(USERS_COLLECTION, 'user-ent-116'),
+      plan: 'free',
+      monthlyMinuteLimit: 60,
+      subscriptionId: null,
+    });
+
+    // Record verified late completion evidence (120m = 7200s) before acquiring reconciliation lock
+    const evRes = await service.recordLateCompletionEvidence({
+      userId: 'user-ent-116',
+      reservationId: 'res-ent-116',
+      inferenceOperationId: infRes.inferenceOperationId!,
+      audioDurationSeconds: 120 * 60,
+      now: t0 + 5500,
+    });
+    assert.strictEqual(evRes.success, true, `evRes failed: ${JSON.stringify(evRes)}`);
+
+    const lock = await service.acquireQuotaReconciliationLock({
+      userId: 'user-ent-116',
+      lockedByHuman: 'admin',
+      lockedByService: 'reconciler',
+      leaseDurationMs: 60_000,
+      now: t0 + 6000,
+    });
+    assert.strictEqual(lock.success, true, `lock failed: ${JSON.stringify(lock)}`);
+
+    const recSettle = await service.reconcileRecoveryReservation({
+      userId: 'user-ent-116',
+      reservationId: 'res-ent-116',
+      outcome: 'settled',
+      expectedRecoveryGeneration: recMid!.recoveryGeneration!,
+      inferenceOperationId: infRes.inferenceOperationId!,
+      reconciliationLockCredentials: { lockId: lock.lockId!, fencingToken: lock.fencingToken! },
+      now: t0 + 6200,
+    });
+    assert.strictEqual(recSettle.success, true, `recSettle failed: ${JSON.stringify(recSettle)}`);
+    assert.strictEqual(recSettle.monthlyMinutesUsed, 170);
+    assert.strictEqual(recSettle.minuteTopupBalance, 100);
+
+    const userAfter = db.getDocDirect(USERS_COLLECTION, 'user-ent-116');
+    assert.strictEqual(userAfter?.plan, 'free');
+    assert.strictEqual(userAfter?.monthlyMinuteLimit, 60);
+    assert.strictEqual(userAfter?.transcriptionReservedMinutes, 0);
+  });
+
+  await test('TC-117: New reservation after downgrade cannot reuse old paid reservation snapshot', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+    const t0 = Date.now();
+
+    setupUser(db, 'user-ent-117', {
+      plan: 'pro',
+      monthlyMinuteLimit: 1200,
+      monthlyMinutesUsed: 0,
+      subscriptionId: 'sub-ent-117',
+    });
+    db.setDocDirect('subscriptions', 'sub-ent-117', {
+      subscriptionId: 'sub-ent-117',
+      userId: 'user-ent-117',
+      status: 'active',
+      currentPeriodEnd: new Date(t0 + 86400_000).toISOString(),
+    });
+
+    const oldRes = await service.reserveQuota({
+      userId: 'user-ent-117',
+      reservationId: 'res-ent-117-old',
+      estimatedMinutes: 10,
+      now: t0,
+    });
+    assert.strictEqual(oldRes.success, true);
+
+    // Downgrade subscription & user to Free
+    db.setDocDirect('subscriptions', 'sub-ent-117', {
+      subscriptionId: 'sub-ent-117',
+      userId: 'user-ent-117',
+      status: 'cancelled',
+      currentPeriodEnd: new Date(t0 - 1000).toISOString(),
+    });
+    db.setDocDirect(USERS_COLLECTION, 'user-ent-117', {
+      ...db.getDocDirect(USERS_COLLECTION, 'user-ent-117'),
+      plan: 'free',
+      monthlyMinuteLimit: 60,
+    });
+
+    const newRes = await service.reserveQuota({
+      userId: 'user-ent-117',
+      reservationId: 'res-ent-117-new',
+      estimatedMinutes: 100,
+      now: t0 + 1000,
+    });
+    assert.strictEqual(newRes.success, false);
+    assert.strictEqual(newRes.errorCode, 'INSUFFICIENT_QUOTA');
+  });
+
+  await test('TC-118: Legacy or malformed reservation snapshot falls back safely without inventing paid entitlement', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+    const t0 = Date.now();
+
+    setupUser(db, 'user-ent-118', {
+      plan: 'free',
+      monthlyMinuteLimit: 60,
+      monthlyMinutesUsed: 0,
+      transcriptionReservedMinutes: 20,
+    });
+    // Legacy reservation without billingPeriodSnapshot
+    db.setDocDirect(QUOTA_RESERVATIONS_COLLECTION, 'user-ent-118_res-legacy', {
+      reservationId: 'res-legacy',
+      userId: 'user-ent-118',
+      reservationKey: 'user-ent-118_res-legacy',
+      operationId: 'op-legacy-118',
+      estimatedMinutes: 20,
+      status: 'reserved',
+      leaseExpiresAt: t0 + 60_000,
+      createdAt: new Date(t0).toISOString(),
+      updatedAt: new Date(t0).toISOString(),
+    });
+
+    // Excess usage above Free 60m limit must be rejected (cannot invent paid entitlement)
+    const overSettle = await service.settleQuota({
+      userId: 'user-ent-118',
+      reservationId: 'res-legacy',
+      operationId: 'op-legacy-118',
+      actualMinutes: 80,
+      now: t0 + 1000,
+    });
+    assert.strictEqual(overSettle.success, false);
+    assert.strictEqual(overSettle.errorCode, 'INSUFFICIENT_QUOTA_FOR_EXCESS_USAGE');
+
+    // Within Free 60m limit settles cleanly
+    const okSettle = await service.settleQuota({
+      userId: 'user-ent-118',
+      reservationId: 'res-legacy',
+      operationId: 'op-legacy-118',
+      actualMinutes: 20,
+      now: t0 + 2000,
+    });
+    assert.strictEqual(okSettle.success, true);
+    assert.strictEqual(okSettle.monthlyMinutesUsed, 20);
+  });
+
+  // --------------------------------------------------------------------------
+  // TC-119 to TC-125: Batch 5 Corrective Pass 2 — Cross-Period & Malformed Snapshots
+  // --------------------------------------------------------------------------
+  await test('TC-119: Cross-period ordinary settlement with allowCrossPeriod=false rejects BILLING_PERIOD_CHANGED', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+    const t0 = Date.now() - 10_000;
+
+    setupUser(db, 'user-ent-119', {
+      plan: 'pro',
+      monthlyMinuteLimit: 1200,
+      monthlyMinutesUsed: 0,
+      subscriptionId: 'sub-ent-119',
+      subscriptionStartDate: '2026-10-01T00:00:00.000Z',
+      nextRefreshDate: '2026-11-01T00:00:00.000Z',
+    });
+    db.setDocDirect('subscriptions', 'sub-ent-119', {
+      subscriptionId: 'sub-ent-119',
+      userId: 'user-ent-119',
+      status: 'active',
+      currentPeriodEnd: new Date(t0 + 86400_000).toISOString(),
+    });
+
+    const res = await service.reserveQuota({
+      userId: 'user-ent-119',
+      reservationId: 'res-ent-119',
+      estimatedMinutes: 40,
+      now: t0,
+    });
+    assert.strictEqual(res.success, true);
+
+    // Rollover to a new billing period where user is Free
+    setupUser(db, 'user-ent-119', {
+      plan: 'free',
+      monthlyMinuteLimit: 60,
+      monthlyMinutesUsed: 0,
+      transcriptionReservedMinutes: 40,
+      subscriptionId: null,
+      subscriptionStartDate: '2026-11-01T00:00:00.000Z',
+      nextRefreshDate: '2026-12-01T00:00:00.000Z',
+    });
+
+    const strictSettle = await service.settleQuota({
+      userId: 'user-ent-119',
+      reservationId: 'res-ent-119',
+      operationId: res.operationId!,
+      actualMinutes: 40,
+      allowCrossBillingPeriodSettlement: false,
+      now: t0 + 5000,
+    });
+    assert.strictEqual(strictSettle.success, false);
+    assert.strictEqual(strictSettle.errorCode, 'BILLING_PERIOD_CHANGED');
+    assert.strictEqual(strictSettle.billingPeriodReconciliationRequired, true);
+    assert.strictEqual(db.getDocDirect(USERS_COLLECTION, 'user-ent-119')?.transcriptionReservedMinutes, 40);
+    assert.strictEqual(db.getDocDirect(USERS_COLLECTION, 'user-ent-119')?.monthlyMinutesUsed, 0);
+  });
+
+  await test('TC-120: Cross-period ordinary settlement with allowCrossPeriod=true uses current-period Free entitlement, not old Pro snapshot', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+    const t0 = Date.now() - 10_000;
+
+    setupUser(db, 'user-ent-120', {
+      plan: 'pro',
+      monthlyMinuteLimit: 1200,
+      monthlyMinutesUsed: 0,
+      minuteTopupBalance: 30,
+      extraMinutes: 30,
+      subscriptionId: 'sub-ent-120',
+      subscriptionStartDate: '2026-10-01T00:00:00.000Z',
+      nextRefreshDate: '2026-11-01T00:00:00.000Z',
+    });
+    db.setDocDirect('subscriptions', 'sub-ent-120', {
+      subscriptionId: 'sub-ent-120',
+      userId: 'user-ent-120',
+      status: 'active',
+      currentPeriodEnd: new Date(t0 + 86400_000).toISOString(),
+    });
+
+    const res = await service.reserveQuota({
+      userId: 'user-ent-120',
+      reservationId: 'res-ent-120',
+      estimatedMinutes: 50,
+      now: t0,
+    });
+    assert.strictEqual(res.success, true);
+
+    // Rollover to new billing period on Free (60m monthly + 30m top-up = 90m total)
+    setupUser(db, 'user-ent-120', {
+      plan: 'free',
+      monthlyMinuteLimit: 60,
+      monthlyMinutesUsed: 0,
+      minuteTopupBalance: 30,
+      extraMinutes: 30,
+      transcriptionReservedMinutes: 50,
+      subscriptionId: null,
+      subscriptionStartDate: '2026-11-01T00:00:00.000Z',
+      nextRefreshDate: '2026-12-01T00:00:00.000Z',
+    });
+
+    // 120m would fit in old Pro snapshot (1200m), but must be rejected under new-period Free (60m + 30m = 90m)
+    const overSettle = await service.settleQuota({
+      userId: 'user-ent-120',
+      reservationId: 'res-ent-120',
+      operationId: res.operationId!,
+      actualMinutes: 120,
+      allowCrossBillingPeriodSettlement: true,
+      now: t0 + 4000,
+    });
+    assert.strictEqual(overSettle.success, false);
+    assert.strictEqual(overSettle.errorCode, 'INSUFFICIENT_QUOTA_FOR_EXCESS_USAGE');
+
+    // 80m uses 60m monthly + 20m top-up (leaving 10m top-up)
+    const okSettle = await service.settleQuota({
+      userId: 'user-ent-120',
+      reservationId: 'res-ent-120',
+      operationId: res.operationId!,
+      actualMinutes: 80,
+      allowCrossBillingPeriodSettlement: true,
+      now: t0 + 5000,
+    });
+    assert.strictEqual(okSettle.success, true);
+    assert.strictEqual(okSettle.billingPeriodRolloverDetected, true);
+    assert.strictEqual(okSettle.monthlyMinutesUsed, 60);
+    assert.strictEqual(okSettle.minuteTopupBalance, 10);
+
+    const userAfter = db.getDocDirect(USERS_COLLECTION, 'user-ent-120');
+    assert.strictEqual(userAfter?.plan, 'free');
+    assert.strictEqual(userAfter?.monthlyMinuteLimit, 60);
+    assert.strictEqual(userAfter?.monthlyMinutesUsed, 60);
+    assert.strictEqual(userAfter?.minuteTopupBalance, 10);
+    assert.strictEqual(userAfter?.transcriptionReservedMinutes, 0);
+  });
+
+  await test('TC-121: Cross-period recovery settlement uses current-period Free entitlement, not old Pro snapshot', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+    const t0 = Date.now() - 20_000;
+
+    setupUser(db, 'user-ent-121', {
+      plan: 'pro',
+      monthlyMinuteLimit: 1200,
+      monthlyMinutesUsed: 0,
+      minuteTopupBalance: 30,
+      extraMinutes: 30,
+      subscriptionId: 'sub-ent-121',
+      subscriptionStartDate: '2026-10-01T00:00:00.000Z',
+      nextRefreshDate: '2026-11-01T00:00:00.000Z',
+    });
+    db.setDocDirect('subscriptions', 'sub-ent-121', {
+      subscriptionId: 'sub-ent-121',
+      userId: 'user-ent-121',
+      status: 'active',
+      currentPeriodEnd: new Date(t0 + 86400_000).toISOString(),
+    });
+
+    const res = await service.reserveQuota({
+      userId: 'user-ent-121',
+      reservationId: 'res-ent-121',
+      estimatedMinutes: 50,
+      leaseDurationMs: 1000,
+      now: t0,
+    });
+    const infRes = await service.startInference({
+      userId: 'user-ent-121',
+      reservationId: 'res-ent-121',
+      operationId: res.operationId!,
+      leaseDurationMs: 1000,
+      now: t0 + 100,
+    });
+    await service.reapExpiredReservations({ now: t0 + 5000 });
+    const recMid = db.getDocDirect(QUOTA_RESERVATIONS_COLLECTION, 'user-ent-121_res-ent-121');
+
+    // Record 80m late completion evidence (4800s) before acquiring lock
+    const evRes = await service.recordLateCompletionEvidence({
+      userId: 'user-ent-121',
+      reservationId: 'res-ent-121',
+      inferenceOperationId: infRes.inferenceOperationId!,
+      audioDurationSeconds: 80 * 60,
+      now: t0 + 5500,
+    });
+    assert.strictEqual(evRes.success, true);
+
+    // Rollover to new billing period on Free (60m monthly + 30m top-up)
+    setupUser(db, 'user-ent-121', {
+      plan: 'free',
+      monthlyMinuteLimit: 60,
+      monthlyMinutesUsed: 0,
+      minuteTopupBalance: 30,
+      extraMinutes: 30,
+      transcriptionReservedMinutes: 50,
+      subscriptionId: null,
+      subscriptionStartDate: '2026-11-01T00:00:00.000Z',
+      nextRefreshDate: '2026-12-01T00:00:00.000Z',
+    });
+
+    const lock = await service.acquireQuotaReconciliationLock({
+      userId: 'user-ent-121',
+      lockedByHuman: 'admin',
+      lockedByService: 'reconciler',
+      leaseDurationMs: 60_000,
+      now: t0 + 6000,
+    });
+    assert.strictEqual(lock.success, true);
+
+    const recSettle = await service.reconcileRecoveryReservation({
+      userId: 'user-ent-121',
+      reservationId: 'res-ent-121',
+      outcome: 'settled',
+      expectedRecoveryGeneration: recMid!.recoveryGeneration!,
+      inferenceOperationId: infRes.inferenceOperationId!,
+      reconciliationLockCredentials: { lockId: lock.lockId!, fencingToken: lock.fencingToken! },
+      allowCrossBillingPeriodSettlement: true,
+      now: t0 + 6200,
+    });
+    assert.strictEqual(recSettle.success, true);
+    assert.strictEqual(recSettle.billingPeriodRolloverDetected, true);
+    assert.strictEqual(recSettle.monthlyMinutesUsed, 60);
+    assert.strictEqual(recSettle.minuteTopupBalance, 10);
+
+    const userAfter = db.getDocDirect(USERS_COLLECTION, 'user-ent-121');
+    assert.strictEqual(userAfter?.plan, 'free');
+    assert.strictEqual(userAfter?.monthlyMinuteLimit, 60);
+    assert.strictEqual(userAfter?.transcriptionReservedMinutes, 0);
+  });
+
+  await test('TC-122 to TC-125: Malformed billingPeriodSnapshot variants grant no paid entitlement', async () => {
+    const db = new MockFirestoreDb();
+    const service = new TranscriptionQuotaService(db);
+    const t0 = Date.now();
+
+    const malformedSnapshots: Array<{ label: string; snapshot: any }> = [
+      { label: 'TC-122 unsupported plan', snapshot: { plan: 'platinum', monthlyMinuteLimit: 99999 } },
+      { label: 'TC-123 missing monthlyMinuteLimit', snapshot: { plan: 'pro' } },
+      { label: 'TC-124 negative monthlyMinuteLimit', snapshot: { plan: 'pro', monthlyMinuteLimit: -100 } },
+      { label: 'TC-125a NaN monthlyMinuteLimit', snapshot: { plan: 'pro', monthlyMinuteLimit: Number.NaN } },
+      { label: 'TC-125b Infinity monthlyMinuteLimit', snapshot: { plan: 'pro', monthlyMinuteLimit: Number.POSITIVE_INFINITY } },
+      { label: 'TC-125c inherited constructor plan', snapshot: { plan: 'constructor', monthlyMinuteLimit: 99999 } },
+      { label: 'TC-125d inherited toString plan', snapshot: { plan: 'toString', monthlyMinuteLimit: 99999 } },
+      { label: 'TC-125e inherited __proto__ plan', snapshot: { plan: '__proto__', monthlyMinuteLimit: 99999 } },
+    ];
+
+    for (let i = 0; i < malformedSnapshots.length; i++) {
+      const { label, snapshot } = malformedSnapshots[i];
+      const uid = `user-mal-${i}`;
+      const resId = `res-mal-${i}`;
+      const resKey = `${uid}_${resId}`;
+
+      setupUser(db, uid, {
+        plan: 'free',
+        monthlyMinuteLimit: 60,
+        monthlyMinutesUsed: 0,
+        minuteTopupBalance: 0,
+        extraMinutes: 0,
+        transcriptionReservedMinutes: 20,
+      });
+      db.setDocDirect(QUOTA_RESERVATIONS_COLLECTION, resKey, {
+        reservationId: resId,
+        userId: uid,
+        reservationKey: resKey,
+        operationId: `op-mal-${i}`,
+        estimatedMinutes: 20,
+        status: 'reserved',
+        leaseExpiresAt: t0 + 60_000,
+        createdAt: new Date(t0).toISOString(),
+        updatedAt: new Date(t0).toISOString(),
+        billingPeriodSnapshot: snapshot,
+      });
+
+      // 80m exceeds Free 60m limit -> must be rejected (malformed snapshot cannot grant paid quota)
+      const over = await service.settleQuota({
+        userId: uid,
+        reservationId: resId,
+        operationId: `op-mal-${i}`,
+        actualMinutes: 80,
+        now: t0 + 1000,
+      });
+      assert.strictEqual(over.success, false, `${label}: expected rejection`);
+      assert.strictEqual(over.errorCode, 'INSUFFICIENT_QUOTA_FOR_EXCESS_USAGE', `${label}: expected INSUFFICIENT_QUOTA_FOR_EXCESS_USAGE`);
+
+      const userUnchanged = db.getDocDirect(USERS_COLLECTION, uid);
+      assert.strictEqual(userUnchanged?.plan, 'free');
+      assert.strictEqual(userUnchanged?.monthlyMinutesUsed, 0);
+      assert.strictEqual(userUnchanged?.minuteTopupBalance, 0);
+      assert.strictEqual(userUnchanged?.extraMinutes, 0);
+      assert.strictEqual(userUnchanged?.transcriptionReservedMinutes, 20);
+    }
+  });
+
   // ==========================================================================
   // Summary
   // ==========================================================================

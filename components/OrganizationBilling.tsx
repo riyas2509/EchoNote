@@ -264,14 +264,32 @@ export const OrganizationBilling: React.FC<OrganizationBillingProps> = ({
     }
   };
 
-  // Downgrade Plan via authenticated backend endpoint
+  const pendingDowngrade = (organization as any).pendingDowngrade || null;
+  const hasPendingDowngrade = Boolean(pendingDowngrade && pendingDowngrade.targetPlanId);
+  const pendingEffectiveDateStr = pendingDowngrade?.effectiveAt
+    ? new Date(pendingDowngrade.effectiveAt).toLocaleDateString(undefined, { dateStyle: 'long' })
+    : renewalDateStr;
+
+  // Downgrade Plan via authenticated backend endpoint (cycle-end cancellation to Free only)
   const handleDowngrade = async (targetPlanId: string) => {
     if (userOrgRole !== 'owner' && userOrgRole !== 'org_admin' && organization.ownerEmail !== userProfile?.email) {
       toast.error("Access Denied: Only administrators can downgrade corporate plans.");
       return;
     }
 
-    const confirmDowngrade = window.confirm(`Are you sure you want to downgrade your corporate workspace to ${targetPlanId.toUpperCase()}? This will take effect immediately.`);
+    if (targetPlanId !== 'free') {
+      toast.error("Paid-to-paid plan changes are not supported via self-serve downgrade. Please downgrade to Free or contact sales.");
+      return;
+    }
+
+    if (hasPendingDowngrade) {
+      toast.info(`A downgrade to ${String(pendingDowngrade.targetPlanId).toUpperCase()} is already scheduled for ${pendingEffectiveDateStr}.`);
+      return;
+    }
+
+    const confirmDowngrade = window.confirm(
+      `Are you sure you want to schedule a downgrade of your corporate workspace to FREE? Your current paid plan and limits will remain active until the end of the current billing period (${renewalDateStr}).`
+    );
     if (!confirmDowngrade) return;
 
     setIsProcessing(true);
@@ -280,12 +298,15 @@ export const OrganizationBilling: React.FC<OrganizationBillingProps> = ({
         getApiUrl(`/api/organizations/${encodeURIComponent(organization.id)}/billing/downgrade`),
         {
           method: 'POST',
-          body: JSON.stringify({ targetPlanId })
+          body: JSON.stringify({ targetPlanId: 'free' })
         }
       );
-      await safeApiJson(resp);
+      const data = await safeApiJson<{ pendingDowngrade?: { effectiveAt?: string } }>(resp);
+      const effectiveLabel = data?.pendingDowngrade?.effectiveAt
+        ? new Date(data.pendingDowngrade.effectiveAt).toLocaleDateString(undefined, { dateStyle: 'long' })
+        : renewalDateStr;
 
-      toast.success(`Successfully downgraded corporate workspace to ${targetPlanId.toUpperCase()}!`);
+      toast.success(`Downgrade to FREE scheduled for the end of your current billing period (${effectiveLabel}).`);
     } catch (err: any) {
       toast.error("Downgrade failed: " + (err?.message || "Unknown error"));
     } finally {
@@ -536,6 +557,11 @@ export const OrganizationBilling: React.FC<OrganizationBillingProps> = ({
               <p className="text-xs text-indigo-200">
                 Managed on behalf of <strong className="text-white">{organization.name}</strong>
               </p>
+              {hasPendingDowngrade && (
+                <div className="mt-3 px-3 py-2 rounded-xl bg-amber-500/20 border border-amber-400/30 text-amber-200 text-xs font-semibold">
+                  Scheduled downgrade to <strong className="text-white uppercase">{pendingDowngrade.targetPlanId}</strong> effective <strong className="text-white">{pendingEffectiveDateStr}</strong>. Paid access remains active until then.
+                </div>
+              )}
             </div>
           </div>
 
@@ -785,10 +811,10 @@ export const OrganizationBilling: React.FC<OrganizationBillingProps> = ({
                 {currentPlanId === 'team' ? (
                   <button
                     onClick={() => handleDowngrade('free')}
-                    disabled={isProcessing}
-                    className="w-full py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all"
+                    disabled={isProcessing || hasPendingDowngrade}
+                    className="w-full py-2.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 text-slate-700 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all"
                   >
-                    Downgrade to Free
+                    {hasPendingDowngrade ? `Downgrade Scheduled (${pendingEffectiveDateStr})` : 'Downgrade to Free at Cycle End'}
                   </button>
                 ) : (
                   <button
@@ -849,11 +875,11 @@ export const OrganizationBilling: React.FC<OrganizationBillingProps> = ({
               <div className="pt-6">
                 {currentPlanId === 'enterprise' ? (
                   <button
-                    onClick={() => handleDowngrade('team')}
-                    disabled={isProcessing}
-                    className="w-full py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all"
+                    type="button"
+                    disabled
+                    className="w-full py-2.5 bg-slate-100 text-slate-500 rounded-xl text-[10px] font-black uppercase tracking-wider cursor-not-allowed"
                   >
-                    Downgrade to Team
+                    Contact Sales to Modify Enterprise Plan
                   </button>
                 ) : (
                   <button

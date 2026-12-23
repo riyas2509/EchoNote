@@ -512,6 +512,10 @@ service cloud.firestore {
         !request.resource.data.keys().hasAny([
           'claims',
           'organizationId', 'orgId', 'orgRole', 'subscriptionId', 'customerId', 'billingStatus',
+          'minuteTopupBalance', 'extraMinutes', 'thinkingTopupBalance',
+          'monthlyMinutesUsed', 'minutesUsed', 'monthlyThinkingUsed', 'thinkingUsed',
+          'aiRequestReservedCount', 'aiTopupReservedCount', 'transcriptionReservedMinutes',
+          'billingCycle', 'nextRefreshDate', 'planExpiresAt', 'subscriptionStartDate', 'billingStartDate',
           'mfaEnabled', 'mfaEnrolledAt',
           'onboardingCompleted', 'onboardingCompletedAt'
         ]) &&
@@ -521,7 +525,12 @@ service cloud.firestore {
         (isAdmin() || !request.resource.data.diff(resource.data).affectedKeys().hasAny([
           'role', 'platform_admin', 'claims', 'monthlyMinuteLimit', 'monthlyThinkingLimit',
           'plan', 'organizationId', 'orgId', 'orgRole', 'subscriptionId', 'customerId',
-          'billingStatus', 'isOwner', 'paymentMethods', 'mfaEnabled', 'mfaEnrolledAt',
+          'billingStatus', 'isOwner', 'paymentMethods',
+          'minuteTopupBalance', 'extraMinutes', 'thinkingTopupBalance',
+          'monthlyMinutesUsed', 'minutesUsed', 'monthlyThinkingUsed', 'thinkingUsed',
+          'aiRequestReservedCount', 'aiTopupReservedCount', 'transcriptionReservedMinutes',
+          'billingCycle', 'nextRefreshDate', 'planExpiresAt', 'subscriptionStartDate', 'billingStartDate',
+          'mfaEnabled', 'mfaEnrolledAt',
           'onboardingCompleted', 'onboardingCompletedAt'
         ]));
       allow delete: if isAdmin();
@@ -1169,7 +1178,7 @@ service cloud.firestore {
         request.resource.data.ownerId == request.auth.uid ||
         (request.auth.token.email_verified == true && request.resource.data.ownerEmail == request.auth.token.email)
       ) && !request.resource.data.keys().hasAny([
-        'plan', 'billingStatus', 'subscriptionId', 'seatLimit', 'tier', 'subscription'
+        'plan', 'billingStatus', 'subscriptionId', 'seatLimit', 'tier', 'subscription', 'billingSettings'
       ]);
       allow update: if isAuthenticated() && (isAdmin() || isOrgAdmin(orgId)) &&
         request.resource.data.ownerId == resource.data.ownerId &&
@@ -1177,8 +1186,8 @@ service cloud.firestore {
         (isAdmin() || !request.resource.data.diff(resource.data).affectedKeys().hasAny([
           'ownerId', 'ownerEmail', 'plan', 'billingPlan', 'subscriptionId', 'subscriptionStatus',
           'billingStatus', 'seats', 'seatLimit', 'monthlySpendingLimit', 'totalSpent',
-          'stripeCustomerId', 'razorpaySubscriptionId', 'razorpayCustomerId', 'securityConfig',
-          'ssoConfig', 'idpConfig', 'authDomain', 'enforce2FA', 'allowedDomains'
+          'stripeCustomerId', 'razorpaySubscriptionId', 'razorpayCustomerId', 'billingSettings',
+          'securityConfig', 'ssoConfig', 'idpConfig', 'authDomain', 'enforce2FA', 'allowedDomains'
         ]));
       allow delete: if false; // Server-authoritative deletion strictly forbidden from client SDK
 

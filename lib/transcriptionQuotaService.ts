@@ -30,6 +30,9 @@ import crypto from 'crypto';
 import { getAdminFirestore } from './firebaseAdmin.ts';
 import { PLAN_FEATURES } from '../config/planConfig.ts';
 import { SubscriptionTier } from '../types.ts';
+import {
+  resolveAuthoritativeUserEntitlement,
+} from './aiRequestQuotaService.ts';
 
 export const QUOTA_RESERVATIONS_COLLECTION = 'transcription_quota_reservations';
 export const QUOTA_LATE_EVIDENCE_COLLECTION = 'transcription_quota_late_evidence';
@@ -972,7 +975,83 @@ export function resolveTopupBalance(userData: Record<string, any>): { balance: n
 /**
  * Computes available quota and limits from a user profile document data object.
  */
-export function calculateUserAvailableQuota(userData: Record<string, any>): {
+async function resolveTranscriptionEntitlementWithReader(
+  userId: string,
+  userSnap: any,
+  readDoc: (collectionName: string, docId: string) => Promise<any>,
+  nowMs: number = Date.now()
+): Promise<
+  | { ok: true; effectivePlan?: SubscriptionTier }
+  | { ok: false; errorCode: string; error: string }
+> {
+  const userData = userSnap.data() || {};
+  const subId = typeof userData.subscriptionId === 'string' ? userData.subscriptionId.trim() : '';
+  if (!subId) {
+    // Legacy compatibility: users without subscriptionId preserve calculateUserAvailableQuota behavior.
+    return { ok: true, effectivePlan: undefined };
+  }
+
+  const dbAdapter = {
+    collection(collectionName: string) {
+      return {
+        doc(docId: string) {
+          return {
+            async get() {
+              if (collectionName === USERS_COLLECTION && docId === userId) {
+                return userSnap;
+              }
+              return await readDoc(collectionName, docId);
+            }
+          };
+        }
+      };
+    }
+  };
+
+  const entRes = await resolveAuthoritativeUserEntitlement(dbAdapter, userId, nowMs);
+  if (entRes.ok === false) {
+    const failure = entRes as Extract<typeof entRes, { ok: false }>;
+    return {
+      ok: false,
+      errorCode: failure.code,
+      error: failure.message,
+    };
+  }
+
+  return {
+    ok: true,
+    effectivePlan: entRes.entitlement.effectivePlan,
+  };
+}
+
+function resolveSettlementEntitlementFromSnapshot(
+  snapshot: unknown
+): { effectivePlan?: SubscriptionTier; monthlyMinuteLimitOverride?: number } {
+  if (!snapshot || typeof snapshot !== 'object') {
+    return {};
+  }
+  const snap = snapshot as Record<string, unknown>;
+  const rawPlan = typeof snap.plan === 'string' ? snap.plan.trim().toLowerCase() : '';
+  if (!Object.prototype.hasOwnProperty.call(PLAN_FEATURES, rawPlan)) {
+    return {};
+  }
+  const snapPlan = rawPlan as SubscriptionTier;
+  const rawLimit = snap.monthlyMinuteLimit;
+  if (typeof rawLimit !== 'number' || !Number.isFinite(rawLimit) || rawLimit < 0) {
+    return {};
+  }
+  return {
+    effectivePlan: snapPlan,
+    monthlyMinuteLimitOverride: snapPlan === 'free'
+      ? Math.min(rawLimit, PLAN_FEATURES.free.totalMinutesLimit)
+      : rawLimit,
+  };
+}
+
+export function calculateUserAvailableQuota(
+  userData: Record<string, any>,
+  options?: { effectivePlan?: SubscriptionTier; monthlyMinuteLimitOverride?: number }
+): {
   plan: SubscriptionTier;
   baseLimit: number;
   monthlyUsed: number;
@@ -982,14 +1061,25 @@ export function calculateUserAvailableQuota(userData: Record<string, any>): {
   totalAvailable: number;
 } {
   const rawPlan = String(userData.plan || 'free').toLowerCase();
-  const plan: SubscriptionTier = (
+  const storedPlan: SubscriptionTier = (
     rawPlan in PLAN_FEATURES ? rawPlan : 'free'
   ) as SubscriptionTier;
+  const plan: SubscriptionTier = options?.effectivePlan ?? storedPlan;
 
   const features = PLAN_FEATURES[plan] || PLAN_FEATURES.free;
-  const baseLimit = typeof userData.monthlyMinuteLimit === 'number' && Number.isFinite(userData.monthlyMinuteLimit)
-    ? userData.monthlyMinuteLimit
-    : features.totalMinutesLimit;
+  const rawLimit =
+    typeof options?.monthlyMinuteLimitOverride === 'number' &&
+    Number.isFinite(options.monthlyMinuteLimitOverride) &&
+    options.monthlyMinuteLimitOverride >= 0
+      ? options.monthlyMinuteLimitOverride
+      : typeof userData.monthlyMinuteLimit === 'number' && Number.isFinite(userData.monthlyMinuteLimit)
+        ? userData.monthlyMinuteLimit
+        : features.totalMinutesLimit;
+
+  const freeCap = PLAN_FEATURES.free.totalMinutesLimit;
+  const baseLimit = plan === 'free'
+    ? Math.min(rawLimit, freeCap)
+    : rawLimit;
 
   const monthlyUsed = typeof userData.monthlyMinutesUsed === 'number' && Number.isFinite(userData.monthlyMinutesUsed)
     ? userData.monthlyMinutesUsed
@@ -1682,6 +1772,23 @@ export class TranscriptionQuotaService {
       }
 
       const userData = userSnap.data() || {};
+      const entRes = await resolveTranscriptionEntitlementWithReader(
+        userId,
+        userSnap,
+        (col, docId) => txn.get(db.collection(col).doc(docId)),
+        now
+      );
+      if (!entRes.ok) {
+        const failure = entRes as Extract<typeof entRes, { ok: false }>;
+        return {
+          success: false,
+          reservationId,
+          reservationKey,
+          error: failure.error,
+          errorCode: failure.errorCode
+        };
+      }
+
       const {
         plan,
         baseLimit,
@@ -1689,7 +1796,7 @@ export class TranscriptionQuotaService {
         topupBalance,
         reservedMinutes,
         totalAvailable
-      } = calculateUserAvailableQuota(userData);
+      } = calculateUserAvailableQuota(userData, { effectivePlan: entRes.effectivePlan });
 
       if (totalAvailable < estimatedMinutes) {
         return {
@@ -2190,13 +2297,6 @@ export class TranscriptionQuotaService {
         };
       }
 
-      const {
-        baseLimit,
-        monthlyUsed,
-        topupBalance,
-        reservedMinutes
-      } = calculateUserAvailableQuota(userData);
-
       let billingPeriodRolloverDetected = false;
       let reconciliationMessage: string | undefined;
 
@@ -2224,6 +2324,28 @@ export class TranscriptionQuotaService {
           }
         }
       }
+
+      let settlementEntitlement: { effectivePlan?: SubscriptionTier; monthlyMinuteLimitOverride?: number };
+      if (billingPeriodRolloverDetected) {
+        const crossPeriodEnt = await resolveTranscriptionEntitlementWithReader(
+          userId,
+          userSnap,
+          (col, docId) => txn.get(db.collection(col).doc(docId)),
+          now
+        );
+        settlementEntitlement = crossPeriodEnt.ok
+          ? { effectivePlan: crossPeriodEnt.effectivePlan }
+          : { effectivePlan: 'free' };
+      } else {
+        settlementEntitlement = resolveSettlementEntitlementFromSnapshot(resData.billingPeriodSnapshot);
+      }
+
+      const {
+        baseLimit,
+        monthlyUsed,
+        topupBalance,
+        reservedMinutes
+      } = calculateUserAvailableQuota(userData, settlementEntitlement);
 
       const delta = actualMinutes - resData.estimatedMinutes;
       if (delta > 0) {
@@ -3633,13 +3755,6 @@ export class TranscriptionQuotaService {
         };
       }
 
-      const {
-        baseLimit,
-        monthlyUsed,
-        topupBalance,
-        reservedMinutes,
-      } = calculateUserAvailableQuota(userData);
-
       let billingPeriodRolloverDetected = false;
       if (resData.billingPeriodSnapshot) {
         const snap = resData.billingPeriodSnapshot;
@@ -3660,6 +3775,28 @@ export class TranscriptionQuotaService {
           }
         }
       }
+
+      let recoverySettlementEntitlement: { effectivePlan?: SubscriptionTier; monthlyMinuteLimitOverride?: number };
+      if (billingPeriodRolloverDetected) {
+        const crossPeriodEnt = await resolveTranscriptionEntitlementWithReader(
+          userId,
+          userSnap,
+          (col, docId) => txn.get(db.collection(col).doc(docId)),
+          now
+        );
+        recoverySettlementEntitlement = crossPeriodEnt.ok
+          ? { effectivePlan: crossPeriodEnt.effectivePlan }
+          : { effectivePlan: 'free' };
+      } else {
+        recoverySettlementEntitlement = resolveSettlementEntitlementFromSnapshot(resData.billingPeriodSnapshot);
+      }
+
+      const {
+        baseLimit,
+        monthlyUsed,
+        topupBalance,
+        reservedMinutes,
+      } = calculateUserAvailableQuota(userData, recoverySettlementEntitlement);
 
       const delta = actualMinutes - resData.estimatedMinutes;
       if (delta > 0) {
@@ -3733,6 +3870,17 @@ export class TranscriptionQuotaService {
     }
 
     const userData = userDoc.data() || {};
+    const entRes = await resolveTranscriptionEntitlementWithReader(
+      validUserId,
+      userDoc,
+      (col, docId) => db.collection(col).doc(docId).get(),
+      Date.now()
+    );
+    if (!entRes.ok) {
+      const failure = entRes as Extract<typeof entRes, { ok: false }>;
+      throw new Error(`[${failure.errorCode}] ${failure.error}`);
+    }
+
     const {
       plan,
       baseLimit,
@@ -3740,7 +3888,7 @@ export class TranscriptionQuotaService {
       topupBalance,
       reservedMinutes,
       totalAvailable
-    } = calculateUserAvailableQuota(userData);
+    } = calculateUserAvailableQuota(userData, { effectivePlan: entRes.effectivePlan });
 
     return {
       userId: validUserId,

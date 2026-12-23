@@ -242,8 +242,11 @@ import {
   handleTerminalSubscriptionEvent,
   recordFailedSubscriptionPayment,
   cancelUserSubscription,
-  type CancelSubscriptionClientLike
+  downgradeUserPlanToFree,
+  type CancelSubscriptionClientLike,
+  type DowngradeSubscriptionClientLike
 } from "./middleware/billingFulfillment.ts";
+import { SUBSCRIPTION_PRICING } from "./config/planConfig.ts";
 import {
   acceptProjectInvitation,
   sanitizeInvitationToken
@@ -7882,163 +7885,7 @@ If you did not expect this invitation, you can safely ignore this email.
   });
 
   // Razorpay: Create Subscription (Recurring PRO & TEAM plans) - Protected with requireAuth
-  app.post("/api/create-subscription", requireAuth, async (req: AuthenticatedRequest, res) => {
-    const userId = req.user!.uid;
-    const userEmail = req.user!.email || "";
-    const { planId, billingCycle } = req.body;
-
-    const normalizedPlan = (planId as string || "").toLowerCase().trim();
-    const normalizedCycle = (billingCycle as string || "monthly").toLowerCase().trim();
-
-    // Enterprise is custom-priced and must be routed to Sales / Book a Demo
-    if (normalizedPlan === "enterprise") {
-      return res.status(400).json({
-        error: "Enterprise plans require custom configuration. Please use 'Contact Sales' or 'Book a Demo'."
-      });
-    }
-
-    if (!["pro", "team"].includes(normalizedPlan)) {
-      return res.status(400).json({ error: "Invalid planId. Must be 'pro' or 'team'." });
-    }
-
-    if (!["monthly", "yearly"].includes(normalizedCycle)) {
-      return res.status(400).json({ error: "Invalid billingCycle. Must be 'monthly' or 'yearly'." });
-    }
-
-    // Resolve authoritative Razorpay Plan ID from environment variables
-    const planIdMap: Record<string, Record<string, string | undefined>> = {
-      pro: {
-        monthly: process.env.RAZORPAY_PRO_MONTHLY_PLAN_ID,
-        yearly: process.env.RAZORPAY_PRO_YEARLY_PLAN_ID
-      },
-      team: {
-        monthly: process.env.RAZORPAY_TEAM_MONTHLY_PLAN_ID,
-        yearly: process.env.RAZORPAY_TEAM_YEARLY_PLAN_ID
-      }
-    };
-
-    const rzpPlanId = (planIdMap[normalizedPlan]?.[normalizedCycle] || "").replace(/['"]/g, "").trim();
-    if (!rzpPlanId) {
-      console.error(`❌ Razorpay Plan ID not configured for ${normalizedPlan} (${normalizedCycle})`);
-      return res.status(500).json({
-        success: false,
-        error: `Razorpay Plan ID not configured in server environment for ${normalizedPlan} ${normalizedCycle}. Please configure RAZORPAY_${normalizedPlan.toUpperCase()}_${normalizedCycle.toUpperCase()}_PLAN_ID.`,
-        code: "PLAN_ID_NOT_CONFIGURED"
-      });
-    }
-
-    if (rzpPlanId.startsWith("sub_")) {
-      return res.status(400).json({
-        success: false,
-        error: `Configured plan ID '${rzpPlanId}' is a Subscription ID (starts with 'sub_'), but Razorpay requires a Plan ID (starts with 'plan_'). Please create a Plan in your Razorpay Dashboard (Subscriptions > Plans) and update RAZORPAY_${normalizedPlan.toUpperCase()}_${normalizedCycle.toUpperCase()}_PLAN_ID.`,
-        code: "INVALID_PLAN_ID_FORMAT"
-      });
-    }
-
-    try {
-      const razorpayInstance = getRazorpayClient();
-      const subscription = await razorpayInstance.subscriptions.create({
-        plan_id: rzpPlanId,
-        customer_notify: 1,
-        total_count: normalizedCycle === "yearly" ? 10 : 120, // 10 years or 10 months
-        notes: {
-          userId,
-          userEmail,
-          organizationId: typeof req.body?.organizationId === "string" ? req.body.organizationId.trim() : "",
-          planId: normalizedPlan,
-          billingCycle: normalizedCycle,
-          source: "echonote-web"
-        }
-      });
-
-      const activeKeyId = (process.env.RAZORPAY_KEY_ID || "").replace(/['"]/g, "").trim();
-
-      // Store pending subscription document in Firestore for authoritative server-side reconciliation
-      try {
-        await db.collection("subscriptions").doc(subscription.id).set({
-          subscriptionId: subscription.id,
-          userId,
-          userEmail,
-          planId: normalizedPlan,
-          billingCycle: normalizedCycle,
-          razorpayPlanId: rzpPlanId,
-          status: "created",
-          createdAt: FieldValue.serverTimestamp()
-        }, { merge: true });
-      } catch (dbErr: any) {
-        if (isProductionEnvironment()) {
-          console.error("🚨 [PRODUCTION] Failed to persist pending subscription in Firestore. Failing closed:", {
-            subscriptionId: subscription.id,
-            userId,
-            error: dbErr?.message || String(dbErr)
-          });
-          return res.status(500).json({
-            success: false,
-            error: "Database initialization failed for subscription. Transaction aborted to preserve ledger consistency.",
-            code: "SUBSCRIPTION_INIT_DB_FAILED"
-          });
-        }
-        // Non-production environment: gracefully continue with in-memory fallback store
-        console.info("ℹ️ [NON-PROD DEV ONLY] Pending subscription recorded in development fallback store:", {
-          subscriptionId: subscription.id,
-          userId,
-          planId: normalizedPlan,
-          billingCycle: normalizedCycle
-        });
-      }
-
-      // Record in non-production fallback store (no-op in production)
-      recordPendingSubscription({
-        subscriptionId: subscription.id,
-        userId,
-        userEmail,
-        planId: normalizedPlan,
-        billingCycle: normalizedCycle,
-        razorpayPlanId: rzpPlanId,
-        status: "created",
-        createdAt: new Date()
-      });
-
-      res.json({
-        subscriptionId: subscription.id,
-        key: activeKeyId,
-        planId: normalizedPlan,
-        billingCycle: normalizedCycle
-      });
-    } catch (error: any) {
-      const errorObj = error.error || error;
-      console.error("🔥 RAZORPAY SUBSCRIPTION CREATION ERROR:", error);
-
-      const desc = (errorObj?.description || error?.message || "").toLowerCase();
-      const isAuthError = error?.statusCode === 401 ||
-        (errorObj?.code === 'BAD_REQUEST_ERROR' && desc.includes('auth')) ||
-        desc.includes('api key') ||
-        desc.includes('unauthorized');
-
-      const isPlanInvalid = (error?.statusCode === 400 || errorObj?.code === 'BAD_REQUEST_ERROR') &&
-        (desc.includes('plan') || desc.includes('plan_id'));
-
-      let statusCode = 500;
-      let errorCode = "RAZORPAY_API_ERROR";
-      let errorMsg = errorObj?.description || error.message || "Failed to create subscription";
-
-      if (isAuthError) {
-        statusCode = 401;
-        errorCode = "AUTHENTICATION_FAILED";
-        errorMsg = "Razorpay Authentication Failed: verify your active API Key ID and Secret.";
-      } else if (isPlanInvalid) {
-        statusCode = 400;
-        errorCode = "RAZORPAY_PLAN_INVALID";
-        errorMsg = `Razorpay Plan is invalid or does not exist: ${errorObj?.description || error.message}`;
-      }
-
-      res.status(statusCode).json({
-        success: false,
-        error: errorMsg,
-        code: errorCode
-      });
-    }
-  });
+  app.post("/api/create-subscription", requireAuth, createCreateSubscriptionHandler({ db, getRazorpayClient }));
 
   // Safe public endpoint exposing current top-up packages
   app.get("/api/billing/topup-packages", (req, res) => {
@@ -8071,278 +7918,10 @@ If you did not expect this invitation, you can safely ignore this email.
   });
 
   // Razorpay: Create Order (One-Time Top-up Purchases) - Protected with requireAuth
-  app.post("/api/create-order", requireAuth, async (req: AuthenticatedRequest, res) => {
-    const userId = req.user!.uid;
-    const userEmail = req.user!.email || "";
-    const { type, minutes, requests } = req.body;
-
-    if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
-      return res.status(500).json({
-        success: false,
-        error: "Razorpay credentials are not configured on the server."
-      });
-    }
-
-    const currency = "INR";
-    const rawType = String(type || "").toLowerCase().trim();
-
-    // Determine package type: supports 'minutes' / 'topup' and 'ai_requests' / 'thinking-topup'
-    const isMinuteTopup = rawType === "minutes" || rawType === "topup" || (minutes !== undefined && rawType !== "ai_requests" && rawType !== "thinking-topup");
-    const isAiRequestTopup = rawType === "ai_requests" || rawType === "thinking-topup" || (requests !== undefined && !isMinuteTopup);
-
-    let amount = 0;
-    let topupType: "minutes" | "ai_requests";
-    let topupMinutes = 0;
-    let topupRequests = 0;
-
-    // Server calculates exact pricing in Paise - NEVER trusts client-supplied amounts
-    if (isMinuteTopup) {
-      const validMins = Number(minutes);
-      if (validMins in MINUTE_TOPUP_PACKAGES) {
-        const pkg = MINUTE_TOPUP_PACKAGES[validMins as keyof typeof MINUTE_TOPUP_PACKAGES];
-        amount = pkg.amountInPaise;
-        topupType = "minutes";
-        topupMinutes = pkg.minutes;
-      } else {
-        return res.status(400).json({
-          success: false,
-          error: "Invalid minute top-up package. Allowed packages: 100, 350.",
-          code: "INVALID_MINUTE_TOPUP"
-        });
-      }
-    } else if (isAiRequestTopup) {
-      const validReqs = Number(requests);
-      if (validReqs in AI_REQUEST_TOPUP_PACKAGES) {
-        const pkg = AI_REQUEST_TOPUP_PACKAGES[validReqs as keyof typeof AI_REQUEST_TOPUP_PACKAGES];
-        amount = pkg.amountInPaise;
-        topupType = "ai_requests";
-        topupRequests = pkg.requests;
-      } else {
-        return res.status(400).json({
-          success: false,
-          error: "Invalid AI request top-up package. Allowed packages: 100, 500, 1500.",
-          code: "INVALID_AI_REQUEST_TOPUP"
-        });
-      }
-    } else {
-      return res.status(400).json({
-        success: false,
-        error: "create-order is reserved for one-time purchases ('minutes' or 'ai_requests'). For recurring subscriptions, use /api/create-subscription.",
-        code: "INVALID_ORDER_TYPE"
-      });
-    }
-
-    try {
-      const options = {
-        amount,
-        currency,
-        receipt: `rcpt_${Date.now()}_${userId.slice(0, 6)}`,
-        notes: {
-          userId,
-          userEmail,
-          organizationId: typeof req.body?.organizationId === "string" ? req.body.organizationId.trim() : "",
-          type: topupType,
-          legacyType: isMinuteTopup ? "topup" : "thinking-topup",
-          minutes: topupMinutes,
-          requests: topupRequests,
-          amountInPaise: amount,
-          source: "echonote-web"
-        }
-      };
-
-      const razorpayInstance = getRazorpayClient();
-      const order = await razorpayInstance.orders.create(options);
-      const activeKeyId = (process.env.RAZORPAY_KEY_ID || "").replace(/['"]/g, "").trim();
-
-      // Persist pending order in Firestore with server-authoritative details
-      try {
-        await db.collection("orders").doc(order.id).set({
-          orderId: order.id,
-          userId,
-          userEmail,
-          amount,
-          amountInPaise: amount,
-          currency,
-          type: topupType,
-          legacyType: isMinuteTopup ? "topup" : "thinking-topup",
-          minutes: topupMinutes,
-          requests: topupRequests,
-          status: "created",
-          createdAt: FieldValue.serverTimestamp()
-        }, { merge: true });
-      } catch (dbErr: any) {
-        if (isProductionEnvironment()) {
-          console.error("🚨 [PRODUCTION] Failed to persist pending order in Firestore. Failing closed:", {
-            orderId: order.id,
-            userId,
-            type: topupType,
-            amount,
-            error: dbErr?.message || String(dbErr)
-          });
-          return res.status(500).json({
-            success: false,
-            error: "Database initialization failed for order. Transaction aborted to preserve ledger consistency.",
-            code: "ORDER_INIT_DB_FAILED"
-          });
-        }
-        // Non-production environment: gracefully continue with in-memory fallback store
-        console.info("ℹ️ [NON-PROD DEV ONLY] Pending order recorded in development fallback store:", {
-          orderId: order.id,
-          userId,
-          type: topupType,
-          amount
-        });
-      }
-
-      // Record in non-production fallback store (no-op in production)
-      recordPendingOrder({
-        orderId: order.id,
-        userId,
-        userEmail,
-        amount,
-        currency,
-        type: topupType,
-        minutes: topupMinutes,
-        requests: topupRequests,
-        status: "created",
-        createdAt: new Date()
-      });
-
-      res.json({
-        id: order.id,
-        amount: order.amount,
-        currency: order.currency,
-        key: activeKeyId,
-        type: topupType,
-        minutes: topupMinutes,
-        requests: topupRequests
-      });
-    } catch (error: any) {
-      const errorObj = error.error || error;
-      console.error("🔥 RAZORPAY ORDER ERROR:", error);
-
-      const isAuthError = error?.statusCode === 401 ||
-        (errorObj?.code === 'BAD_REQUEST_ERROR' && errorObj?.description?.toLowerCase().includes('auth')) ||
-        error?.message?.toLowerCase().includes('auth');
-
-      res.status(isAuthError ? 401 : 500).json({
-        success: false,
-        error: isAuthError
-          ? "Razorpay Authentication Failed: verify your active API Key ID and Secret."
-          : (errorObj?.description || error.message || "Failed to create order"),
-        code: errorObj?.code || (isAuthError ? 'AUTHENTICATION_FAILED' : 'ORDER_CREATION_FAILED')
-      });
-    }
-  });
+  app.post("/api/create-order", requireAuth, createCreateOrderHandler({ db, getRazorpayClient }));
 
   // Razorpay: Verify Payment (Handles both Subscriptions and One-Time Orders) - Protected with requireAuth
-  app.post("/api/verify-payment", requireAuth, async (req: AuthenticatedRequest, res) => {
-    const userId = req.user!.uid;
-    const {
-      razorpay_payment_id,
-      razorpay_subscription_id,
-      razorpay_order_id,
-      razorpay_signature
-    } = req.body;
-
-    if (!razorpay_payment_id || !razorpay_signature) {
-      return res.status(400).json({ error: "Missing required payment id or signature." });
-    }
-
-    if (!razorpay_subscription_id && !razorpay_order_id) {
-      return res.status(400).json({ error: "Missing razorpay_subscription_id or razorpay_order_id." });
-    }
-
-    const secret = (process.env.RAZORPAY_KEY_SECRET || "").replace(/['"]/g, "").trim();
-    if (!secret) {
-      return res.status(500).json({ error: "RAZORPAY_KEY_SECRET is not configured on server." });
-    }
-
-    // =========================================================================
-    // FLOW A: RECURRING SUBSCRIPTION VERIFICATION
-    // =========================================================================
-    if (razorpay_subscription_id) {
-      const expectedSignature = crypto
-        .createHmac("sha256", secret)
-        .update(`${razorpay_payment_id}|${razorpay_subscription_id}`)
-        .digest("hex");
-
-      if (!timingSafeStringCompare(expectedSignature, razorpay_signature)) {
-        return res.status(400).json({ error: "Invalid subscription payment signature." });
-      }
-
-      try {
-        const fulfillment = await fulfillSubscriptionPayment(db, {
-          subscriptionId: razorpay_subscription_id,
-          paymentId: razorpay_payment_id,
-          callerUserId: userId,
-          source: "verify-payment",
-          planIdHint: req.body.planId,
-          billingCycleHint: req.body.billingCycle
-        });
-
-        if (!fulfillment.success) {
-          return res.status(fulfillment.statusCode || 400).json({
-            success: false,
-            error: fulfillment.error || "Subscription fulfillment failed.",
-            code: fulfillment.errorCode || "SUBSCRIPTION_FULFILLMENT_FAILED"
-          });
-        }
-
-        return res.json({
-          success: true,
-          planId: fulfillment.planId,
-          billingCycle: fulfillment.billingCycle,
-          message: fulfillment.alreadyProcessed ? "Payment already verified" : undefined
-        });
-      } catch (error: any) {
-        console.error("🔥 SUBSCRIPTION PAYMENT VERIFICATION ERROR:", error);
-        return res.status(500).json({ error: "Failed to update profile after payment verification", details: error.message });
-      }
-    }
-
-    // =========================================================================
-    // FLOW B: ONE-TIME TOP-UP ORDER VERIFICATION
-    // =========================================================================
-    if (razorpay_order_id) {
-      const expectedSignature = crypto
-        .createHmac("sha256", secret)
-        .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-        .digest("hex");
-
-      if (!timingSafeStringCompare(expectedSignature, razorpay_signature)) {
-        return res.status(400).json({ error: "Invalid order payment signature." });
-      }
-
-      try {
-        const fulfillment = await fulfillTopupOrder(db, {
-          orderId: razorpay_order_id,
-          paymentId: razorpay_payment_id,
-          callerUserId: userId,
-          source: "verify-payment"
-        });
-
-        if (!fulfillment.success) {
-          return res.status(fulfillment.statusCode || 400).json({
-            success: false,
-            error: fulfillment.error || "Order fulfillment failed.",
-            code: fulfillment.errorCode || "ORDER_FULFILLMENT_FAILED"
-          });
-        }
-
-        return res.json({
-          success: true,
-          type: fulfillment.type,
-          minutes: fulfillment.minutes,
-          requests: fulfillment.requests,
-          message: fulfillment.alreadyProcessed ? "Order already processed" : undefined
-        });
-      } catch (error: any) {
-        console.error("🔥 ORDER PAYMENT VERIFICATION ERROR:", error);
-        return res.status(500).json({ error: "Failed to apply entitlement after payment verification", details: error.message });
-      }
-    }
-  });
+  app.post("/api/verify-payment", requireAuth, createVerifyPaymentHandler({ db, getRazorpayClient }));
 
   // Razorpay: Self-Service Subscription Cancellation (end of current billing cycle) - Protected with requireAuth
   app.post("/api/cancel-subscription", requireAuth, createCancelSubscriptionHandler({ db, getRazorpayClient }));
@@ -9487,82 +9066,8 @@ If you did not expect this invitation, you can safely ignore this email.
     }
   });
 
-  // Downgrade Plan - Protected with requireAuth (User can only downgrade their own plan)
-  app.post("/api/downgrade-plan", requireAuth, async (req: AuthenticatedRequest, res) => {
-    const userId = req.user!.uid;
-    const { targetPlanId } = req.body;
-
-    if (!targetPlanId) {
-      return res.status(400).json({ error: "Missing targetPlanId" });
-    }
-
-    try {
-      let currentPlan = "pro";
-      let bypassed = false;
-
-      try {
-        const userDoc = await db.collection("users").doc(userId).get();
-        if (userDoc.exists) {
-          const userData = userDoc.data() || {};
-          currentPlan = userData.plan || "free";
-        }
-      } catch (dbErr: any) {
-        if (isProductionEnvironment()) {
-          console.error("🚨 [PRODUCTION] Downgrade user lookup failed in Firestore:", dbErr);
-          return res.status(500).json({ error: "Database error during downgrade check", code: "DATABASE_ERROR" });
-        }
-        if (dbErr.message?.includes("PERMISSION_DENIED") || dbErr.code === 7) {
-          console.warn("⚠️ Server-side Firestore permission denied, bypassing to client fallback in non-prod.");
-          bypassed = true;
-        } else {
-          throw dbErr;
-        }
-      }
-
-      if (!bypassed) {
-        const planHierarchy: Record<string, number> = {
-          free: 0,
-          pro: 1,
-          team: 2,
-          enterprise: 3
-        };
-
-        const currentRank = planHierarchy[currentPlan] ?? 0;
-        const targetRank = planHierarchy[targetPlanId] ?? 0;
-
-        if (targetRank >= currentRank) {
-          return res.status(400).json({ error: "Target plan must be a lower tier for downgrades." });
-        }
-
-        const now = new Date();
-        const nextRefreshDate = new Date();
-        nextRefreshDate.setMonth(nextRefreshDate.getMonth() + 1);
-
-        try {
-          await db.collection("users").doc(userId).update({
-            plan: targetPlanId,
-            subscriptionStatus: "active",
-            subscriptionStartDate: now.toISOString(),
-            billingCycle: "monthly",
-            nextRefreshDate: nextRefreshDate.toISOString(),
-            planExpiresAt: nextRefreshDate.toISOString(),
-            lastDowngradedAt: FieldValue.serverTimestamp()
-          });
-        } catch (dbErr: any) {
-          if (isProductionEnvironment()) {
-            console.error("🚨 [PRODUCTION] Downgrade user update failed in Firestore:", dbErr);
-            return res.status(500).json({ error: "Database update error during downgrade", code: "DATABASE_ERROR" });
-          }
-          console.info("ℹ️ Server-side downgrade sync handled by client fallback in non-prod.");
-        }
-      }
-
-      res.json({ success: true, message: `Successfully downgraded to ${targetPlanId}`, bypassed });
-    } catch (error: any) {
-      console.error("🔥 DOWNGRADE PLAN ERROR:", error);
-      res.status(500).json({ error: "Failed to downgrade plan", details: error.message });
-    }
-  });
+  // Downgrade Plan - Protected with requireAuth (Immediate paid-to-free downgrade only)
+  app.post("/api/downgrade-plan", requireAuth, createDowngradePlanHandler({ db, getRazorpayClient }));
 
   // API Routes
 
@@ -25166,6 +24671,1080 @@ export function registerUserProfileBootstrapRoute(options: {
   );
 }
 
+async function authorizeOrgAdminCheckout(
+  db: any,
+  req: AuthenticatedRequest,
+  res: express.Response,
+  organizationId: string
+): Promise<boolean> {
+  const middleware = requireOrgRole(db, "org_admin");
+  return await new Promise<boolean>((resolve, reject) => {
+    let settled = false;
+    const origJson = res.json.bind(res);
+    const origSend = res.send.bind(res);
+    const finish = (ok: boolean) => {
+      if (!settled) {
+        settled = true;
+        res.json = origJson;
+        res.send = origSend;
+        resolve(ok);
+      }
+    };
+    res.json = ((body: any) => {
+      const ret = origJson(body);
+      finish(false);
+      return ret;
+    }) as any;
+    res.send = ((body: any) => {
+      const ret = origSend(body);
+      finish(false);
+      return ret;
+    }) as any;
+    const scopedReq = {
+      ...req,
+      params: { ...(req.params || {}), organizationId }
+    } as unknown as AuthenticatedRequest;
+    Promise.resolve(middleware(scopedReq, res, () => finish(true))).catch((err) => {
+      res.json = origJson;
+      res.send = origSend;
+      reject(err);
+    });
+  });
+}
+
+export function createCreateSubscriptionHandler(options: {
+  db: any;
+  getRazorpayClient: () => { subscriptions: { create(params: any): Promise<any> } };
+}) {
+  const { db, getRazorpayClient } = options;
+  return async (req: AuthenticatedRequest, res: express.Response) => {
+    const userId = req.user?.uid;
+    if (!userId) {
+      return res.status(401).json({ error: "Unauthorized", code: "UNAUTHENTICATED" });
+    }
+    const userEmail = req.user?.email || "";
+    const { planId, billingCycle, organizationId: rawOrgId } = req.body || {};
+
+    let authorizedOrgId: string | null = null;
+    if (rawOrgId !== undefined && rawOrgId !== null && rawOrgId !== "") {
+      if (typeof rawOrgId !== "string" || !rawOrgId.trim()) {
+        return res.status(400).json({ error: "Invalid organizationId.", code: "INVALID_ORGANIZATION_ID" });
+      }
+      const cleanOrgId = rawOrgId.trim();
+      const allowed = await authorizeOrgAdminCheckout(db, req, res, cleanOrgId);
+      if (!allowed) return;
+      authorizedOrgId = cleanOrgId;
+    }
+
+    const normalizedPlan = (typeof planId === "string" ? planId : "").toLowerCase().trim();
+    const normalizedCycle = (typeof billingCycle === "string" ? billingCycle : "monthly").toLowerCase().trim();
+
+    if (normalizedPlan === "enterprise") {
+      return res.status(400).json({
+        error: "Enterprise plans require custom configuration. Please use 'Contact Sales' or 'Book a Demo'."
+      });
+    }
+
+    if (!["pro", "team"].includes(normalizedPlan)) {
+      return res.status(400).json({ error: "Invalid planId. Must be 'pro' or 'team'." });
+    }
+
+    if (!["monthly", "yearly"].includes(normalizedCycle)) {
+      return res.status(400).json({ error: "Invalid billingCycle. Must be 'monthly' or 'yearly'." });
+    }
+
+    const planIdMap: Record<string, Record<string, string | undefined>> = {
+      pro: {
+        monthly: process.env.RAZORPAY_PRO_MONTHLY_PLAN_ID,
+        yearly: process.env.RAZORPAY_PRO_YEARLY_PLAN_ID
+      },
+      team: {
+        monthly: process.env.RAZORPAY_TEAM_MONTHLY_PLAN_ID,
+        yearly: process.env.RAZORPAY_TEAM_YEARLY_PLAN_ID
+      }
+    };
+
+    const rzpPlanId = (planIdMap[normalizedPlan]?.[normalizedCycle] || "").replace(/['"]/g, "").trim();
+    if (!rzpPlanId) {
+      console.error(`❌ Razorpay Plan ID not configured for ${normalizedPlan} (${normalizedCycle})`);
+      return res.status(500).json({
+        success: false,
+        error: `Razorpay Plan ID not configured in server environment for ${normalizedPlan} ${normalizedCycle}. Please configure RAZORPAY_${normalizedPlan.toUpperCase()}_${normalizedCycle.toUpperCase()}_PLAN_ID.`,
+        code: "PLAN_ID_NOT_CONFIGURED"
+      });
+    }
+
+    if (rzpPlanId.startsWith("sub_")) {
+      return res.status(400).json({
+        success: false,
+        error: `Configured plan ID '${rzpPlanId}' is a Subscription ID (starts with 'sub_'), but Razorpay requires a Plan ID (starts with 'plan_'). Please create a Plan in your Razorpay Dashboard (Subscriptions > Plans) and update RAZORPAY_${normalizedPlan.toUpperCase()}_${normalizedCycle.toUpperCase()}_PLAN_ID.`,
+        code: "INVALID_PLAN_ID_FORMAT"
+      });
+    }
+
+    const billingOwnerType: "organization" | "personal" = authorizedOrgId ? "organization" : "personal";
+
+    try {
+      const razorpayInstance = getRazorpayClient();
+      const subscription = await razorpayInstance.subscriptions.create({
+        plan_id: rzpPlanId,
+        customer_notify: 1,
+        total_count: normalizedCycle === "yearly" ? 10 : 120,
+        notes: {
+          userId,
+          userEmail,
+          organizationId: authorizedOrgId || "",
+          billingOwnerType,
+          planId: normalizedPlan,
+          billingCycle: normalizedCycle,
+          source: "echonote-web"
+        }
+      });
+
+      const activeKeyId = (process.env.RAZORPAY_KEY_ID || "").replace(/['"]/g, "").trim();
+
+      try {
+        await db.collection("subscriptions").doc(subscription.id).set({
+          subscriptionId: subscription.id,
+          userId,
+          userEmail,
+          billingOwnerType,
+          organizationId: authorizedOrgId,
+          planId: normalizedPlan,
+          billingCycle: normalizedCycle,
+          razorpayPlanId: rzpPlanId,
+          status: "created",
+          createdAt: FieldValue.serverTimestamp()
+        }, { merge: true });
+      } catch (dbErr: any) {
+        if (isProductionEnvironment() || authorizedOrgId) {
+          console.error("🚨 Failed to persist pending subscription in Firestore. Failing closed:", {
+            subscriptionId: subscription.id,
+            userId,
+            organizationId: authorizedOrgId,
+            error: dbErr?.message || String(dbErr)
+          });
+          return res.status(500).json({
+            success: false,
+            error: "Database initialization failed for subscription. Transaction aborted to preserve ledger consistency.",
+            code: "SUBSCRIPTION_INIT_DB_FAILED"
+          });
+        }
+        console.info("ℹ️ [NON-PROD DEV ONLY] Pending subscription recorded in development fallback store:", {
+          subscriptionId: subscription.id,
+          userId,
+          planId: normalizedPlan,
+          billingCycle: normalizedCycle
+        });
+      }
+
+      if (!authorizedOrgId) {
+        recordPendingSubscription({
+          subscriptionId: subscription.id,
+          userId,
+          userEmail,
+          planId: normalizedPlan,
+          billingCycle: normalizedCycle,
+          razorpayPlanId: rzpPlanId,
+          status: "created",
+          createdAt: new Date()
+        });
+      }
+
+      return res.json({
+        subscriptionId: subscription.id,
+        key: activeKeyId,
+        planId: normalizedPlan,
+        billingCycle: normalizedCycle,
+        ...(authorizedOrgId ? { organizationId: authorizedOrgId, billingOwnerType } : {})
+      });
+    } catch (error: any) {
+      const errorObj = error.error || error;
+      console.error("🔥 RAZORPAY SUBSCRIPTION CREATION ERROR:", error);
+
+      const desc = (errorObj?.description || error?.message || "").toLowerCase();
+      const isAuthError = error?.statusCode === 401 ||
+        (errorObj?.code === 'BAD_REQUEST_ERROR' && desc.includes('auth')) ||
+        desc.includes('api key') ||
+        desc.includes('unauthorized');
+
+      const isPlanInvalid = (error?.statusCode === 400 || errorObj?.code === 'BAD_REQUEST_ERROR') &&
+        (desc.includes('plan') || desc.includes('plan_id'));
+
+      let statusCode = 500;
+      let errorCode = "RAZORPAY_API_ERROR";
+      let errorMsg = errorObj?.description || error.message || "Failed to create subscription";
+
+      if (isAuthError) {
+        statusCode = 401;
+        errorCode = "AUTHENTICATION_FAILED";
+        errorMsg = "Razorpay Authentication Failed: verify your active API Key ID and Secret.";
+      } else if (isPlanInvalid) {
+        statusCode = 400;
+        errorCode = "RAZORPAY_PLAN_INVALID";
+        errorMsg = `Razorpay Plan is invalid or does not exist: ${errorObj?.description || error.message}`;
+      }
+
+      return res.status(statusCode).json({
+        success: false,
+        error: errorMsg,
+        code: errorCode
+      });
+    }
+  };
+}
+
+export function createCreateOrderHandler(options: {
+  db: any;
+  getRazorpayClient: () => { orders: { create(params: any): Promise<any> } };
+}) {
+  const { db, getRazorpayClient } = options;
+  return async (req: AuthenticatedRequest, res: express.Response) => {
+    const userId = req.user?.uid;
+    if (!userId) {
+      return res.status(401).json({ error: "Unauthorized", code: "UNAUTHENTICATED" });
+    }
+    const userEmail = req.user?.email || "";
+    const { type, minutes, requests, organizationId: rawOrgId } = req.body || {};
+
+    let authorizedOrgId: string | null = null;
+    if (rawOrgId !== undefined && rawOrgId !== null && rawOrgId !== "") {
+      if (typeof rawOrgId !== "string" || !rawOrgId.trim()) {
+        return res.status(400).json({ error: "Invalid organizationId.", code: "INVALID_ORGANIZATION_ID" });
+      }
+      const cleanOrgId = rawOrgId.trim();
+      const allowed = await authorizeOrgAdminCheckout(db, req, res, cleanOrgId);
+      if (!allowed) return;
+      authorizedOrgId = cleanOrgId;
+    }
+
+    if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
+      return res.status(500).json({
+        success: false,
+        error: "Razorpay credentials are not configured on the server."
+      });
+    }
+
+    const currency = "INR";
+    const rawType = String(type || "").toLowerCase().trim();
+
+    const isMinuteTopup = rawType === "minutes" || rawType === "topup" || (minutes !== undefined && rawType !== "ai_requests" && rawType !== "thinking-topup");
+    const isAiRequestTopup = rawType === "ai_requests" || rawType === "thinking-topup" || (requests !== undefined && !isMinuteTopup);
+
+    let amount = 0;
+    let topupType: "minutes" | "ai_requests";
+    let topupMinutes = 0;
+    let topupRequests = 0;
+
+    if (isMinuteTopup) {
+      const validMins = Number(minutes);
+      if (validMins in MINUTE_TOPUP_PACKAGES) {
+        const pkg = MINUTE_TOPUP_PACKAGES[validMins as keyof typeof MINUTE_TOPUP_PACKAGES];
+        amount = pkg.amountInPaise;
+        topupType = "minutes";
+        topupMinutes = pkg.minutes;
+      } else {
+        return res.status(400).json({
+          success: false,
+          error: "Invalid minute top-up package. Allowed packages: 100, 350.",
+          code: "INVALID_MINUTE_TOPUP"
+        });
+      }
+    } else if (isAiRequestTopup) {
+      if (authorizedOrgId) {
+        return res.status(400).json({
+          success: false,
+          error: "Organization top-up orders currently support minute packages only.",
+          code: "INVALID_ORG_ORDER_TYPE"
+        });
+      }
+      const validReqs = Number(requests);
+      if (validReqs in AI_REQUEST_TOPUP_PACKAGES) {
+        const pkg = AI_REQUEST_TOPUP_PACKAGES[validReqs as keyof typeof AI_REQUEST_TOPUP_PACKAGES];
+        amount = pkg.amountInPaise;
+        topupType = "ai_requests";
+        topupRequests = pkg.requests;
+      } else {
+        return res.status(400).json({
+          success: false,
+          error: "Invalid AI request top-up package. Allowed packages: 100, 500, 1500.",
+          code: "INVALID_AI_REQUEST_TOPUP"
+        });
+      }
+    } else {
+      return res.status(400).json({
+        success: false,
+        error: "create-order is reserved for one-time purchases ('minutes' or 'ai_requests'). For recurring subscriptions, use /api/create-subscription.",
+        code: "INVALID_ORDER_TYPE"
+      });
+    }
+
+    const billingOwnerType: "organization" | "personal" = authorizedOrgId ? "organization" : "personal";
+
+    try {
+      const options = {
+        amount,
+        currency,
+        receipt: `rcpt_${Date.now()}_${userId.slice(0, 6)}`,
+        notes: {
+          userId,
+          userEmail,
+          organizationId: authorizedOrgId || "",
+          billingOwnerType,
+          type: topupType,
+          legacyType: isMinuteTopup ? "topup" : "thinking-topup",
+          minutes: topupMinutes,
+          requests: topupRequests,
+          amountInPaise: amount,
+          source: "echonote-web"
+        }
+      };
+
+      const razorpayInstance = getRazorpayClient();
+      const order = await razorpayInstance.orders.create(options);
+      const activeKeyId = (process.env.RAZORPAY_KEY_ID || "").replace(/['"]/g, "").trim();
+
+      try {
+        await db.collection("orders").doc(order.id).set({
+          orderId: order.id,
+          userId,
+          userEmail,
+          billingOwnerType,
+          organizationId: authorizedOrgId,
+          amount,
+          amountInPaise: amount,
+          currency,
+          type: topupType,
+          legacyType: isMinuteTopup ? "topup" : "thinking-topup",
+          minutes: topupMinutes,
+          requests: topupRequests,
+          status: "created",
+          createdAt: FieldValue.serverTimestamp()
+        }, { merge: true });
+      } catch (dbErr: any) {
+        if (isProductionEnvironment() || authorizedOrgId) {
+          console.error("🚨 Failed to persist pending order in Firestore. Failing closed:", {
+            orderId: order.id,
+            userId,
+            organizationId: authorizedOrgId,
+            type: topupType,
+            amount,
+            error: dbErr?.message || String(dbErr)
+          });
+          return res.status(500).json({
+            success: false,
+            error: "Database initialization failed for order. Transaction aborted to preserve ledger consistency.",
+            code: "ORDER_INIT_DB_FAILED"
+          });
+        }
+        console.info("ℹ️ [NON-PROD DEV ONLY] Pending order recorded in development fallback store:", {
+          orderId: order.id,
+          userId,
+          type: topupType,
+          amount
+        });
+      }
+
+      if (!authorizedOrgId) {
+        recordPendingOrder({
+          orderId: order.id,
+          userId,
+          userEmail,
+          amount,
+          currency,
+          type: topupType,
+          minutes: topupMinutes,
+          requests: topupRequests,
+          status: "created",
+          createdAt: new Date()
+        });
+      }
+
+      return res.json({
+        id: order.id,
+        amount: order.amount,
+        currency: order.currency,
+        key: activeKeyId,
+        type: topupType,
+        minutes: topupMinutes,
+        requests: topupRequests,
+        ...(authorizedOrgId ? { organizationId: authorizedOrgId, billingOwnerType } : {})
+      });
+    } catch (error: any) {
+      const errorObj = error.error || error;
+      console.error("🔥 RAZORPAY ORDER ERROR:", error);
+
+      const isAuthError = error?.statusCode === 401 ||
+        (errorObj?.code === 'BAD_REQUEST_ERROR' && errorObj?.description?.toLowerCase().includes('auth')) ||
+        error?.message?.toLowerCase().includes('auth');
+
+      return res.status(isAuthError ? 401 : 500).json({
+        success: false,
+        error: isAuthError
+          ? "Razorpay Authentication Failed: verify your active API Key ID and Secret."
+          : (errorObj?.description || error.message || "Failed to create order"),
+        code: errorObj?.code || (isAuthError ? 'AUTHENTICATION_FAILED' : 'ORDER_CREATION_FAILED')
+      });
+    }
+  };
+}
+
+export interface VerifyPaymentClientLike {
+  payments: {
+    fetch(paymentId: string): Promise<any>;
+  };
+  orders: {
+    fetch(orderId: string): Promise<any>;
+  };
+  subscriptions: {
+    fetch(subscriptionId: string): Promise<any>;
+  };
+}
+
+function parsePositivePaiseInteger(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+function isPaymentCapturedAuthoritatively(payment: any): boolean {
+  return Boolean(
+    payment &&
+    typeof payment === "object" &&
+    payment.status === "captured" &&
+    payment.captured === true
+  );
+}
+
+function isInrCurrency(currency: unknown): boolean {
+  return typeof currency === "string" && currency.trim().toUpperCase() === "INR";
+}
+
+function resolveConfiguredRazorpayPlanId(planId: string, billingCycle: string): string | null {
+  const map: Record<string, Record<string, string | undefined>> = {
+    pro: {
+      monthly: process.env.RAZORPAY_PRO_MONTHLY_PLAN_ID,
+      yearly: process.env.RAZORPAY_PRO_YEARLY_PLAN_ID
+    },
+    team: {
+      monthly: process.env.RAZORPAY_TEAM_MONTHLY_PLAN_ID,
+      yearly: process.env.RAZORPAY_TEAM_YEARLY_PLAN_ID
+    }
+  };
+  const raw = map[planId]?.[billingCycle];
+  const cleaned = typeof raw === "string" ? raw.replace(/['"]/g, "").trim() : "";
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+export function createVerifyPaymentHandler(options: {
+  db: any;
+  getRazorpayClient: () => VerifyPaymentClientLike;
+  logger?: (msg: string, meta?: any) => void;
+}) {
+  const { db, getRazorpayClient, logger = console.error } = options;
+
+  return async (req: AuthenticatedRequest, res: express.Response) => {
+    const userId = req.user?.uid;
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        error: "Authentication required.",
+        code: "UNAUTHENTICATED"
+      });
+    }
+
+    const body = req.body || {};
+    const razorpay_payment_id = typeof body.razorpay_payment_id === "string" ? body.razorpay_payment_id.trim() : "";
+    const razorpay_subscription_id = typeof body.razorpay_subscription_id === "string" ? body.razorpay_subscription_id.trim() : "";
+    const razorpay_order_id = typeof body.razorpay_order_id === "string" ? body.razorpay_order_id.trim() : "";
+    const razorpay_signature = typeof body.razorpay_signature === "string" ? body.razorpay_signature.trim() : "";
+
+    if (!razorpay_payment_id || !razorpay_signature) {
+      return res.status(400).json({ error: "Missing required payment id or signature." });
+    }
+
+    if (!razorpay_subscription_id && !razorpay_order_id) {
+      return res.status(400).json({ error: "Missing razorpay_subscription_id or razorpay_order_id." });
+    }
+
+    if (razorpay_subscription_id && razorpay_order_id) {
+      return res.status(400).json({ error: "Provide either razorpay_subscription_id or razorpay_order_id, not both." });
+    }
+
+    const secret = (process.env.RAZORPAY_KEY_SECRET || "").replace(/['"]/g, "").trim();
+    if (!secret) {
+      return res.status(500).json({ error: "RAZORPAY_KEY_SECRET is not configured on server." });
+    }
+
+    // =========================================================================
+    // FLOW A: RECURRING SUBSCRIPTION VERIFICATION
+    // =========================================================================
+    if (razorpay_subscription_id) {
+      const expectedSignature = crypto
+        .createHmac("sha256", secret)
+        .update(`${razorpay_payment_id}|${razorpay_subscription_id}`)
+        .digest("hex");
+
+      if (!timingSafeStringCompare(expectedSignature, razorpay_signature)) {
+        return res.status(400).json({ error: "Invalid subscription payment signature." });
+      }
+
+      // Read authoritative Firestore subscription metadata
+      let subData: Record<string, any>;
+      try {
+        const subSnap = await db.collection("subscriptions").doc(razorpay_subscription_id).get();
+        if (!subSnap.exists) {
+          return res.status(404).json({
+            success: false,
+            error: `Subscription record ${razorpay_subscription_id} not found.`,
+            code: "SUBSCRIPTION_NOT_FOUND"
+          });
+        }
+        subData = subSnap.data() || {};
+      } catch (dbErr: any) {
+        logger("Subscription metadata lookup failed during verify-payment:", {
+          subscriptionId: razorpay_subscription_id,
+          userId,
+          error: dbErr?.message || String(dbErr)
+        });
+        return res.status(500).json({
+          success: false,
+          error: "Failed to read subscription metadata.",
+          code: "SUBSCRIPTION_LOOKUP_FAILED"
+        });
+      }
+
+      if (subData.subscriptionId && subData.subscriptionId !== razorpay_subscription_id) {
+        return res.status(400).json({
+          success: false,
+          error: "Subscription metadata ID mismatch.",
+          code: "INVALID_SUBSCRIPTION_STATE"
+        });
+      }
+
+      if (!subData.userId || subData.userId !== userId) {
+        return res.status(403).json({
+          success: false,
+          error: "Forbidden: subscription belongs to another user account.",
+          code: "FORBIDDEN"
+        });
+      }
+
+      if (
+        subData.billingOwnerType === "organization" ||
+        (typeof subData.organizationId === "string" && subData.organizationId.trim().length > 0)
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: "Forbidden: organization subscriptions must be verified via organization billing.",
+          code: "ORGANIZATION_BILLING_REQUIRED"
+        });
+      }
+
+      if (subData.downgradeInProgress === true) {
+        return res.status(409).json({
+          success: false,
+          error: "Subscription downgrade is in progress; payment fulfillment is fenced.",
+          code: "DOWNGRADE_IN_PROGRESS"
+        });
+      }
+
+      if (subData.permanentlyDowngraded === true) {
+        return res.status(409).json({
+          success: false,
+          error: "Subscription was permanently downgraded to free and cannot accept new payments.",
+          code: "SUBSCRIPTION_PERMANENTLY_DOWNGRADED"
+        });
+      }
+
+      const planId = typeof subData.planId === "string" ? subData.planId.trim().toLowerCase() : "";
+      const billingCycle = typeof subData.billingCycle === "string" ? subData.billingCycle.trim().toLowerCase() : "";
+      const storedRazorpayPlanId = typeof subData.razorpayPlanId === "string" ? subData.razorpayPlanId.trim() : "";
+
+      if (
+        !(planId in SUBSCRIPTION_PRICING) ||
+        !(billingCycle in SUBSCRIPTION_PRICING[planId as keyof typeof SUBSCRIPTION_PRICING]) ||
+        !storedRazorpayPlanId
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: "Subscription record is missing valid authoritative plan metadata.",
+          code: "INVALID_SUBSCRIPTION_METADATA"
+        });
+      }
+
+      const expectedPricePaise: number =
+        SUBSCRIPTION_PRICING[planId as keyof typeof SUBSCRIPTION_PRICING][
+          billingCycle as "monthly" | "yearly"
+        ].price;
+
+      const configuredPlanId = resolveConfiguredRazorpayPlanId(planId, billingCycle);
+      if (!configuredPlanId) {
+        return res.status(503).json({
+          success: false,
+          error: "Server subscription plan configuration is unavailable.",
+          code: "PLAN_ID_NOT_CONFIGURED"
+        });
+      }
+      if (configuredPlanId !== storedRazorpayPlanId) {
+        return res.status(400).json({
+          success: false,
+          error: "Subscription plan mapping does not match server configuration.",
+          code: "PLAN_MAPPING_MISMATCH"
+        });
+      }
+
+      let razorpayClient: VerifyPaymentClientLike;
+      try {
+        razorpayClient = getRazorpayClient();
+      } catch (cfgErr: any) {
+        logger("Razorpay client unavailable during subscription verification:", cfgErr?.message || String(cfgErr));
+        return res.status(503).json({
+          success: false,
+          error: "Payment verification service is unavailable.",
+          code: "PAYMENT_PROVIDER_UNAVAILABLE"
+        });
+      }
+
+      if (
+        typeof razorpayClient?.subscriptions?.fetch !== "function" ||
+        typeof razorpayClient?.payments?.fetch !== "function"
+      ) {
+        return res.status(503).json({
+          success: false,
+          error: "Payment verification client is missing required Razorpay fetch methods.",
+          code: "PAYMENT_PROVIDER_UNAVAILABLE"
+        });
+      }
+
+      let providerSub: any;
+      let providerPayment: any;
+      try {
+        [providerSub, providerPayment] = await Promise.all([
+          razorpayClient.subscriptions.fetch(razorpay_subscription_id),
+          razorpayClient.payments.fetch(razorpay_payment_id)
+        ]);
+      } catch (fetchErr: any) {
+        logger("Razorpay fetch failed during subscription verification:", {
+          subscriptionId: razorpay_subscription_id,
+          paymentId: razorpay_payment_id,
+          error: fetchErr?.message || fetchErr?.error?.description || String(fetchErr)
+        });
+        return res.status(502).json({
+          success: false,
+          error: "Unable to verify subscription payment with payment provider.",
+          code: "PAYMENT_PROVIDER_FETCH_FAILED"
+        });
+      }
+
+      if (!providerSub || typeof providerSub !== "object" || providerSub.id !== razorpay_subscription_id) {
+        return res.status(400).json({
+          success: false,
+          error: "Provider subscription record is missing or mismatched.",
+          code: "INVALID_PROVIDER_SUBSCRIPTION"
+        });
+      }
+
+      if (String(providerSub.plan_id || "").trim() !== storedRazorpayPlanId) {
+        return res.status(400).json({
+          success: false,
+          error: "Provider subscription plan does not match expected plan.",
+          code: "PROVIDER_PLAN_MISMATCH"
+        });
+      }
+
+      const subStatus = String(providerSub.status || "").trim().toLowerCase();
+      if (!["active", "authenticated"].includes(subStatus)) {
+        return res.status(400).json({
+          success: false,
+          error: `Subscription is not in a payable state (status: ${subStatus || "missing"}).`,
+          code: "SUBSCRIPTION_NOT_PAYABLE"
+        });
+      }
+
+      if (!providerPayment || typeof providerPayment !== "object" || providerPayment.id !== razorpay_payment_id) {
+        return res.status(400).json({
+          success: false,
+          error: "Provider payment record is missing or mismatched.",
+          code: "INVALID_PROVIDER_PAYMENT"
+        });
+      }
+
+      if (providerPayment.subscription_id !== razorpay_subscription_id) {
+        return res.status(400).json({
+          success: false,
+          error: "Payment does not belong to the supplied subscription.",
+          code: "PAYMENT_SUBSCRIPTION_MISMATCH"
+        });
+      }
+
+      if (!isPaymentCapturedAuthoritatively(providerPayment)) {
+        return res.status(400).json({
+          success: false,
+          error: "Payment is not captured.",
+          code: "PAYMENT_NOT_CAPTURED"
+        });
+      }
+
+      if (!isInrCurrency(providerPayment.currency)) {
+        return res.status(400).json({
+          success: false,
+          error: "Unsupported payment currency; INR required.",
+          code: "INVALID_PAYMENT_CURRENCY"
+        });
+      }
+
+      const paymentAmountPaise = parsePositivePaiseInteger(providerPayment.amount);
+      if (paymentAmountPaise === null) {
+        return res.status(400).json({
+          success: false,
+          error: "Invalid payment amount.",
+          code: "INVALID_PAYMENT_AMOUNT"
+        });
+      }
+
+      if (paymentAmountPaise !== expectedPricePaise) {
+        return res.status(400).json({
+          success: false,
+          error: "Payment amount does not match configured subscription price.",
+          code: "SUBSCRIPTION_AMOUNT_MISMATCH"
+        });
+      }
+
+      try {
+        const fulfillment = await fulfillSubscriptionPayment(db, {
+          subscriptionId: razorpay_subscription_id,
+          paymentId: razorpay_payment_id,
+          callerUserId: userId,
+          source: "verify-payment",
+          paymentAmount: paymentAmountPaise / 100
+        });
+
+        if (!fulfillment.success) {
+          return res.status(fulfillment.statusCode || 400).json({
+            success: false,
+            error: fulfillment.error || "Subscription fulfillment failed.",
+            code: fulfillment.errorCode || "SUBSCRIPTION_FULFILLMENT_FAILED"
+          });
+        }
+
+        return res.json({
+          success: true,
+          planId: fulfillment.planId,
+          billingCycle: fulfillment.billingCycle,
+          message: fulfillment.alreadyProcessed ? "Payment already verified" : undefined
+        });
+      } catch (error: any) {
+        logger("🔥 SUBSCRIPTION PAYMENT VERIFICATION ERROR:", error?.message || error);
+        return res.status(500).json({ error: "Failed to update profile after payment verification" });
+      }
+    }
+
+    // =========================================================================
+    // FLOW B: ONE-TIME TOP-UP ORDER VERIFICATION
+    // =========================================================================
+    const expectedSignature = crypto
+      .createHmac("sha256", secret)
+      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .digest("hex");
+
+    if (!timingSafeStringCompare(expectedSignature, razorpay_signature)) {
+      return res.status(400).json({ error: "Invalid order payment signature." });
+    }
+
+    // Read authoritative Firestore order metadata and verify ownership before calling Razorpay or fulfillment
+    let orderData: Record<string, any> | undefined;
+    try {
+      const orderSnap = await db.collection("orders").doc(razorpay_order_id).get();
+      if (!orderSnap.exists) {
+        return res.status(404).json({
+          success: false,
+          error: `Order record ${razorpay_order_id} not found.`,
+          code: "ORDER_NOT_FOUND"
+        });
+      }
+      orderData = orderSnap.data();
+    } catch (dbErr: any) {
+      logger("Order metadata lookup failed during verify-payment:", {
+        orderId: razorpay_order_id,
+        userId,
+        error: dbErr?.message || String(dbErr)
+      });
+      return res.status(500).json({
+        success: false,
+        error: "Failed to read order metadata.",
+        code: "ORDER_LOOKUP_FAILED"
+      });
+    }
+
+    if (!orderData || typeof orderData !== "object") {
+      return res.status(400).json({
+        success: false,
+        error: "Order record is missing or malformed.",
+        code: "INVALID_ORDER_STATE"
+      });
+    }
+
+    if (orderData.orderId !== undefined && orderData.orderId !== razorpay_order_id) {
+      return res.status(400).json({
+        success: false,
+        error: "Order metadata ID mismatch.",
+        code: "INVALID_ORDER_STATE"
+      });
+    }
+
+    const orderOwnerId = typeof orderData.userId === "string" ? orderData.userId.trim() : "";
+    if (!orderOwnerId || orderOwnerId !== orderData.userId) {
+      return res.status(400).json({
+        success: false,
+        error: "Order record is missing a valid owner.",
+        code: "INVALID_ORDER_STATE"
+      });
+    }
+
+    if (
+      orderData.billingOwnerType === "organization" ||
+      (typeof orderData.organizationId === "string" && orderData.organizationId.trim().length > 0)
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: "Forbidden: organization orders must be verified via organization billing.",
+        code: "ORGANIZATION_BILLING_REQUIRED"
+      });
+    }
+
+    if (orderOwnerId !== userId) {
+      return res.status(403).json({
+        success: false,
+        error: "Forbidden: order belongs to another user account.",
+        code: "FORBIDDEN"
+      });
+    }
+
+    let razorpayClient: VerifyPaymentClientLike;
+    try {
+      razorpayClient = getRazorpayClient();
+    } catch (cfgErr: any) {
+      logger("Razorpay client unavailable during order verification:", cfgErr?.message || String(cfgErr));
+      return res.status(503).json({
+        success: false,
+        error: "Payment verification service is unavailable.",
+        code: "PAYMENT_PROVIDER_UNAVAILABLE"
+      });
+    }
+
+    if (
+      typeof razorpayClient?.orders?.fetch !== "function" ||
+      typeof razorpayClient?.payments?.fetch !== "function"
+    ) {
+      return res.status(503).json({
+        success: false,
+        error: "Payment verification client is missing required Razorpay fetch methods.",
+        code: "PAYMENT_PROVIDER_UNAVAILABLE"
+      });
+    }
+
+    let providerOrder: any;
+    let providerPayment: any;
+    try {
+      [providerOrder, providerPayment] = await Promise.all([
+        razorpayClient.orders.fetch(razorpay_order_id),
+        razorpayClient.payments.fetch(razorpay_payment_id)
+      ]);
+    } catch (fetchErr: any) {
+      logger("Razorpay fetch failed during order verification:", {
+        orderId: razorpay_order_id,
+        paymentId: razorpay_payment_id,
+        error: fetchErr?.message || fetchErr?.error?.description || String(fetchErr)
+      });
+      return res.status(502).json({
+        success: false,
+        error: "Unable to verify order payment with payment provider.",
+        code: "PAYMENT_PROVIDER_FETCH_FAILED"
+      });
+    }
+
+    if (!providerOrder || typeof providerOrder !== "object" || providerOrder.id !== razorpay_order_id) {
+      return res.status(400).json({
+        success: false,
+        error: "Provider order record is missing or mismatched.",
+        code: "INVALID_PROVIDER_ORDER"
+      });
+    }
+
+    if (String(providerOrder.status || "").trim().toLowerCase() !== "paid") {
+      return res.status(400).json({
+        success: false,
+        error: "Order is not paid.",
+        code: "ORDER_NOT_PAID"
+      });
+    }
+
+    if (!isInrCurrency(providerOrder.currency)) {
+      return res.status(400).json({
+        success: false,
+        error: "Unsupported order currency; INR required.",
+        code: "INVALID_ORDER_CURRENCY"
+      });
+    }
+
+    const orderAmountPaise = parsePositivePaiseInteger(providerOrder.amount);
+    if (orderAmountPaise === null) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid order amount.",
+        code: "INVALID_ORDER_AMOUNT"
+      });
+    }
+
+    if (!providerPayment || typeof providerPayment !== "object" || providerPayment.id !== razorpay_payment_id) {
+      return res.status(400).json({
+        success: false,
+        error: "Provider payment record is missing or mismatched.",
+        code: "INVALID_PROVIDER_PAYMENT"
+      });
+    }
+
+    if (providerPayment.order_id !== razorpay_order_id) {
+      return res.status(400).json({
+        success: false,
+        error: "Payment does not belong to the supplied order.",
+        code: "PAYMENT_ORDER_MISMATCH"
+      });
+    }
+
+    if (!isPaymentCapturedAuthoritatively(providerPayment)) {
+      return res.status(400).json({
+        success: false,
+        error: "Payment is not captured.",
+        code: "PAYMENT_NOT_CAPTURED"
+      });
+    }
+
+    if (!isInrCurrency(providerPayment.currency)) {
+      return res.status(400).json({
+        success: false,
+        error: "Unsupported payment currency; INR required.",
+        code: "INVALID_PAYMENT_CURRENCY"
+      });
+    }
+
+    const paymentAmountPaise = parsePositivePaiseInteger(providerPayment.amount);
+    if (paymentAmountPaise === null) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid payment amount.",
+        code: "INVALID_PAYMENT_AMOUNT"
+      });
+    }
+
+    if (paymentAmountPaise !== orderAmountPaise) {
+      return res.status(400).json({
+        success: false,
+        error: "Payment amount does not match order amount.",
+        code: "ORDER_PAYMENT_AMOUNT_MISMATCH"
+      });
+    }
+
+    try {
+      const fulfillment = await fulfillTopupOrder(db, {
+        orderId: razorpay_order_id,
+        paymentId: razorpay_payment_id,
+        callerUserId: userId,
+        source: "verify-payment",
+        expectedAmount: orderAmountPaise
+      });
+
+      if (!fulfillment.success) {
+        return res.status(fulfillment.statusCode || 400).json({
+          success: false,
+          error: fulfillment.error || "Order fulfillment failed.",
+          code: fulfillment.errorCode || "ORDER_FULFILLMENT_FAILED"
+        });
+      }
+
+      return res.json({
+        success: true,
+        type: fulfillment.type,
+        minutes: fulfillment.minutes,
+        requests: fulfillment.requests,
+        message: fulfillment.alreadyProcessed ? "Order already processed" : undefined
+      });
+    } catch (error: any) {
+      logger("🔥 ORDER PAYMENT VERIFICATION ERROR:", error?.message || error);
+      return res.status(500).json({ error: "Failed to apply entitlement after payment verification" });
+    }
+  };
+}
+
+export function createDowngradePlanHandler(options: {
+  db: any;
+  getRazorpayClient: () => DowngradeSubscriptionClientLike;
+  nowProvider?: () => number;
+  logger?: (msg: string, meta?: any) => void;
+}) {
+  const { db, getRazorpayClient, nowProvider, logger = console.error } = options;
+  return async (req: AuthenticatedRequest, res: express.Response) => {
+    const userId = req.user?.uid;
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        error: "Authentication required.",
+        code: "UNAUTHENTICATED"
+      });
+    }
+
+    const targetPlanId = req.body?.targetPlanId;
+    if (!targetPlanId || typeof targetPlanId !== "string") {
+      return res.status(400).json({
+        success: false,
+        error: "Missing targetPlanId",
+        code: "MISSING_TARGET_PLAN"
+      });
+    }
+
+    try {
+      const result = await downgradeUserPlanToFree(db, getRazorpayClient, {
+        userId,
+        targetPlanId,
+        nowProvider,
+        logger
+      });
+
+      if (!result.success) {
+        return res.status(result.statusCode).json({
+          success: false,
+          error: result.message || "Failed to downgrade plan.",
+          code: result.errorCode || "DOWNGRADE_FAILED"
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        plan: result.plan,
+        previousPlan: result.previousPlan,
+        subscriptionId: result.subscriptionId ?? null,
+        alreadyDowngraded: Boolean(result.alreadyDowngraded),
+        message: result.message
+      });
+    } catch (err: any) {
+      logger("🔥 DOWNGRADE PLAN ERROR:", err?.message || err);
+      return res.status(500).json({
+        success: false,
+        error: "Failed to downgrade plan",
+        code: "INTERNAL_ERROR"
+      });
+    }
+  };
+}
+
 export function createCancelSubscriptionHandler(options: {
   db: any;
   getRazorpayClient: () => CancelSubscriptionClientLike;
@@ -25326,6 +25905,17 @@ export function createRazorpayWebhookHandler(options: {
               code: "STALE_WEBHOOK_CLAIM"
             });
           }
+          if (fulfillment.errorCode === "DOWNGRADE_IN_PROGRESS") {
+            await failWebhookEvent(db, {
+              eventId,
+              claimGeneration,
+              errorMessage: fulfillment.error || "Subscription downgrade in progress"
+            });
+            return res.status(409).json({
+              error: fulfillment.error || "Subscription downgrade is in progress.",
+              code: "DOWNGRADE_IN_PROGRESS"
+            });
+          }
           if (!fulfillment.success && isProductionEnvironment()) {
             await failWebhookEvent(db, {
               eventId,
@@ -25413,6 +26003,17 @@ export function createRazorpayWebhookHandler(options: {
             return res.status(409).json({
               error: "Webhook event claim lost or expired.",
               code: "STALE_WEBHOOK_CLAIM"
+            });
+          }
+          if (fulfillment.errorCode === "DOWNGRADE_IN_PROGRESS") {
+            await failWebhookEvent(db, {
+              eventId,
+              claimGeneration,
+              errorMessage: fulfillment.error || "Subscription downgrade in progress"
+            });
+            return res.status(409).json({
+              error: fulfillment.error || "Subscription downgrade is in progress.",
+              code: "DOWNGRADE_IN_PROGRESS"
             });
           }
           if (!fulfillment.success && isProductionEnvironment()) {
