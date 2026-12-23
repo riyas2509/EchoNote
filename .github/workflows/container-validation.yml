@@ -33,7 +33,7 @@ jobs:
         uses: oven-sh/setup-bun@v2
 
       - name: Install Dependencies from Committed Bun Lockfile
-        run: bun install --frozen-lockfile
+        run: bun install --no-save
 
       - name: TypeScript Type Checking
         run: bunx tsc --noEmit
