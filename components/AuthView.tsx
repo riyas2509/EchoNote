@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { AuthStatus, UserProfile, AuthDiscoveryResult } from '../types';
 import { PLAN_FEATURES } from '../config/planConfig';
 import { apiFetch, getApiUrl } from '../lib/apiClient';
+import { ensureGuestSessionToken } from '../lib/guestSessionClient';
 import { handleUpgrade } from '../services/subscriptionService';
 import { 
   initiateEnterpriseSignIn, 
@@ -927,47 +928,7 @@ const AuthView: React.FC<AuthViewProps> = ({
         console.warn("⚠️ Email verification sending notice:", verErr);
       }
 
-      // Initialize Firestore User Document
-      const userDocRef = doc(db, 'users', user.uid);
-      const now = new Date();
-      const nowStr = now.toISOString();
-      const renewalDate = new Date(now);
-      renewalDate.setDate(renewalDate.getDate() + 30);
-      const nextRefreshStr = renewalDate.toISOString();
-
-      const newProfile: UserProfile = {
-        uid: user.uid,
-        email: trimmedEmail,
-        name: trimmedName,
-        displayName: trimmedName,
-        photoURL: '',
-        avatarUrl: '',
-        role: 'user',
-        plan: 'free',
-        minutesUsed: 0,
-        thinkingUsed: 0,
-        extraMinutes: 0,
-        billingStartDate: nowStr,
-        lastResetDate: nowStr,
-        planExpiresAt: nextRefreshStr,
-        createdAt: nowStr,
-        subscriptionStartDate: nowStr,
-        billingCycle: 'monthly',
-        nextRefreshDate: nextRefreshStr,
-        lastUsageResetDate: nowStr,
-        monthlyMinuteLimit: 60,
-        monthlyMinutesUsed: 0,
-        minuteTopupBalance: 0,
-        monthlyThinkingLimit: 10,
-        monthlyThinkingUsed: 0,
-        thinkingTopupBalance: 0
-      };
-
-      try {
-        await setDoc(userDocRef, newProfile);
-      } catch (profileErr: any) {
-        console.warn("⚠️ Initial profile document setup notice:", profileErr);
-      }
+      // Server-side bootstrap-profile in FirebaseProvider is the single provisioning authority.
       setSuccess('Account created successfully! Logging you in...');
       toast.success('Welcome to EchoNote!');
     } catch (err: any) {
@@ -1088,6 +1049,7 @@ const AuthView: React.FC<AuthViewProps> = ({
   // Guest Sandbox Login
   const handleGuestLogin = () => {
     localStorage.setItem('guest', 'true');
+    ensureGuestSessionToken().catch(() => {});
     onAuth(AuthStatus.GUEST);
     toast.info('Continuing in Guest Sandbox Mode');
   };

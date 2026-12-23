@@ -12,6 +12,7 @@ import {
   PlayCircle
 } from 'lucide-react';
 import { Project, UserProfile } from '../types';
+import { validateProjectScheduleDates } from '../lib/projectScheduling';
 
 interface OnboardingModalProps {
   isOpen: boolean;
@@ -21,7 +22,7 @@ interface OnboardingModalProps {
   userProfile?: UserProfile;
   projects: Project[];
   currentOrg?: any;
-  onCreateProject?: (name: string) => Promise<any>;
+  onCreateProject?: (name: string, options?: { startDate?: string | null; endDate?: string | null }) => Promise<string | null>;
   onSelectProject?: (projectName: string) => void;
 }
 
@@ -38,11 +39,32 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
 }) => {
   const [currentStep, setCurrentStep] = useState<number>(1);
   const [newProjectName, setNewProjectName] = useState('');
+  const [newProjectStartDate, setNewProjectStartDate] = useState('');
+  const [newProjectEndDate, setNewProjectEndDate] = useState('');
   const [selectedExistingProject, setSelectedExistingProject] = useState<string>(
     projects.length > 0 ? projects[0].name : ''
   );
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [projectError, setProjectError] = useState('');
+
+  // Reset step & form state whenever modal opens or authenticated user changes
+  React.useEffect(() => {
+    if (isOpen) {
+      setCurrentStep(1);
+      setNewProjectName('');
+      setNewProjectStartDate('');
+      setNewProjectEndDate('');
+      setProjectError('');
+      setSelectedExistingProject(projects.length > 0 ? projects[0].name : '');
+    }
+  }, [isOpen, userProfile?.uid]);
+
+  // Keep selectedExistingProject valid if projects finish loading after open
+  React.useEffect(() => {
+    if (!selectedExistingProject && projects.length > 0) {
+      setSelectedExistingProject(projects[0].name);
+    }
+  }, [projects, selectedExistingProject]);
 
   // Accessibility: Escape key dismisses the modal (called unconditionally before early returns to preserve hook ordering)
   React.useEffect(() => {
@@ -88,12 +110,39 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
 
   const handleCreateOrSelectProject = async () => {
     if (newProjectName.trim()) {
+      const trimmedName = newProjectName.trim();
+      const targetOrgId = currentOrg?.id || null;
+      const existing = projects.find(
+        p => p.name.toLowerCase() === trimmedName.toLowerCase() && (p.organizationId || null) === targetOrgId
+      );
+      if (existing) {
+        setProjectError(
+          `A project named "${existing.name}" already exists in this workspace. Choose a different name or select it from existing projects above.`
+        );
+        return;
+      }
+
+      const scheduleCheck = validateProjectScheduleDates({
+        startDate: newProjectStartDate ? newProjectStartDate : undefined,
+        endDate: newProjectEndDate ? newProjectEndDate : undefined
+      });
+      if (!scheduleCheck.valid) {
+        setProjectError(scheduleCheck.error || 'Invalid project schedule dates.');
+        return;
+      }
+
       setIsSubmitting(true);
       setProjectError('');
       try {
         if (onCreateProject) {
-          await onCreateProject(newProjectName.trim());
-          if (onSelectProject) onSelectProject(newProjectName.trim());
+          const createdId = await onCreateProject(trimmedName, {
+            ...(newProjectStartDate ? { startDate: newProjectStartDate } : {}),
+            ...(newProjectEndDate ? { endDate: newProjectEndDate } : {})
+          });
+          if (typeof createdId !== 'string' || !createdId.trim()) {
+            return;
+          }
+          if (onSelectProject) onSelectProject(trimmedName);
         }
         handleNext();
       } catch (err: any) {
@@ -286,6 +335,38 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                     placeholder="e.g., Q4 Product Launch, Infrastructure Migration"
                     className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500/20"
                   />
+                </div>
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <div>
+                    <label htmlFor="onboarding-project-start-date" className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1">
+                      Start Date (Optional)
+                    </label>
+                    <input
+                      id="onboarding-project-start-date"
+                      type="date"
+                      value={newProjectStartDate}
+                      onChange={(e) => {
+                        setNewProjectStartDate(e.target.value);
+                        if (projectError) setProjectError('');
+                      }}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 text-xs font-medium text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500/20"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="onboarding-project-end-date" className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1">
+                      End Date (Optional)
+                    </label>
+                    <input
+                      id="onboarding-project-end-date"
+                      type="date"
+                      value={newProjectEndDate}
+                      onChange={(e) => {
+                        setNewProjectEndDate(e.target.value);
+                        if (projectError) setProjectError('');
+                      }}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 text-xs font-medium text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500/20"
+                    />
+                  </div>
                 </div>
                 {projectError && (
                   <p className="text-xs text-rose-600 font-medium">{projectError}</p>

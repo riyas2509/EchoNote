@@ -1,5 +1,6 @@
-import { db, collection, addDoc, serverTimestamp, query, where, getDocs, orderBy, limit } from '../firebase';
+import { db, collection, query, where, getDocs, orderBy, limit } from '../firebase';
 import { ProductEventName, ProductEventPayload, StoredProductEvent, SubscriptionTier } from '../types';
+import { apiFetch } from '../lib/apiClient';
 
 const SESSION_STORAGE_KEY = 'echonote_pmf_session_id';
 const SESSION_START_KEY = 'echonote_pmf_session_start';
@@ -8,6 +9,218 @@ const FIRST_SEEN_KEY = 'echonote_pmf_first_seen';
 const TOTAL_SESSIONS_KEY = 'echonote_pmf_total_sessions';
 const EVENTS_BUFFER_KEY = 'echonote_pmf_events_buffer';
 const SESSION_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes inactivity boundary
+
+export const PENDING_RETRY_KEY = 'echonote_pmf_pending_retry_queue';
+export const MAX_PENDING_QUEUE = 50;
+export const MAX_RETRIES = 3;
+
+export interface PendingTelemetryItem {
+  clientEventId: string;
+  endpointPayload: {
+    eventName: string;
+    clientEventId: string;
+    organizationId?: string | null;
+    teamId?: string | null;
+    plan?: string;
+    source?: string | null;
+    entityType?: string | null;
+    entityId?: string | null;
+    isHistorical?: boolean;
+    sessionId?: string | null;
+    metadata?: Record<string, string | number | boolean>;
+  };
+  attempts: number;
+  nextRetryTimestamp: number;
+  createdAt: string;
+}
+
+let memoryRetryQueue: PendingTelemetryItem[] = [];
+
+export function getPendingRetryQueue(): PendingTelemetryItem[] {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(PENDING_RETRY_KEY);
+      return raw ? JSON.parse(raw) : [];
+    }
+  } catch (err) {
+    console.debug('Failed to read telemetry retry queue from localStorage:', err);
+  }
+  return memoryRetryQueue;
+}
+
+export function savePendingRetryQueue(queue: PendingTelemetryItem[]): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(PENDING_RETRY_KEY, JSON.stringify(queue));
+    }
+  } catch (err) {
+    console.debug('Failed to write telemetry retry queue to localStorage:', err);
+  }
+  memoryRetryQueue = queue;
+}
+
+export function clearPendingRetryQueue(): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(PENDING_RETRY_KEY);
+    }
+  } catch {
+    // ignore
+  }
+  memoryRetryQueue = [];
+}
+
+export function enqueuePendingTelemetry(item: PendingTelemetryItem): void {
+  const queue = getPendingRetryQueue();
+  const existingIdx = queue.findIndex(q => q.clientEventId === item.clientEventId);
+  if (existingIdx >= 0) {
+    queue[existingIdx] = item;
+  } else {
+    if (queue.length >= MAX_PENDING_QUEUE) {
+      queue.shift(); // Drop oldest to respect bounded queue size
+    }
+    queue.push(item);
+  }
+  savePendingRetryQueue(queue);
+}
+
+/**
+ * Flushes pending telemetry items whose retry delay has expired.
+ * Enforces max retries (drops after MAX_RETRIES attempts).
+ */
+export async function flushPendingTelemetryEvents(): Promise<{
+  processed: number;
+  succeeded: number;
+  failed: number;
+  dropped: number;
+}> {
+  const queue = getPendingRetryQueue();
+  if (queue.length === 0) {
+    return { processed: 0, succeeded: 0, failed: 0, dropped: 0 };
+  }
+
+  const now = Date.now();
+  const remainingQueue: PendingTelemetryItem[] = [];
+  let processed = 0;
+  let succeeded = 0;
+  let failed = 0;
+  let dropped = 0;
+
+  for (const item of queue) {
+    if (now < item.nextRetryTimestamp) {
+      remainingQueue.push(item);
+      continue;
+    }
+
+    if (item.attempts >= MAX_RETRIES) {
+      dropped += 1;
+      continue;
+    }
+
+    processed += 1;
+    try {
+      const res = await apiFetch('/api/telemetry/events', {
+        method: 'POST',
+        body: JSON.stringify(item.endpointPayload)
+      });
+
+      if (res.ok) {
+        succeeded += 1;
+      } else if (res.status === 400 || res.status === 413) {
+        // Permanent client error: drop immediately
+        dropped += 1;
+      } else if (res.status === 429) {
+        failed += 1;
+        item.attempts += 1;
+        const retryAfterSec = parseInt(res.headers.get('Retry-After') || '60', 10);
+        item.nextRetryTimestamp = Date.now() + (Number.isNaN(retryAfterSec) ? 60 : Math.max(1, retryAfterSec)) * 1000;
+        if (item.attempts < MAX_RETRIES) {
+          remainingQueue.push(item);
+        } else {
+          dropped += 1;
+        }
+      } else {
+        failed += 1;
+        item.attempts += 1;
+        const backoffMs = Math.pow(2, item.attempts) * 1000;
+        item.nextRetryTimestamp = Date.now() + backoffMs;
+        if (item.attempts < MAX_RETRIES) {
+          remainingQueue.push(item);
+        } else {
+          dropped += 1;
+        }
+      }
+    } catch (networkErr) {
+      failed += 1;
+      item.attempts += 1;
+      const backoffMs = Math.pow(2, item.attempts) * 1000;
+      item.nextRetryTimestamp = Date.now() + backoffMs;
+      if (item.attempts < MAX_RETRIES) {
+        remainingQueue.push(item);
+      } else {
+        dropped += 1;
+      }
+    }
+  }
+
+  savePendingRetryQueue(remainingQueue);
+  return { processed, succeeded, failed, dropped };
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('online', () => {
+    flushPendingTelemetryEvents().catch(err => {
+      console.debug('Online telemetry flush warning:', err);
+    });
+  });
+}
+
+/**
+ * Asynchronously dispatches telemetry payload to backend ingestion endpoint with retry buffering
+ */
+async function sendTelemetryWithRetry(
+  endpointPayload: PendingTelemetryItem['endpointPayload'],
+  clientEventId: string
+): Promise<void> {
+  try {
+    const res = await apiFetch('/api/telemetry/events', {
+      method: 'POST',
+      body: JSON.stringify(endpointPayload)
+    });
+
+    if (res.ok) {
+      return;
+    }
+
+    if (res.status === 400 || res.status === 413) {
+      console.debug(`Telemetry ingestion rejected with permanent status ${res.status}: dropping event ${clientEventId}`);
+      return;
+    }
+
+    let backoffMs = 2000;
+    if (res.status === 429) {
+      const retryAfterSec = parseInt(res.headers.get('Retry-After') || '60', 10);
+      backoffMs = (Number.isNaN(retryAfterSec) ? 60 : Math.max(1, retryAfterSec)) * 1000;
+    }
+
+    enqueuePendingTelemetry({
+      clientEventId,
+      endpointPayload,
+      attempts: 1,
+      nextRetryTimestamp: Date.now() + backoffMs,
+      createdAt: new Date().toISOString()
+    });
+  } catch (err) {
+    console.debug('Telemetry network dispatch error, enqueued for retry:', err);
+    enqueuePendingTelemetry({
+      clientEventId,
+      endpointPayload,
+      attempts: 1,
+      nextRetryTimestamp: Date.now() + 2000,
+      createdAt: new Date().toISOString()
+    });
+  }
+}
 
 /**
  * Minimum safe session identification without intrusive fingerprinting
@@ -135,9 +348,14 @@ export async function trackProductEvent(rawPayload: ProductEventPayload): Promis
   });
 
   const timestamp = new Date().toISOString();
+  const clientEventId = typeof (rawPayload as any).clientEventId === 'string' &&
+    /^[a-zA-Z0-9_\-]{8,64}$/.test((rawPayload as any).clientEventId)
+      ? (rawPayload as any).clientEventId
+      : `pe_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 10)}`;
+
   const eventRecord: StoredProductEvent = {
     ...payload,
-    id: `ev_${Math.random().toString(36).substring(2, 9)}`,
+    id: clientEventId,
     timestamp
   };
 
@@ -164,28 +382,23 @@ export async function trackProductEvent(rawPayload: ProductEventPayload): Promis
     metadata: payload.metadata
   });
 
-  // 3. Firestore persistence if authenticated
-  if (payload.userId && payload.userId !== 'guest' && db) {
-    try {
-      await addDoc(collection(db, 'productEvents'), {
-        eventName: payload.eventName,
-        userId: payload.userId,
-        organizationId: payload.organizationId || null,
-        teamId: payload.teamId || null,
-        plan: payload.plan || 'free',
-        source: payload.source || null,
-        entityType: payload.entityType || null,
-        entityId: payload.entityId || null,
-        isHistorical: payload.isHistorical || false,
-        metadata: payload.metadata || {},
-        sessionId: payload.sessionId || sessionId,
-        createdAt: serverTimestamp(),
-        timestampISO: timestamp
-      });
-    } catch (err) {
-      // Non-blocking fire-and-forget
-      console.debug('Firestore product event persistence skipped:', err);
-    }
+  // 3. Backend ingestion dispatch if authenticated
+  if (payload.userId && payload.userId !== 'guest') {
+    const endpointPayload = {
+      eventName: payload.eventName,
+      clientEventId,
+      organizationId: payload.organizationId || null,
+      teamId: payload.teamId || null,
+      plan: payload.plan || 'free',
+      source: payload.source || null,
+      entityType: payload.entityType || null,
+      entityId: payload.entityId || null,
+      isHistorical: payload.isHistorical || false,
+      sessionId: payload.sessionId || sessionId,
+      metadata: (payload.metadata as Record<string, string | number | boolean>) || {}
+    };
+
+    await sendTelemetryWithRetry(endpointPayload, clientEventId);
   }
 }
 

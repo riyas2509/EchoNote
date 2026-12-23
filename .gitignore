@@ -31,6 +31,7 @@ dist-ssr
 # Cloud Run deployment and temporary service YAML
 *.yaml
 *.yml
+!cloudbuild.staging.yaml
 *.tmp
 /tmp*
 tmp/
@@ -41,3 +42,13 @@ tmp/
 # Sensitive runtime telemetry and test output
 data/ai_usage_store.json
 mfa-test-output.txt
+# Local Firebase emulator exports and backups
+.firebase-emulator-work/
+.firebase-emulator-work-*/
+firebase-export-*/
+backups/
+# Generated review and migration artifacts
+artifacts/
+
+# Accidental local command output
+/{const}

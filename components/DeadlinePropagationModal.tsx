@@ -185,9 +185,9 @@ export const DeadlinePropagationModal: React.FC<DeadlinePropagationModalProps> =
             <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-3 text-xs text-amber-900">
               <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
               <div className="space-y-1">
-                <p className="font-bold">Completed Downstream Tasks Cannot Be Shifted Automatically</p>
+                <p className="font-bold">Protected Terminal Downstream Tasks Cannot Be Shifted Automatically</p>
                 <p>
-                  The following completed tasks depend on this work. Completed tasks cannot be rescheduled automatically:
+                  The following completed, cancelled, or superseded tasks depend on this work and cannot be rescheduled automatically:
                 </p>
                 <ul className="list-disc list-inside font-bold text-amber-950">
                   {preview.affectedCompletedTasks.map((t, i) => (
@@ -256,9 +256,13 @@ export const DeadlinePropagationModal: React.FC<DeadlinePropagationModalProps> =
                             <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 text-[10px] font-bold rounded">
                               Completed (Protected)
                             </span>
-                          ) : item.shiftDays !== null && item.shiftDays > 0 ? (
+                          ) : item.isTerminal ? (
+                            <span className="px-2 py-0.5 bg-slate-200 text-slate-700 text-[10px] font-bold rounded">
+                              Cancelled / Superseded (Protected)
+                            </span>
+                          ) : item.shiftDays !== null && item.shiftDays !== 0 ? (
                             <span className="px-2 py-0.5 bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold rounded">
-                              +{item.shiftDays} days
+                              {item.shiftDays > 0 ? `+${item.shiftDays}` : item.shiftDays} days
                             </span>
                           ) : (
                             <span className="px-2 py-0.5 bg-slate-100 text-slate-600 text-[10px] font-bold rounded">

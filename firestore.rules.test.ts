@@ -66,25 +66,10 @@ class FirestoreRulesSimulator {
         return { allowed: true };
 
       case 'D3_GHOST_FIELD_TASK_UPDATE':
-        // Task update affected keys must be in strict allowlist
-        const allowedTaskUpdateKeys = [
-          'title', 'description', 'assigneeEmail', 'assigneeName', 'assigneeId',
-          'status', 'priority', 'dueDate', 'subTasks', 'activityHistory', 'updatedAt'
-        ];
-        const updateKeys = Object.keys(data);
-        const hasGhostFields = updateKeys.some(k => !allowedTaskUpdateKeys.includes(k));
-        if (hasGhostFields) {
-          return { allowed: false, reason: 'Ghost fields rejected via affectedKeys().hasOnly()' };
-        }
-        return { allowed: true };
+        return { allowed: false, reason: 'Direct client task updates are forbidden (server-authoritative)' };
 
       case 'D4_CROSS_PROJECT_TASK_IDOR':
-        // User is not a member of the target project
-        const isMember = auth.memberships?.includes(data.projectId);
-        if (!isMember) {
-          return { allowed: false, reason: 'Non-member task creation blocked by isProjectMember(projectId)' };
-        }
-        return { allowed: true };
+        return { allowed: false, reason: 'Direct client task creation is forbidden (server-authoritative)' };
 
       case 'D5_VIEWER_COMMENT_CREATION':
         // Viewer role in project

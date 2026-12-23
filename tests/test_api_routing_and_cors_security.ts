@@ -20,6 +20,9 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import express from 'express';
 import cors from 'cors';
+
+process.env.ECHONOTE_SKIP_AUTO_START = 'true';
+const { isApprovedCorsOrigin, createCorsMiddleware } = await import('../server.ts');
 import {
   getApiBaseUrl,
   normalizeHostname,
@@ -835,6 +838,72 @@ runTest('15.6 Cloud Run candidate same-origin routing still returns an empty str
     assert.strictEqual(getApiBaseUrl(), '');
   });
 });
+
+// -----------------------------------------------------------------------------
+// Test Group 16: Custom Production Domains (echotechai.in / www.echotechai.in)
+// -----------------------------------------------------------------------------
+for (const customProdHost of ['echotechai.in', 'www.echotechai.in']) {
+  runTest(`16.1 ${customProdHost} is recognized by isApprovedProductionHost() and rejected by isApprovedStagingHost()`, () => {
+    assert.strictEqual(isApprovedProductionHost(customProdHost), true);
+    assert.strictEqual(isApprovedStagingHost(customProdHost), false);
+  });
+
+  runTest(`16.2 ${customProdHost} resolves to CLOUD_RUN_PRODUCTION_BACKEND when VITE_API_URL is unset`, () => {
+    withBrowserContext(customProdHost, `https://${customProdHost}`, '', () => {
+      assert.strictEqual(getApiBaseUrl(), CLOUD_RUN_PRODUCTION_BACKEND);
+    });
+  });
+
+  runTest(`16.3 ${customProdHost} accepts explicit CLOUD_RUN_PRODUCTION_BACKEND`, () => {
+    withBrowserContext(customProdHost, `https://${customProdHost}`, CLOUD_RUN_PRODUCTION_BACKEND, () => {
+      assert.strictEqual(getApiBaseUrl(), CLOUD_RUN_PRODUCTION_BACKEND);
+    });
+  });
+
+  runTest(`16.4 ${customProdHost} cannot target CLOUD_RUN_STAGING_BACKEND`, () => {
+    withBrowserContext(customProdHost, `https://${customProdHost}`, CLOUD_RUN_STAGING_BACKEND, () => {
+      assert.throws(
+        () => getApiBaseUrl(),
+        /EchoNote API Configuration Error: Production frontend host/
+      );
+    });
+  });
+
+  runTest(`16.5 Deceptive suffix/prefix tricks for ${customProdHost} fail closed`, () => {
+    for (const deceptive of [`${customProdHost}.attacker.com`, `attacker-${customProdHost}`]) {
+      assert.strictEqual(isApprovedProductionHost(deceptive), false);
+      withBrowserContext(deceptive, `https://${deceptive}`, '', () => {
+        assert.throws(
+          () => getApiBaseUrl(),
+          /EchoNote API Configuration Error: Untrusted host/
+        );
+      });
+    }
+  });
+
+  runTest(`16.6 Server CORS (exported from server.ts) accepts https://${customProdHost} in production and rejects in staging`, async () => {
+    const origin = `https://${customProdHost}`;
+    assert.strictEqual(isApprovedCorsOrigin(origin, 'production'), true);
+    assert.strictEqual(isApprovedCorsOrigin(origin, 'staging'), false);
+
+    const checkCorsMiddleware = (env: string) =>
+      new Promise<boolean>((resolve) => {
+        const mw = createCorsMiddleware(env);
+        const req: any = { headers: { origin }, method: 'GET' };
+        let allowedOrigin: string | undefined;
+        const res: any = {
+          setHeader: (k: string, v: string) => {
+            if (k.toLowerCase() === 'access-control-allow-origin') allowedOrigin = v;
+          },
+          getHeader: () => undefined,
+        };
+        mw(req, res, () => resolve(allowedOrigin === origin));
+      });
+
+    assert.strictEqual(await checkCorsMiddleware('production'), true);
+    assert.strictEqual(await checkCorsMiddleware('staging'), false);
+  });
+}
 
 setTimeout(() => {
   console.log('======================================================================');

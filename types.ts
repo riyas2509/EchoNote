@@ -1,9 +1,14 @@
+import type { Request } from 'express';
+import type admin from 'firebase-admin';
 
 export interface TranscriptSegment {
+  segmentId?: string;
   speaker: string;
   text: string;
   startTime: number;
   endTime: number;
+  derivedFrom?: string[];
+  supersededBy?: string[];
 }
 
 export interface Transcript {
@@ -334,7 +339,14 @@ export interface OrgAuditEvent {
     | 'MEMBER_ACCOUNT_CLOSED'
     | 'ORGANIZATION_DELETION_REQUESTED'
     | 'INTEGRATION_CONFIG_UPDATED'
-    | 'INTEGRATION_DISCONNECTED';
+    | 'INTEGRATION_DISCONNECTED'
+    | 'UPDATE_BILLING_CONTACT'
+    | 'SUBSCRIPTION_CHANGED'
+    | 'PAYMENT_COMPLETED'
+    | 'PROJECT_ORG_LINKED'
+    | 'API_KEY_GENERATED'
+    | 'API_KEY_REVOKED'
+    | 'SECURITY_EVENT_RESOLVED';
   timestamp: string;
   source?: string;
   details?: string;
@@ -384,12 +396,22 @@ export interface Comment {
 export interface Project {
   id: string;
   name: string;
+  description?: string;
   userId: string;
   ownerEmail?: string;
   ownerName?: string;
   isDefault?: boolean;
+  /** Canonical organization identifier for enterprise workspace projects */
+  organizationId?: string | null;
+  /** @deprecated Legacy organization identifier retained for backward compatibility */
+  orgId?: string | null;
+  /** Optional canonical project start date (strict YYYY-MM-DD calendar date) */
+  startDate?: string;
+  /** Optional canonical project end date (strict YYYY-MM-DD calendar date) */
+  endDate?: string;
   members: ProjectMember[];
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface SubscriptionEvent {
@@ -549,6 +571,913 @@ export interface AudioToTextRecord {
   };
   deletedAt?: string; // ISO string when moved to trash
   _file?: Blob | File;
+  contentHash?: string;
+  keywordIntelligence?: MeetingKeywordIntelligence;
+  keywordAnalysis?: KeywordAnalysisDiagnostic;
+  keywordAnalysisStatus?: KeywordAnalysisStatus;
+  fileSize?: number;
+  organizationId?: string | null;
+  mimeType?: string;
+  // Workstream 2.1: Versioned transcript, storage, and nullable retention metadata
+  schemaVersion?: number;
+  activeTranscriptVersion?: number;
+  transcriptStorageMode?: TranscriptStorageMode;
+  sourceLanguage?: string;
+  storageGeneration?: number | string;
+  retentionPolicyId?: string | null;
+  retentionPolicyVersion?: number | null;
+  retentionUntil?: string | null;
+  legalHold?: boolean | null;
+  legalHoldReason?: string | null;
+  legalHoldSetBy?: string | null;
+  legalHoldSetAt?: string | null;
+  purgeState?: PurgeState | null;
+  lifecycleId?: string;
+  lifecycleMigratedAt?: string;
+  createdAt?: unknown;
+  ingestionJobId?: string | null;
+  uploadSessionId?: string | null;
+  ingestionStatus?: IngestionJobStatus | null;
+  // Phase 2, Step C.5A: Monitored source and provider provenance
+  sourceProvenance?: MonitoredSourceProvenance;
+  sourceAssociations?: MonitoredSourceProvenance[];
+}
+
+export type TranscriptStorageMode = 'inline_v1' | 'dual_v1_v2' | 'chunked_v2';
+
+export type PurgeState =
+  | 'none'
+  | 'pending'
+  | 'in_progress'
+  | 'purged'
+  | 'failed';
+
+export type RecordingPurgeGuardStatus = 'frozen' | 'purging' | 'purged';
+
+export type DurableActiveWriterState =
+  | 'creating_session'
+  | 'session_active'
+  | 'writing_in_flight'
+  | 'completed'
+  | 'aborted_confirmed'
+  | 'abandoned_unissued'
+  | 'revoked'
+  | 'completed_unlinked';
+
+export interface DurableActiveWriterCancellationEvidence {
+  httpStatus: number;
+  postCancelUploadStatus?: number | null;
+  objectAbsentVerified: boolean;
+  cancelledAt: string;
+}
+
+export interface DurableActiveWriterUnissuedEvidence {
+  reason: string;
+  confirmedAt: string;
+}
+
+export interface DurableActiveWriterRecord {
+  writerId: string;
+  recordingId: string;
+  lifecycleId: string;
+  uploadSessionId: string;
+  userId: string;
+  organizationId: string | null;
+  storagePath: string;
+  state: DurableActiveWriterState;
+  resumableSessionUri?: string | null;
+  leaseExpiresAt?: string | null;
+  fencingGeneration?: number | null;
+  verifiedGeneration?: string | number | null;
+  cancellationEvidence?: DurableActiveWriterCancellationEvidence | null;
+  unissuedEvidence?: DurableActiveWriterUnissuedEvidence | null;
+  unlinkedReason?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string | null;
+}
+
+export interface RecordingPurgeGuardRecord {
+  recordingId: string;
+  lifecycleId: string;
+  ownerUserId?: string;
+  organizationId?: string | null;
+  status: RecordingPurgeGuardStatus;
+  frozenAt: string;
+  frozenBy: string;
+  generation: number;
+  reason?: string | null;
+  updatedAt: string;
+}
+
+export interface RecordingLegalHoldRecord {
+  recordingId: string;
+  lifecycleId: string;
+  organizationId: string | null;
+  ownerUserId: string;
+  held: boolean;
+  reason?: string | null;
+  setBy?: string | null;
+  setAt?: string | null;
+  releasedBy?: string | null;
+  releasedAt?: string | null;
+  releaseReason?: string | null;
+  generation: number;
+  updatedAt: string;
+}
+
+export interface RecordingPurgeCommitLockRecord {
+  recordingId: string;
+  lifecycleId: string;
+  lastHoldGeneration: number;
+  committedExecutionId: string | null;
+  committedExecutionGeneration: number | null;
+  committedAt: string | null;
+  lockVersion: number;
+  updatedAt: string;
+}
+
+export type DurablePurgeExecutionState =
+  | 'frozen'
+  | 'purging'
+  | 'purged'
+  | 'failed'
+  | 'blocked_by_legal_hold';
+
+export type PurgeManifestStatus = 'none' | 'draft' | 'sealed';
+
+export type DurablePurgeManifestStatus = 'building' | 'sealing' | 'sealed' | 'failed';
+
+export type PurgeManifestResourceCategory =
+  | 'recording_metadata'
+  | 'transcript_versions'
+  | 'transcript_version_chunks'
+  | 'staged_attempts'
+  | 'staged_attempt_chunks'
+  | 'transcriptions'
+  | 'comments'
+  | 'decision_history'
+  | 'ingestion_jobs'
+  | 'ingestion_job_attempts'
+  | 'monitored_source_discoveries'
+  | 'source_intelligence_contributions'
+  | 'generated_reports'
+  | 'audio_storage_objects'
+  | 'content_dedup_index'
+  | 'upload_sessions'
+  | 'upload_idempotency_index'
+  | 'zoom_import_jobs'
+  | 'tasks_and_mirrors'
+  | 'meeting_sessions'
+  | 'meeting_provenance_manifests'
+  | 'monitored_source_import_attempts'
+  | 'project_activities'
+  | 'transcription_reservations';
+
+export type PurgeManifestLifecycleVerification =
+  | 'direct_match'
+  | 'trusted_parent_recording'
+  | 'legacy_unverified_rejected';
+
+export interface PreservedMeetingParticipant {
+  id: string | null;
+  externalUserId: string | null;
+  name: string;
+  email: string | null;
+  role: string | null;
+  joinedAt: string | null;
+  leftAt: string | null;
+}
+
+export type PreservedJsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | PreservedJsonValue[]
+  | { [key: string]: PreservedJsonValue };
+
+export interface ProjectActivityPreservationEvidence {
+  kind: 'project_activity';
+  resourcePath: string;
+  projectId: string;
+  userId: string;
+  actionType: string;
+  description: string;
+  commentId: string | null;
+  createdAt: string | number | null;
+  userEmail: string | null;
+  userName: string | null;
+  organizationId: string | null;
+  preservedFields: Record<string, PreservedJsonValue>;
+}
+
+export interface MeetingSessionPreservationEvidence {
+  kind: 'meeting_session';
+  provider: string;
+  externalMeetingId: string;
+  title: string;
+  userId: string | null;
+  organizationId: string | null;
+  provenanceManifestId: string | null;
+  participants: PreservedMeetingParticipant[];
+  participantEmails: string[] | null;
+}
+
+export interface MeetingProvenancePreservationEvidence {
+  kind: 'meeting_provenance_manifest';
+  manifestId: string | null;
+  meetingSessionId: string;
+  provider: string | null;
+  externalMeetingId: string;
+  participants: PreservedMeetingParticipant[];
+  participantEmails: string[] | null;
+}
+
+export interface ZoomImportJobPreservationEvidence {
+  kind: 'zoom_import_job';
+  externalMeetingId: string;
+  fileId: string;
+  meetingSessionId: string | null;
+  userId: string | null;
+  organizationId: string | null;
+  hostEmail: string | null;
+  hostId: string | null;
+}
+
+export type PurgeManifestPreservationEvidence =
+  | ProjectActivityPreservationEvidence
+  | MeetingSessionPreservationEvidence
+  | MeetingProvenancePreservationEvidence
+  | ZoomImportJobPreservationEvidence;
+
+export interface PurgeManifestEntry {
+  entryKey: string;
+  category: PurgeManifestResourceCategory;
+  storageSystem: 'firestore' | 'gcs';
+  collectionOrBucket: string;
+  resourceId: string;
+  resourcePath: string;
+  action: 'delete' | 'redact_and_detach' | 'preserve';
+  lifecycleId: string | null;
+  lifecycleVerification: PurgeManifestLifecycleVerification;
+  ownerUserId: string | null;
+  organizationId: string | null;
+  gcsGeneration?: string | null;
+  metadata?: Record<string, string | number | boolean | null>;
+  preservationEvidence?: PurgeManifestPreservationEvidence | null;
+}
+
+export interface PurgeManifestCategoryState {
+  status: 'pending' | 'in_progress' | 'completed' | 'failed';
+  cursor: string | null;
+  count: number;
+  pageCount: number;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+}
+
+export interface DurablePurgeManifestPage {
+  manifestId: string;
+  pageId: string;
+  pageIndex: number;
+  recordingId: string;
+  lifecycleId: string;
+  category: PurgeManifestResourceCategory;
+  entryCount: number;
+  entries: PurgeManifestEntry[];
+  pageChecksum: string;
+  createdAt: string;
+}
+
+export interface PurgeManifestPageDigest {
+  pageId: string;
+  pageIndex: number;
+  category: PurgeManifestResourceCategory;
+  entryCount: number;
+  pageChecksum: string;
+}
+
+export interface PurgeManifestExclusionProof {
+  category: string;
+  recordingId: string;
+  lifecycleId: string;
+  executionId: string;
+  executionGeneration: number;
+  manifestId: string;
+  verifiedBy: string;
+  verifiedAt: string;
+  verificationMethod: 'firestore_zero_match_probe';
+  queriesChecked: string[];
+  observedCounts: Record<string, number>;
+  evidenceDigest: string;
+}
+
+export interface DurablePurgeManifestRecord {
+  manifestId: string;
+  recordingId: string;
+  lifecycleId: string;
+  executionId: string;
+  executionGeneration: number;
+  organizationId: string | null;
+  ownerUserId: string;
+  status: DurablePurgeManifestStatus;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  sealedAt: string | null;
+  sealedBy: string | null;
+  sealingToken?: string | null;
+  requiredCategories: PurgeManifestResourceCategory[];
+  inspectedCategories: PurgeManifestResourceCategory[];
+  categoryStates: Record<string, PurgeManifestCategoryState>;
+  categoryCounts: Record<string, number>;
+  totalResourceCount: number;
+  pageCount: number;
+  pageDigests?: PurgeManifestPageDigest[];
+  rollingPageSetHash: string;
+  inventoryComplete: boolean;
+  purgeEligible: boolean;
+  checksum: string | null;
+  checksumAlgorithm: 'sha256';
+  unresolvedCategories?: string[];
+  exclusionProofs?: PurgeManifestExclusionProof[];
+  failureCode?: string | null;
+  failureMessage?: string | null;
+  failedAt?: string | null;
+  generation: number;
+}
+
+export interface PurgeManifestReference {
+  manifestId: string;
+  status: PurgeManifestStatus;
+  sealedAt?: string | null;
+  sealedBy?: string | null;
+  checksum?: string | null;
+  totalResourceCount?: number | null;
+  purgeEligible?: boolean | null;
+}
+
+export type PurgeFailureClass =
+  | 'transient_infrastructure'
+  | 'lease_ownership_loss'
+  | 'transaction_contention'
+  | 'invalid_identity'
+  | 'malformed_state'
+  | 'legal_hold_blocked'
+  | 'invalid_manifest'
+  | 'terminal_state';
+
+export type DurablePurgeExecutionLeaseStatus = 'active' | 'released';
+
+export interface DurablePurgeExecutionLeaseRecord {
+  recordingId: string;
+  executionId: string;
+  lifecycleId: string;
+  organizationId: string | null;
+  ownerUserId: string;
+  leaseOwnerId: string;
+  leaseToken: string;
+  fencingGeneration: number;
+  status: DurablePurgeExecutionLeaseStatus;
+  acquiredAt: string;
+  lastHeartbeatAt: string;
+  expiresAt: string;
+  releasedAt?: string | null;
+  lastIdempotencyKey?: string | null;
+  updatedAt: string;
+}
+
+export interface DurablePurgeExecutionRecord {
+  executionId: string;
+  recordingId: string;
+  lifecycleId: string;
+  organizationId: string | null;
+  ownerUserId: string;
+  state: DurablePurgeExecutionState;
+  generation: number;
+  initiatedBy: string;
+  authorizedMode: 'manual' | 'automatic_retention';
+  legalHoldBlocked: boolean;
+  legalHoldReason?: string | null;
+  legalHoldObservedAt?: string | null;
+  manifest?: PurgeManifestReference | null;
+  lastErrorCode?: string | null;
+  lastErrorMessage?: string | null;
+  lastFailureClass?: PurgeFailureClass | null;
+  lastFailureRetryable?: boolean | null;
+  createdAt: string;
+  updatedAt: string;
+  purgingStartedAt?: string | null;
+  completedAt?: string | null;
+}
+
+export type PurgeCleanupOperationOutcome =
+  | 'deleted'
+  | 'redacted_and_detached'
+  | 'preserved'
+  | 'already_absent'
+  | 'planned'
+  | 'failed';
+
+export type PurgeCleanupVerificationOutcome = 'verified' | 'unverified' | 'failed';
+
+export interface DurablePurgeCheckpointRecord {
+  checkpointId: string;
+  recordingId: string;
+  lifecycleId: string;
+  executionId: string;
+  executionGeneration: number;
+  manifestId: string;
+  manifestChecksum: string;
+  workerId: string;
+  leaseTokenHash: string;
+  fencingGeneration: number;
+  category: PurgeManifestResourceCategory;
+  pageIndex: number;
+  resourceIndex: number;
+  entryKey: string;
+  intendedAction: 'delete' | 'redact_and_detach' | 'preserve';
+  operationOutcome: PurgeCleanupOperationOutcome;
+  verificationOutcome: PurgeCleanupVerificationOutcome;
+  hasActiveFailure?: boolean;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  timestamp: string;
+}
+
+export interface DurablePurgeCategoryProgressRecord {
+  recordingId: string;
+  lifecycleId: string;
+  executionId: string;
+  executionGeneration: number;
+  manifestId: string;
+  manifestChecksum: string;
+  category: PurgeManifestResourceCategory;
+  expectedResourceCount: number;
+  expectedPageCount: number;
+  lastCompletedPageIndex: number;
+  verifiedCount: number;
+  failedCount: number;
+  historicalFailureCount?: number;
+  completed: boolean;
+  updatedAt: string;
+}
+
+export type PurgeExecutionAuditEventType =
+  | 'PURGE_FAILED'
+  | 'PURGE_INTERRUPTED_LEGAL_HOLD';
+
+export interface PurgeExecutionAuditEvent {
+  eventId: string;
+  eventType: PurgeExecutionAuditEventType;
+  recordingId: string;
+  lifecycleId: string;
+  executionId: string;
+  executionGeneration: number;
+  manifestId: string | null;
+  manifestChecksum: string | null;
+  organizationId: string | null;
+  ownerUserId: string;
+  authorizedMode: 'manual' | 'automatic_retention';
+  actorOrWorkerId: string;
+  fencingGeneration: number | null;
+  categoryCompletionCounts: Record<string, number>;
+  verifiedResourceCount: number;
+  storageVerificationResult:
+    | 'verified_empty'
+    | 'skipped_part_a_non_destructive'
+    | 'failed'
+    | 'not_reached';
+  finalGuardStatus: RecordingPurgeGuardStatus;
+  finalExecutionState: DurablePurgeExecutionState;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  failureClass?: PurgeFailureClass | null;
+  timestamp: string;
+}
+
+export interface VersionedTranscriptSegment {
+  segmentId: string;
+  speaker: string;
+  text: string;
+  startTime: number;
+  endTime: number;
+  derivedFrom?: string[];
+  supersededBy?: string[];
+}
+
+export interface TranscriptVersionMetadata {
+  version: number;
+  recordingId: string;
+  recordingLifecycleId?: string;
+  userId: string;
+  sourceLanguage?: string;
+  storageMode: TranscriptStorageMode;
+  segmentCount: number;
+  chunkCount: number;
+  totalBytes: number;
+  createdAt: string;
+  createdBy?: string;
+  parentVersion?: number;
+  changeManifestId?: string;
+  jobId?: string;
+  transcriptionAttemptId?: string;
+  leaseGeneration?: number;
+  contentHash?: string;
+  targetLanguageStrategy?: string;
+  published?: boolean;
+  stagedAttemptKey?: string;
+  chunkSource?: 'staged_attempt' | 'direct_chunks';
+  chunkPathPattern?: string;
+}
+
+export interface TranscriptChunkDocument {
+  recordingId: string;
+  version: number;
+  chunkIndex: number;
+  segmentCount: number;
+  byteLength: number;
+  segments: VersionedTranscriptSegment[];
+  startSegmentId?: string;
+  endSegmentId?: string;
+  startTime?: number;
+  endTime?: number;
+}
+
+export interface TranslationSegment {
+  segmentId: string;
+  sourceSegmentId: string;
+  speaker: string;
+  text: string;
+  startTime: number;
+  endTime: number;
+}
+
+export interface TranslationVersionMetadata {
+  translationId: string;
+  recordingId: string;
+  sourceTranscriptVersion: number;
+  targetLanguage: string;
+  segmentCount: number;
+  chunkCount: number;
+  totalBytes: number;
+  createdAt: string;
+  model?: string;
+}
+
+export interface TranslationChunkDocument {
+  recordingId: string;
+  translationId: string;
+  sourceTranscriptVersion: number;
+  targetLanguage: string;
+  chunkIndex: number;
+  segmentCount: number;
+  byteLength: number;
+  segments: TranslationSegment[];
+}
+
+export type TranscriptChangeOperationType =
+  | 'insert'
+  | 'update'
+  | 'delete'
+  | 'split'
+  | 'merge'
+  | 'reassign_speaker';
+
+export interface TranscriptChangeOperation {
+  operation: TranscriptChangeOperationType;
+  targetSegmentIds: string[];
+  resultingSegmentIds?: string[];
+  previousSpeaker?: string;
+  newSpeaker?: string;
+}
+
+export interface TranscriptChangeManifest {
+  manifestId: string;
+  recordingId: string;
+  fromVersion: number;
+  toVersion: number;
+  createdAt: string;
+  createdBy: string;
+  operations: TranscriptChangeOperation[];
+}
+
+export type TranscriptValidationErrorCode =
+  | 'INVALID_SEGMENT_ID'
+  | 'DUPLICATE_SEGMENT_ID'
+  | 'INVALID_SPEAKER'
+  | 'INVALID_TEXT'
+  | 'INVALID_TIMESTAMPS'
+  | 'NON_MONOTONIC_TIMESTAMPS'
+  | 'SEGMENT_TOO_LARGE'
+  | 'CHUNK_SEGMENT_LIMIT_EXCEEDED'
+  | 'CHUNK_BYTE_LIMIT_EXCEEDED'
+  | 'EMPTY_CHUNKS'
+  | 'INVALID_CHUNK_INDEX'
+  | 'ALIGNMENT_MISMATCH';
+
+export interface TranscriptValidationError {
+  code: TranscriptValidationErrorCode;
+  message: string;
+  segmentIndex?: number;
+  segmentId?: string;
+  chunkIndex?: number;
+}
+
+// Workstream 2.1.2: Organization retention policy, legal holds, and cascade purge types
+export interface OrganizationRetentionPolicy {
+  policyId: string;
+  organizationId: string;
+  version: number;
+  retentionDays: number;
+  effectiveFrom: string; // ISO-8601 timestamp
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: string;
+  updatedBy: string;
+}
+
+export type RetentionEvaluationStatus =
+  | 'unmanaged_no_policy'
+  | 'policy_disabled'
+  | 'pre_effective_date_unmanaged'
+  | 'blocked_by_legal_hold'
+  | 'fail_closed_invalid_data'
+  | 'retained'
+  | 'eligible_for_purge';
+
+export interface RetentionEvaluationResult {
+  eligibleForAutoPurge: boolean;
+  blockedByLegalHold: boolean;
+  status: RetentionEvaluationStatus;
+  reason: string;
+  effectiveRetentionUntil: string | null;
+  evaluatedAt: string;
+}
+
+export type LegalHoldAuditAction = 'LEGAL_HOLD_PLACED' | 'LEGAL_HOLD_RELEASED';
+
+export interface RetentionRemediationAuditEvent {
+  eventId: string;
+  recordingId: string;
+  organizationId?: string | null;
+  action: 'RETENTION_DECISION_REMEDIATED';
+  actorUserId: string;
+  actorRole: string;
+  reason: string;
+  appliedPolicyId: string;
+  appliedPolicyVersion: number;
+  retentionUntil: string;
+  timestamp: string;
+}
+
+export interface LegalHoldAuditEvent {
+  eventId: string;
+  recordingId: string;
+  organizationId?: string | null;
+  action: LegalHoldAuditAction;
+  actorUserId: string;
+  actorRole: string;
+  reason: string;
+  previousReason?: string | null;
+  timestamp: string;
+}
+
+export type PurgeActionType =
+  | 'delete'
+  | 'redact_and_detach'
+  | 'preserve'
+  | 'skip_cross_tenant';
+
+export type PurgeResourceType =
+  | 'recording_metadata'
+  | 'transcript_version'
+  | 'transcript_chunk'
+  | 'transcript_change_manifest'
+  | 'translation_version'
+  | 'translation_chunk'
+  | 'audio_object'
+  | 'transcription_record'
+  | 'tts_record'
+  | 'decision_history'
+  | 'meeting_session'
+  | 'project_activity'
+  | 'comment'
+  | 'task'
+  | 'playback_token';
+
+export interface PurgePlanStep {
+  stepId: string;
+  resourceType: PurgeResourceType;
+  resourceId: string;
+  collectionOrBucket: string;
+  action: PurgeActionType;
+  reason: string;
+}
+
+export interface PurgePlan {
+  planId: string;
+  recordingId: string;
+  organizationId?: string | null;
+  mode: 'automatic_retention' | 'manual';
+  requestedBy: string;
+  createdAt: string;
+  steps: PurgePlanStep[];
+}
+
+export interface PurgeStepFailure {
+  stepId: string;
+  resourceType: PurgeResourceType;
+  resourceId: string;
+  error: string;
+  failedAt: string;
+}
+
+export interface PurgeExecutionRecord {
+  planId: string;
+  recordingId: string;
+  state: PurgeState;
+  startedAt: string;
+  updatedAt: string;
+  completedAt?: string;
+  completedStepIds: string[];
+  failedSteps: PurgeStepFailure[];
+  attempts: number;
+}
+
+// Workstream 2.1.3: Resumable upload sessions & tenant-scoped content deduplication
+export type UploadSessionState =
+  | 'initiated'
+  | 'uploading'
+  | 'finalizing'
+  | 'verified'
+  | 'queued'
+  | 'completed'
+  | 'failed'
+  | 'expired'
+  | 'aborted'
+  | 'duplicate_linked';
+
+export interface UploadSessionRecord {
+  sessionId: string;
+  userId: string;
+  organizationId: string | null;
+  projectId: string | null;
+  recordingId: string;
+  recordingLifecycleId?: string;
+  expectedFileName: string;
+  expectedMimeType: string;
+  expectedFileSize: number;
+  expectedSha256: string;
+  storagePath: string;
+  idempotencyKey: string;
+  skipIngestionJob?: boolean;
+  state: UploadSessionState;
+  expiresAt: string;
+  verifiedGeneration?: string | number | null;
+  verifiedSha256?: string | null;
+  verifiedFileSize?: number | null;
+  verifiedMimeType?: string | null;
+  dedupScopeKey?: string | null;
+  linkedCanonicalRecordingId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  finalizedAt?: string | null;
+  completedAt?: string | null;
+  failureCode?: string | null;
+  failureReason?: string | null;
+  fencingToken?: string | null;
+  fencingGeneration?: number | null;
+  cleanupStatus?: 'pending' | 'cleaned' | 'delete_failed' | null;
+  cleanupOwnerToken?: string | null;
+  cleanupLeaseExpiresAt?: string | null;
+  cleanupCompletedAt?: string | null;
+  cleanedObjectGeneration?: string | number | null;
+  cleanupError?: string | null;
+}
+
+export interface UploadIdempotencyIndexRecord {
+  sessionId: string | null;
+  actorScopeKey: string;
+  idempotencyKey: string;
+  recordingId?: string | null;
+  linkedCanonicalRecordingId?: string | null;
+  tombstoneState?: 'purged_recording' | null;
+  purgedRecordingId?: string | null;
+  purgedLifecycleId?: string | null;
+  updatedAt?: unknown;
+}
+
+export interface ContentDedupIndexRecord {
+  scopeKey: string;
+  scopeType: 'organization' | 'personal';
+  organizationId: string | null;
+  userId: string;
+  sha256: string;
+  canonicalRecordingId: string;
+  recordingLifecycleId?: string;
+  storagePath: string;
+  storageGeneration: string | number;
+  createdAt: string;
+  createdBySessionId: string;
+}
+
+// Workstream 2.2.1: Asynchronous ingestion job model & state machine
+export type IngestionJobType = 'audio_transcription' | 'transcript_enrichment';
+
+export type IngestionJobStatus =
+  | 'queued'
+  | 'leased'
+  | 'processing'
+  | 'retry_wait'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'expired';
+
+export type IngestionDispatchStatus = 'pending' | 'dispatched' | 'failed';
+
+export type KeywordAnalysisStatus = 'pending' | 'completed' | 'failed';
+
+export interface KeywordAnalysisDiagnostic {
+  status: KeywordAnalysisStatus;
+  attemptedAt?: string | null;
+  completedAt?: string | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  attemptCount: number;
+  repairedAt?: string | null;
+  repairedBy?: string | null;
+}
+
+export interface IngestionJobResultMetadata {
+  recordingId?: string;
+  transcriptVersion?: number;
+  segmentCount?: number;
+  chunkCount?: number;
+  sourceLanguage?: string;
+  durationMs?: number;
+  storageMode?: string;
+  totalBytes?: number;
+  qualityScore?: number;
+  summary?: any;
+  modelUsed?: string;
+  transcriptionAttemptId?: string;
+  leaseGeneration?: number;
+  contentHash?: string;
+  publishedAt?: string;
+  alreadyPublished?: boolean;
+  keywordIntelligence?: MeetingKeywordIntelligence;
+  keywordCandidates?: SemanticKeywordCandidate[];
+  keywordAnalysis?: KeywordAnalysisDiagnostic;
+}
+
+export interface IngestionJobCancellationMetadata {
+  cancelledBy: string;
+  cancelledAt: string;
+  reason: string;
+}
+
+export interface IngestionJob {
+  jobId: string;
+  schemaVersion: number;
+  recordingId: string;
+  recordingLifecycleId?: string;
+  uploadSessionId: string;
+  userId: string;
+  organizationId: string | null;
+  jobType: IngestionJobType;
+  status: IngestionJobStatus;
+  dispatchStatus: IngestionDispatchStatus;
+  dispatchEpoch?: number;
+  dispatchTaskId?: string | null;
+  dispatchTaskName?: string | null;
+  dispatchAttempts?: number;
+  dispatchedAt?: string | null;
+  lastDispatchError?: string | null;
+  idempotencyKey: string;
+  contentHash: string;
+  attemptCount: number;
+  businessAttemptCount?: number;
+  leaseRecoveryCount?: number;
+  maxAttempts: number;
+  maxLeaseRecoveries?: number;
+  nextAttemptAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  startedAt?: string | null;
+  completedAt?: string | null;
+  leaseOwner?: string | null;
+  leaseGeneration: number;
+  leaseExpiresAt?: string | null;
+  lastHeartbeatAt?: string | null;
+  lastErrorCode?: string | null;
+  lastErrorMessage?: string | null;
+  keywordAnalysisStatus?: KeywordAnalysisStatus;
+  cancellation?: IngestionJobCancellationMetadata | null;
+  result?: IngestionJobResultMetadata | null;
 }
 
 export interface TextToAudioRecord {
@@ -592,7 +1521,8 @@ export enum AppWorkflow {
   ADMIN_TRACKER = 'admin-tracker',
   PRODUCT_ANALYTICS = 'product-analytics',
   COLLABORATION_DASHBOARD = 'collaboration-dashboard',
-  ORGANIZATION_DASHBOARD = 'organization-dashboard'
+  ORGANIZATION_DASHBOARD = 'organization-dashboard',
+  GOOGLE_DRIVE_INTELLIGENCE = 'google-drive-intelligence'
 }
 
 export enum ProductEventName {
@@ -996,6 +1926,51 @@ export interface UnifiedUnresolvedTopic {
   suggestedAction: string;
 }
 
+export type KeywordCategory =
+  | 'technical'
+  | 'project'
+  | 'organization'
+  | 'action'
+  | 'metric'
+  | 'topic'
+  | 'general';
+
+export interface SemanticKeywordCandidate {
+  keyword: string;
+  category: KeywordCategory | string;
+  relevanceScore?: number;
+}
+
+export interface KeywordOccurrence {
+  segmentIndex: number;
+  startTime: number;
+  endTime: number;
+  speaker: string;
+  matchedText: string;
+  characterStart?: number;
+  characterEnd?: number;
+}
+
+export interface MeetingKeywordRecord {
+  keyword: string;
+  normalizedKeyword: string;
+  category: KeywordCategory | string;
+  frequency: number;
+  relevanceScore?: number;
+  speakerDistribution: Record<string, number>;
+  occurrences: KeywordOccurrence[];
+}
+
+export interface MeetingKeywordIntelligence {
+  totalUniqueKeywords: number;
+  totalKeywordOccurrences: number;
+  language?: string;
+  keywords: MeetingKeywordRecord[];
+  analyzedAt: string;
+  transcriptVersion?: number;
+  contentHash?: string;
+}
+
 export interface MeetingIntelligence {
   productivityScore: number;
   productivityExplanation: string;
@@ -1006,6 +1981,7 @@ export interface MeetingIntelligence {
   effectivenessSummary: string;
   keyStrengths: string[];
   keyWeaknesses: string[];
+  keywordIntelligence?: MeetingKeywordIntelligence;
 }
 
 export interface FollowUp {
@@ -1066,6 +2042,7 @@ export interface UnifiedMeetingIntelligence {
   executionTracker: ExecutionTracker;
   calendarReminders: SmartReminderSystem;
   followUp: FollowUp;
+  keywordIntelligence?: MeetingKeywordIntelligence;
 }
 
 export interface PlaybackMetadata {
@@ -1099,7 +2076,7 @@ export interface ProjectTask {
   assigneeEmail: string;
   assigneeName?: string;
   assigneeId?: string;
-  status: 'pending' | 'in_progress' | 'completed';
+  status: 'pending' | 'in_progress' | 'completed' | 'done' | 'cancelled' | 'canceled';
   priority: 'low' | 'medium' | 'high' | 'urgent';
   dueDate?: string;
   startDate?: string;
@@ -1120,10 +2097,101 @@ export interface ProjectTask {
   blockingPrerequisites?: Array<{ id: string; title: string; status: string }>;
   dependentTaskIds?: string[];
   activeExceptions?: Array<{ id: string; type: string; severity: string; title: string; status: string }>;
+  revisitedMeetingIds?: string[];
+  resolution?: {
+    outcome: ContinuityResolutionOutcome;
+    notes?: string;
+    resolvedInMeetingId?: string;
+    resolvedAt?: string;
+    resolvedBy?: string;
+    supersededByTaskId?: string;
+    supersededByDecisionId?: string;
+  };
   createdBy: string;
   creatorEmail?: string;
   createdAt: string;
   updatedAt?: string;
+  completedAt?: string;
+  completedBy?: string;
+}
+
+// ============================================================================
+// Step 3.2 — Meeting-to-Meeting Continuity & Unresolved Commitment Tracking
+// ============================================================================
+
+export type ContinuityItemType = 'open_commitment' | 'unresolved_decision' | 'deferred_topic' | 'blocker';
+
+export type ContinuityResolutionOutcome = 'unresolved' | 'resolved' | 'superseded' | 'cancelled' | 'deferred';
+
+export interface ContinuityItem {
+  id: string;
+  type: ContinuityItemType;
+  title: string;
+  description?: string;
+  sourceType: 'task' | 'meeting_decision' | 'meeting_action_item' | 'unresolved_topic';
+  sourceId?: string;
+  sourceMeetingId: string | null;
+  sourceMeetingTitle: string | null;
+  sourceMeetingDate: string | null;
+  status: 'pending' | 'in_progress' | 'completed' | 'unresolved' | 'deferred' | 'superseded' | 'cancelled';
+  priority?: 'low' | 'medium' | 'high' | 'urgent';
+  assignee?: {
+    name?: string;
+    email?: string;
+    id?: string;
+  };
+  dueDate?: string;
+  startDate?: string;
+  createdAt?: string;
+  taskId?: string;
+  prerequisiteTaskIds?: string[];
+  blockingPrerequisites?: Array<{ id: string; title: string; status: string }>;
+  revisitedMeetingIds?: string[];
+  resolution?: {
+    outcome: ContinuityResolutionOutcome;
+    notes?: string;
+    resolvedInMeetingId?: string;
+    resolvedAt?: string;
+    resolvedBy?: string;
+    supersededByTaskId?: string;
+    supersededByDecisionId?: string;
+  };
+}
+
+export interface GetMeetingContinuityResponse {
+  success: boolean;
+  projectId: string;
+  targetMeetingId?: string;
+  priorMeetingsCount: number;
+  summary: {
+    totalUnresolvedItems: number;
+    openCommitmentsCount: number;
+    unresolvedDecisionsCount: number;
+    deferredTopicsCount: number;
+    blockersCount: number;
+  };
+  items: ContinuityItem[];
+  priorMeetings: Array<{
+    id: string;
+    title: string;
+    date: string | null;
+  }>;
+  provenance?: ReportProvenanceMetadata;
+}
+
+export interface ResolveContinuityItemPayload {
+  itemId: string;
+  taskId?: string;
+  outcome: ContinuityResolutionOutcome;
+  notes?: string;
+  supersededByTaskId?: string;
+  supersededByDecisionId?: string;
+}
+
+export interface ResolveContinuityItemResponse {
+  success: boolean;
+  message: string;
+  item: ContinuityItem;
 }
 
 export interface TaskTemplateItem {
@@ -1248,11 +2316,66 @@ export interface ProjectTrackingMetrics {
   monitoringStatus: 'healthy' | 'degraded' | 'pending' | 'never_run';
 }
 
+export type DeterministicExecutionRiskType =
+  | 'age_tier_escalation'
+  | 'dependency_bottleneck'
+  | 'repeated_deadline_slippage'
+  | 'progress_drift';
+
+export type DeterministicExecutionRiskSeverity = 'low' | 'medium' | 'high' | 'critical';
+
+export interface DeterministicExecutionRisk {
+  riskId: string;
+  riskType: DeterministicExecutionRiskType;
+  severity: DeterministicExecutionRiskSeverity;
+  projectId: string;
+  sourceEntityType: 'task' | 'milestone' | 'decision';
+  sourceTaskId?: string;
+  sourceDecisionId?: string;
+  title: string;
+  provenance: {
+    sourceRecordingId?: string | null;
+    sourceMeetingSessionId?: string | null;
+    sourceDecisionId?: string | null;
+    sourceActionItem?: string | null;
+  };
+  signalIds: string[];
+  evidence: string;
+  detectedAt: string;
+  supportingRefs: {
+    taskIds?: string[];
+    downstreamTaskIds?: string[];
+    prerequisiteTaskIds?: string[];
+    meetingIds?: string[];
+    activityActions?: string[];
+  };
+  metrics: Record<string, any>;
+}
+
+export interface DeterministicExecutionRiskSummary {
+  totalRisks: number;
+  byType: Record<DeterministicExecutionRiskType, number>;
+  bySeverity: Record<DeterministicExecutionRiskSeverity, number>;
+}
+
 export interface ProjectTrackingReport {
   projectId: string;
   organizationId?: string | null;
   metrics: ProjectTrackingMetrics;
   risks: TaskRiskIndicator[];
+  deterministicRisks?: DeterministicExecutionRisk[];
+  riskSummary?: DeterministicExecutionRiskSummary;
+  historicalDataLimitations?: string[];
+  contextCoverage?: {
+    tasksCount: number;
+    exceptionsCount: number;
+    meetingsCount: number;
+    continuityResolutionsCount: number;
+    decisionsCount: number;
+    meetingSnapshotsCount: number;
+    truncatedSources: string[];
+    failedSources: string[];
+  };
   evaluatedAt: string;
   source: 'live_evaluation' | 'persisted_job';
 }
@@ -1320,9 +2443,16 @@ export interface FollowUpMeeting {
   relatedTaskIds: string[];
   relatedExceptionIds: string[];
   sourceMeetingSessionIds?: string[];
+  relatedScheduleId?: string | null;
+  relatedOccurrenceId?: string | null;
   title: string;
   purpose: string;
   generatedAgenda: string;
+  userAuthoredAgenda?: string | null;
+  structuredAgenda?: StructuredFollowUpAgenda | null;
+  agendaGeneratedAt?: string | null;
+  agendaReferenceDate?: string | null;
+  agendaItemsCount?: number;
   reason: string;
   proposedParticipants: FollowUpParticipant[];
   proposedStartTime: string; // ISO 8601 string
@@ -1390,6 +2520,395 @@ export interface CompleteReasoningMeetingResponse {
   reasoningOutcome: ReasoningMeetingOutcome;
 }
 
+export interface FollowUpRecommendationItem {
+  id: string;
+  category: 'exception_review' | 'prerequisite_unblock' | 'overdue_recovery' | string;
+  urgency: 'critical' | 'high' | 'medium' | 'low' | string;
+  title: string;
+  reason: string;
+  suggestedTaskIds: string[];
+  suggestedExceptionIds: string[];
+  participants: string[];
+}
+
+export interface FollowUpRecommendationsResponse {
+  success: boolean;
+  projectId: string;
+  count: number;
+  recommendations: FollowUpRecommendationItem[];
+  persistentSummary?: {
+    pending: number;
+    approved: number;
+    dismissed: number;
+    snoozed: number;
+    applied: number;
+  };
+  persistentRecommendations?: FollowUpRecommendationRecord[];
+}
+
+export interface FollowUpListCounts {
+  total: number;
+  draft: number;
+  proposed: number;
+  awaiting_confirmation: number;
+  scheduled: number;
+  reschedule_requested: number;
+  completed: number;
+  cancelled: number;
+  failed: number;
+}
+
+export interface FollowUpListResponse {
+  success: boolean;
+  projectId: string;
+  count: number;
+  counts: FollowUpListCounts;
+  meetings: FollowUpMeeting[];
+}
+
+export interface CreateFollowUpRequest {
+  taskIds?: string[];
+  exceptionIds?: string[];
+  meetingSessionIds?: string[];
+  title?: string;
+  purpose?: string;
+  reason?: string;
+  customAgenda?: string;
+  participants?: Array<string | { email: string; name?: string; role?: string; userId?: string }>;
+  proposedStartTime?: string;
+  proposedEndTime?: string;
+  timezone?: string;
+  allowDuplicate?: boolean;
+}
+
+export interface UpdateFollowUpRequest {
+  title?: string;
+  purpose?: string;
+  generatedAgenda?: string;
+  proposedStartTime?: string;
+  proposedEndTime?: string;
+  timezone?: string;
+  status?: FollowUpMeetingStatus;
+  participants?: Array<string | { email: string; name?: string; role?: string; userId?: string }>;
+}
+
+export interface RescheduleFollowUpRequest {
+  newStartTime: string;
+  newEndTime?: string;
+  reason?: string;
+}
+
+export interface FollowUpActionResponse {
+  success: boolean;
+  message: string;
+  meeting: FollowUpMeeting;
+  alreadyScheduled?: boolean;
+  providerStatus?: string;
+  providerNotice?: string;
+  existingFollowUpId?: string;
+}
+
+// ============================================================================
+// Step 3.3D — Persistent Follow-Up Recommendations & Human Approval Lifecycle
+// ============================================================================
+
+export type FollowUpRecommendationType =
+  | 'address_overdue_commitment'
+  | 'resolve_blocked_dependency'
+  | 'assign_unassigned_commitment'
+  | 'review_repeated_slippage'
+  | 'revisit_deferred_item'
+  | 'review_execution_bottleneck'
+  | 'investigate_progress_regression'
+  | 'review_exception';
+
+export type FollowUpRecommendationStatus =
+  | 'pending'
+  | 'approved'
+  | 'dismissed'
+  | 'snoozed'
+  | 'applied';
+
+export type FollowUpRecommendationApplyAction =
+  | 'assign_task'
+  | 'update_task_due_date'
+  | 'update_task_priority'
+  | 'transition_task_status'
+  | 'create_follow_up_draft';
+
+export interface FollowUpRecommendationHistoryEntry {
+  id: string;
+  action:
+    | 'generated'
+    | 'refreshed'
+    | 'reopened_after_snooze'
+    | 'approved'
+    | 'dismissed'
+    | 'snoozed'
+    | 'applied';
+  actorUid: string;
+  actorName: string;
+  actorEmail: string;
+  timestamp: string;
+  fromStatus: FollowUpRecommendationStatus | null;
+  toStatus: FollowUpRecommendationStatus;
+  details: string;
+  metadata?: Record<string, any>;
+}
+
+export interface FollowUpRecommendationRecord {
+  id: string;
+  projectId: string;
+  organizationId: string | null;
+  type: FollowUpRecommendationType;
+  title: string;
+  factualTrigger: string;
+  explanation: string;
+  recommendedAction: string;
+  suggestedActionType: FollowUpRecommendationApplyAction;
+  supportedApplyActions: FollowUpRecommendationApplyAction[];
+  priority: 'low' | 'medium' | 'high' | 'urgent';
+  severity: 'low' | 'medium' | 'high' | 'critical';
+  sourceSignalIds: string[];
+  sourceRiskIds: string[];
+  sourceTaskId: string | null;
+  sourceDecisionId: string | null;
+  sourceContinuityItemId: string | null;
+  sourceExceptionId: string | null;
+  sourceMeetingId: string | null;
+  sourceRecordingId: string | null;
+  sourceMeetingSessionId: string | null;
+  targetKind: 'task' | 'exception' | 'continuity_topic' | 'decision';
+  targetId: string;
+  evidence: Record<string, any>;
+  relevantDates: {
+    dueDate?: string | null;
+    startDate?: string | null;
+    detectedAt?: string | null;
+    snoozedUntil?: string | null;
+  };
+  evidenceFingerprint: string;
+  dedupKey: string;
+  status: FollowUpRecommendationStatus;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: string;
+  generatedByUid?: string | null;
+  generatedByEmail?: string | null;
+  approval: {
+    approvedByUid: string;
+    approvedByEmail: string;
+    approvedByName: string;
+    approvedAt: string;
+    note?: string | null;
+  } | null;
+  dismissal: {
+    dismissedByUid: string;
+    dismissedByEmail: string;
+    dismissedByName: string;
+    dismissedAt: string;
+    reason?: string | null;
+  } | null;
+  snooze: {
+    snoozedByUid: string;
+    snoozedByEmail: string;
+    snoozedByName: string;
+    snoozedAt: string;
+    snoozedUntil: string;
+    reason?: string | null;
+  } | null;
+  application: {
+    appliedByUid: string;
+    appliedByEmail: string;
+    appliedByName: string;
+    appliedAt: string;
+    actionType: FollowUpRecommendationApplyAction;
+    targetTaskId?: string | null;
+    createdFollowUpMeetingId?: string | null;
+    appliedPayload: Record<string, any>;
+    resultSummary: string;
+  } | null;
+  version: number;
+  history: FollowUpRecommendationHistoryEntry[];
+}
+
+export interface ListFollowUpRecommendationsResponse {
+  success: boolean;
+  projectId: string;
+  totalCount: number;
+  count: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+  truncated?: boolean;
+  summary: {
+    pending: number;
+    approved: number;
+    dismissed: number;
+    snoozed: number;
+    applied: number;
+  };
+  recommendations: FollowUpRecommendationRecord[];
+}
+
+export interface GenerateFollowUpRecommendationsResponse {
+  success: boolean;
+  projectId: string;
+  generatedCount: number;
+  refreshedCount: number;
+  reopenedFromSnoozeCount: number;
+  unchangedCount: number;
+  skippedDismissedCount: number;
+  skippedAppliedCount: number;
+  skippedSnoozedCount: number;
+  truncated: boolean;
+  recommendations: FollowUpRecommendationRecord[];
+}
+
+export interface ApplyFollowUpRecommendationPayload {
+  actionType: FollowUpRecommendationApplyAction;
+  expectedVersion?: number;
+  assigneeEmail?: string;
+  dueDate?: string;
+  startDate?: string;
+  priority?: 'low' | 'medium' | 'high' | 'urgent';
+  status?: 'in_progress' | 'completed';
+  title?: string;
+  purpose?: string;
+  proposedStartTime?: string;
+  proposedEndTime?: string;
+  allowDuplicateFollowUp?: boolean;
+}
+
+export interface FollowUpRecommendationActionResponse {
+  success: boolean;
+  message: string;
+  recommendation: FollowUpRecommendationRecord;
+  updatedTask?: ProjectTask;
+  createdFollowUpMeeting?: FollowUpMeeting;
+}
+
+// ============================================================================
+// Step 3.3E — Continuity-Aware Follow-Up Agenda Generation
+// ============================================================================
+
+export type FollowUpAgendaCategory =
+  | 'critical_overdue'
+  | 'blocked_dependencies'
+  | 'repeated_deferrals'
+  | 'unresolved_commitments'
+  | 'unassigned_commitments'
+  | 'deadline_slippage'
+  | 'execution_bottlenecks'
+  | 'progress_regressions'
+  | 'pending_recommendations'
+  | 'deferred_topics';
+
+export type FollowUpAgendaSourceOrigin = 'system_generated' | 'user_authored';
+
+export type FollowUpAgendaExpectedOutcome =
+  | 'decision'
+  | 'owner_assignment'
+  | 'blocker_resolution'
+  | 'deadline_confirmation'
+  | 'status_verification'
+  | 'recommendation_review';
+
+export interface FollowUpAgendaLinkedRecommendationMeta {
+  id: string;
+  type: FollowUpRecommendationType;
+  status: FollowUpRecommendationStatus;
+  priority: 'low' | 'medium' | 'high' | 'urgent';
+  title: string;
+  snoozedUntil?: string | null;
+  reconsideredAfterSnooze?: boolean;
+}
+
+export interface FollowUpAgendaItem {
+  id: string;
+  category: FollowUpAgendaCategory;
+  priorityTier: number;
+  severity: 'low' | 'medium' | 'high' | 'critical';
+  priority: 'low' | 'medium' | 'high' | 'urgent';
+  sourceOrigin: FollowUpAgendaSourceOrigin;
+  title: string;
+  discussionObjective: string;
+  evidence: string[];
+  sourceEntityKind: 'task' | 'decision' | 'continuity_topic' | 'recommendation' | 'exception' | 'manual';
+  sourceTaskId: string | null;
+  sourceDecisionId: string | null;
+  sourceContinuityItemId: string | null;
+  sourceExceptionId: string | null;
+  sourceMeetingIds: string[];
+  sourceRecordingIds: string[];
+  relatedRecommendationIds: string[];
+  relatedRecommendationsMeta: FollowUpAgendaLinkedRecommendationMeta[];
+  supportingSignalIds: string[];
+  supportingRiskIds: string[];
+  relevantDates: {
+    dueDate?: string | null;
+    startDate?: string | null;
+    earliestMeetingDate?: string | null;
+    latestMeetingDate?: string | null;
+  };
+  suggestedDiscussionQuestions: string[];
+  expectedOutcome: FollowUpAgendaExpectedOutcome;
+  userAuthoredNote?: string | null;
+  previouslyIncludedInFollowUpId?: string | null;
+  sortRank: number;
+}
+
+export interface FollowUpManualAgendaItem {
+  id: string;
+  title: string;
+  notes?: string | null;
+  expectedOutcome?: FollowUpAgendaExpectedOutcome;
+  createdBy?: string | null;
+  createdAt?: string | null;
+}
+
+export interface StructuredFollowUpAgenda {
+  agendaId: string;
+  projectId: string;
+  targetMeetingId: string | null;
+  followUpDraftId: string | null;
+  referenceDate: string; // YYYY-MM-DD (UTC)
+  generatedAt: string;   // ISO 8601 timestamp
+  priorMeetingsCount: number;
+  sourceMeetingIds: string[];
+  categoriesIncluded: FollowUpAgendaCategory[];
+  totalCandidateCount: number;
+  returnedItemCount: number;
+  truncated: boolean;
+  limitations: string[];
+  items: FollowUpAgendaItem[];
+  manualItems: FollowUpManualAgendaItem[];
+  userAuthoredAgendaHeader?: string | null;
+  renderedText: string;
+}
+
+export interface GenerateFollowUpAgendaRequest {
+  targetMeetingId?: string;
+  followUpDraftId?: string;
+  referenceDate?: string;
+  maxItems?: number;
+  maxPerCategory?: number;
+  includeCategories?: FollowUpAgendaCategory[];
+  persistDraft?: boolean;
+  title?: string;
+  purpose?: string;
+  manualItems?: FollowUpManualAgendaItem[];
+  userAuthoredAgenda?: string;
+}
+
+export interface GenerateFollowUpAgendaResponse {
+  success: boolean;
+  projectId: string;
+  persisted: boolean;
+  agenda: StructuredFollowUpAgenda;
+  meeting?: FollowUpMeeting;
+}
+
 export interface AutomatedTaggingDetection {
   memberEmail: string;
   memberName: string;
@@ -1401,6 +2920,7 @@ export interface AutomatedTaggingDetection {
   confidence: number;
   detectedDeadline?: string;
   applied?: boolean;
+  error?: string;
 }
 
 export interface AutomatedTaggingResult {
@@ -1410,6 +2930,8 @@ export interface AutomatedTaggingResult {
   createdTasksCount: number;
   updatedTaskIds: string[];
   createdTaskIds?: string[];
+  failedCount?: number;
+  failedItems?: Array<{ taskId?: string; taskTitle: string; reason: string }>;
   message?: string;
 }
 
@@ -1550,6 +3072,7 @@ export interface MeetingProvenanceManifest {
   schemaVersion: '1.0';
   rawArtifacts: MeetingArtifactReference[];
   participants: MeetingParticipant[];
+  participantEmails?: string[];
   metadataHash?: string;
 }
 
@@ -1568,6 +3091,7 @@ export interface MeetingSessionRecord {
   actualEndTime?: string;
   durationSeconds?: number;
   participants: MeetingParticipant[];
+  participantEmails?: string[];
   sourceReference: MeetingSourceReference;
   recordingId?: string;
   transcriptId?: string;
@@ -1642,6 +3166,7 @@ export interface IngestMeetingPayload {
   startTime?: string;
   endTime?: string;
   participants: MeetingParticipant[];
+  participantEmails?: string[];
   sourceReference: MeetingSourceReference;
   artifacts?: {
     recordingAudioBase64?: string;
@@ -1680,6 +3205,7 @@ export interface UnassociatedMeetingItem {
   actualStartTime?: string | null;
   durationSeconds?: number | null;
   participants: MeetingParticipant[];
+  participantEmails?: string[];
   recordingId?: string | null;
   transcriptId?: string | null;
   provenanceManifestId?: string | null;
@@ -1687,6 +3213,14 @@ export interface UnassociatedMeetingItem {
   status: string;
   createdAt?: string | null;
   updatedAt?: string | null;
+}
+
+export interface UnassociatedMeetingsResponse {
+  success: boolean;
+  meetings: UnassociatedMeetingItem[];
+  count: number;
+  isTruncated: boolean;
+  maxLimit: number;
 }
 
 export interface AssociateMeetingPayload {
@@ -1771,6 +3305,177 @@ export interface SearchHistoryListResponse {
 }
 
 // ============================================================================
+// PHASE 2, STEP C.5A: MONITORED SOURCE & DISCOVERED AUDIO CONTRACTS
+// ============================================================================
+
+export type MonitoredSourceType =
+  | 'google_drive'
+  | 'onedrive'
+  | 'dropbox'
+  | 'local_folder';
+
+export type MonitoredSourceStatus =
+  | 'active'
+  | 'paused'
+  | 'error'
+  | 'reauth_required'
+  | 'disconnected';
+
+export interface InventoryPendingFolder {
+  folderId: string;
+  pageToken?: string | null;
+  retryCount?: number;
+  lastError?: string | null;
+}
+
+export interface InventoryBlockedFolder {
+  folderId: string;
+  reason: 'NOT_FOUND' | 'AUTHORIZATION_FAILED' | 'RETRY_LIMIT_EXCEEDED' | string;
+  errorMessage: string;
+  retryCount: number;
+  firstFailedAt: string;
+  lastFailedAt: string;
+  nextRetryAt?: string | null;
+}
+
+export interface InventoryCheckpoint {
+  rootFolderId: string;
+  baselineStartPageToken: string;
+  pendingFolders: InventoryPendingFolder[];
+  blockedFolders?: InventoryBlockedFolder[];
+  visitedFolderIds: string[];
+  foldersScannedTotal: number;
+  status: 'in_progress' | 'completed';
+  updatedAt: string;
+  version: number;
+}
+
+export interface MonitoredSourceRecord {
+  id: string;
+  organizationId: string | null;
+  userId: string;
+  sourceType: MonitoredSourceType;
+  folderId: string;
+  displayName: string;
+  status: MonitoredSourceStatus;
+  credentialRef?: string | null;
+  lastSyncAt?: string | null;
+  nextSyncAt?: string | null;
+  syncCursor?: string | null;
+  descendantFolderIds?: string[];
+  shortcutTargetIds?: string[];
+  errorMessage?: string | null;
+  inventoryCheckpoint?: InventoryCheckpoint | null;
+  movedSubtreeCheckpoint?: InventoryCheckpoint | null;
+  folderHierarchy?: Record<string, string[]>;
+  lastTransition?: {
+    action: string;
+    actorUserId: string;
+    actorEmail?: string;
+    timestamp: string;
+    transitionVersion: number;
+    credentialRef?: string | null;
+  } | null;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EncryptedPayload {
+  ciphertext: string;
+  iv: string;
+  tag: string;
+  keyId: string;
+}
+
+export interface MonitoredSourceCredentialRecord {
+  id: string;
+  provider: 'google_drive';
+  organizationId: string | null;
+  userId: string;
+  connectedAccountEmail?: string;
+  connectedAccountSubject?: string;
+  scopes: string[];
+  encryptedRefreshToken: EncryptedPayload;
+  status: 'active' | 'revoked' | 'expired';
+  version?: number;
+  leaseGeneration?: number;
+  createdAt: string;
+  updatedAt: string;
+  lastRefreshedAt?: string | null;
+  revokedAt?: string | null;
+  revocationReason?: string | null;
+  disconnectedAt?: string | null;
+  disconnectedBy?: string | null;
+  diagnosticMetadata?: Record<string, unknown>;
+  refreshLease?: {
+    leaseOwner: string;
+    leaseExpiresAt: string;
+    generation: number;
+  } | null;
+}
+
+export interface GoogleDriveOAuthStatePayload {
+  stateId: string;
+  nonce: string;
+  organizationId: string | null;
+  userId: string;
+  provider: 'google_drive';
+  exp: number;
+  returnUrl?: string | null;
+}
+
+export interface MonitoredSourceProvenance {
+  sourceId: string;
+  sourceType: MonitoredSourceType;
+  providerArtifactId: string;
+  originalFileName: string;
+  providerRevision?: string | null;
+  providerModifiedAt?: string | null;
+  importedAt: string;
+  contentHash: string;
+  fileSize: number;
+}
+
+export interface DiscoveredAudioPayload {
+  sourceId: string;
+  providerArtifactId: string;
+  fileName: string;
+  mimeType: string;
+  fileSize: number;
+  providerModifiedAt?: string | null;
+  providerRevision?: string | null;
+  sha256?: string | null;
+  providerMetadata?: Record<string, unknown>;
+  openStream: () => Promise<NodeJS.ReadableStream | ReadableStream<Uint8Array> | Buffer>;
+}
+
+export interface MonitoredSourceImportAttempt {
+  importKey: string;
+  sourceId: string;
+  providerArtifactId: string;
+  providerRevision?: string | null;
+  organizationId: string | null;
+  userId: string;
+  sessionId: string;
+  recordingId: string;
+  jobId?: string | null;
+  status: 'initiated' | 'uploaded' | 'promotion_pending' | 'completed' | 'duplicate_linked' | 'failed';
+  contentHash?: string | null;
+  errorMessage?: string | null;
+  storagePath?: string | null;
+  leaseExpiresAt?: number | null;
+  leaseWorkerId?: string | null;
+  leaseToken?: string | null;
+  leaseGeneration?: number | null;
+  failureReason?: string | null;
+  provisionalKey?: string | null;
+  intendedContentKey?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ============================================================================
 // TASK & DEADLINE NOTIFICATIONS (Phase 3 Step 3.1)
 // ============================================================================
 
@@ -1778,7 +3483,8 @@ export type TaskNotificationType =
   | 'task_assignment'
   | 'upcoming_deadline'
   | 'overdue_task'
-  | 'blocked_task';
+  | 'blocked_task'
+  | 'risk_escalation';
 
 export type TaskNotificationDeliveryStatus =
   | 'pending'
@@ -1787,7 +3493,77 @@ export type TaskNotificationDeliveryStatus =
   | 'sent'
   | 'retryable_failed'
   | 'permanently_failed'
-  | 'ambiguous_delivery';
+  | 'ambiguous_delivery'
+  | 'suppressed';
+
+export type EscalationTier = 'tier_1_reminder' | 'tier_2_elevated' | 'tier_3_critical';
+
+export type EscalationRoutingRole =
+  | 'assignee'
+  | 'prerequisite_owner'
+  | 'downstream_assignee'
+  | 'project_owner_admin';
+
+export interface EscalationHistoryEntry {
+  tier: EscalationTier;
+  reason: string;
+  timestamp: string;
+  signalIds?: string[];
+  riskIds?: string[];
+}
+
+export interface EscalationPolicyConfig {
+  overdueDays: {
+    tier1Reminder: number;
+    tier2Elevated: number;
+    tier3Critical: number;
+  };
+  unassignedDays: {
+    tier2Elevated: number;
+    tier3Critical: number;
+  };
+  slippage: {
+    tier2MinRevisions: number;
+    tier3MinRevisions: number;
+    tier3MinCumulativeDays: number;
+  };
+  deferral: {
+    tier2MinDeferrals: number;
+    tier3MinDeferrals: number;
+  };
+  bottleneck: {
+    tier2MinDownstream: number;
+    tier3MinDownstream: number;
+  };
+}
+
+export interface NotificationRoutingOutcome {
+  id: string;
+  projectId: string;
+  organizationId: string | null;
+  taskId: string;
+  taskTitle: string;
+  notificationType: TaskNotificationType;
+  routingRole: EscalationRoutingRole;
+  escalationTier: EscalationTier | null;
+  reason: string;
+  recipientMasked: string | null;
+  recipientUid?: string | null;
+  outcome:
+    | 'queued'
+    | 'reused'
+    | 'suppressed'
+    | 'permanently_failed'
+    | 'no_eligible_recipient'
+    | 'skipped';
+  detail: string;
+  notificationId?: string | null;
+  sourceSignalIds: string[];
+  sourceRiskIds: string[];
+  previousEscalationHistory?: EscalationHistoryEntry[];
+  evaluatedAt: string;
+  referenceDate: string;
+}
 
 
 export interface TaskNotificationPayload {
@@ -1806,6 +3582,11 @@ export interface TaskNotificationPayload {
   exceptionSeverity?: string | null;
   details?: string | null;
   appUrl?: string;
+  escalationTier?: EscalationTier | null;
+  escalationReason?: string | null;
+  routingRole?: EscalationRoutingRole | null;
+  sourceRiskIds?: string[];
+  sourceSignalIds?: string[];
 }
 
 export interface TaskNotificationRecord {
@@ -1825,6 +3606,12 @@ export interface TaskNotificationRecord {
   lastError: string | null;
   providerMessageId: string | null;
   payload: TaskNotificationPayload;
+  escalationTier?: EscalationTier | null;
+  escalationReason?: string | null;
+  routingRole?: EscalationRoutingRole | null;
+  sourceRiskIds?: string[];
+  sourceSignalIds?: string[];
+  escalationHistory?: EscalationHistoryEntry[];
   createdAt: string;
   updatedAt: string;
   sentAt: string | null;
@@ -1900,6 +3687,8 @@ export interface GenerateReportRequest {
   projectId?: string; // required for project_status, optional for management_review
   startDate?: string; // ISO date string (YYYY-MM-DD)
   endDate?: string;   // ISO date string (YYYY-MM-DD)
+  includeAiSynthesis?: boolean; // optional opt-in for project_status and management_review
+  idempotencyKey?: string; // optional client idempotency key for AI synthesis retries
 }
 
 export interface ReportMetadata {
@@ -1922,6 +3711,295 @@ export interface ReportMetadata {
   };
 }
 
+export type ReportInsightClassification =
+  | 'recorded_fact'
+  | 'recorded_statement'
+  | 'previously_generated_ai_content'
+  | 'deterministic_finding'
+  | 'ai_interpretation'
+  | 'static_template';
+
+export type ReportEvidenceSourceType =
+  | 'task'
+  | 'recording'
+  | 'transcript_segment'
+  | 'execution_signal'
+  | 'risk_evaluation'
+  | 'metric_aggregation';
+
+export type ReportConfidenceLevel = 'high' | 'medium' | 'low';
+export type ReportDataCompleteness = 'complete' | 'partial' | 'empty';
+
+export interface ReportEvidenceLocator {
+  sourceType: ReportEvidenceSourceType;
+  sourceRecordId: string;
+  sourceFieldPath?: string;
+  segmentId?: string;
+  segmentIndex?: number;
+  startOffset?: number;
+  endOffset?: number;
+  excerpt?: string;
+  sourceVersion?: number | string;
+  sourceTimestamp?: string;
+  contributingProjectIds?: string[];
+}
+
+export interface ReportEvidenceQuality {
+  evidenceStrength: ReportConfidenceLevel;
+  dataCompleteness: ReportDataCompleteness;
+  interpretationConfidence?: ReportConfidenceLevel;
+}
+
+export interface ReportMetricPopulation {
+  sourceProjectIds: string[];
+  evaluatedTaskIds: string[];
+  matchingTaskIds: string[];
+  contributingTaskIds: string[];
+  contributingRecordingIds?: string[];
+  taskToProjectMap?: Record<string, string>;
+  reportingPeriod?: {
+    startDate?: string;
+    endDate?: string;
+  };
+  snapshotDate?: string;
+  calculationMethod?: string;
+  numerator?: number;
+  denominator?: number;
+  includedStatusCategories?: string[];
+  excludedTaskIds?: string[];
+  excludedCategories?: string[];
+  exclusionReason?: string;
+  collectionLimits?: Record<string, number>;
+  isTruncated: boolean;
+}
+
+export interface ReportInsightEvidence {
+  insightId: string;
+  category: string;
+  statement: string;
+  classification: ReportInsightClassification;
+  locators: ReportEvidenceLocator[];
+  quality: ReportEvidenceQuality;
+  calculationMethod?: string;
+  sourcePopulation?: ReportMetricPopulation;
+  supportingInsightIds?: string[];
+  limitations?: string[];
+  requiresHumanApproval?: boolean;
+  approved?: boolean;
+}
+
+export interface ReportReportingContext {
+  reportingPeriod?: {
+    startDate?: string;
+    endDate?: string;
+  };
+  evidenceDate: string;
+  collectionLimits?: Record<string, number>;
+  isTruncated: boolean;
+  missingCategories: string[];
+  capabilityLimitations?: string[];
+  limitations: string[];
+}
+
+export type IntelligenceEvaluationStatus =
+  | 'complete'
+  | 'partial'
+  | 'truncated'
+  | 'insufficient_data'
+  | 'unsupported'
+  | 'failed';
+
+export type ReportObservationMode = 'current_state_snapshot' | 'period_bounded_evaluation';
+
+export interface ReportIntelligencePeriod {
+  observationMode: ReportObservationMode;
+  referenceDate: string; // YYYY-MM-DD (UTC)
+  timezone: 'UTC';
+  startDate?: string;
+  endDate?: string;
+  historicalComparisonSupported: boolean;
+  historicalComparisonBaselineDates?: string[];
+}
+
+export interface ReportExecutionSignalFinding {
+  signalId: string;
+  signalType:
+    | 'overdue_task'
+    | 'approaching_deadline'
+    | 'blocked_dependency'
+    | 'repeated_deferral'
+    | 'multi_meeting_carryover'
+    | 'unassigned_active_commitment'
+    | 'deadline_slippage'
+    | 'missed_milestone';
+  projectId: string;
+  sourceEntityType: 'task' | 'milestone' | 'decision';
+  sourceTaskId?: string;
+  sourceRecordingId?: string | null;
+  title: string;
+  evidence: string;
+  detectedAt: string;
+  evidenceInsightId?: string;
+}
+
+export interface ReportExecutionIntelligenceSection {
+  status: IntelligenceEvaluationStatus;
+  period: ReportIntelligencePeriod;
+  totalSignals: number;
+  byType: Record<string, number>;
+  signals: ReportExecutionSignalFinding[];
+  evaluatedPopulation?: ReportMetricPopulation;
+  limitations: string[];
+  warnings: string[];
+  failureReason?: string;
+}
+
+export type ReportRiskSeverity = 'low' | 'medium' | 'high' | 'critical';
+
+export interface ReportRiskFinding {
+  riskId: string;
+  riskType:
+    | 'age_tier_escalation'
+    | 'dependency_bottleneck'
+    | 'repeated_deadline_slippage'
+    | 'progress_drift';
+  severity: ReportRiskSeverity;
+  projectId: string;
+  sourceTaskId?: string;
+  title: string;
+  evidence: string;
+  ruleAttribution: string;
+  signalIds: string[];
+  supportingTaskIds: string[];
+  detectedAt: string;
+  evidenceInsightId?: string;
+}
+
+export interface ReportRiskIntelligenceSection {
+  status: IntelligenceEvaluationStatus;
+  period: ReportIntelligencePeriod;
+  totalRisks: number;
+  byType: Record<string, number>;
+  bySeverity: Record<ReportRiskSeverity, number>;
+  risks: ReportRiskFinding[];
+  evaluatedPopulation?: ReportMetricPopulation;
+  historicalDataLimitations: string[];
+  warnings: string[];
+  failureReason?: string;
+}
+
+export interface AuthoritativeExecutionRelationship {
+  linkedTaskId: string;
+  relationshipType: 'task_source_recording' | 'continuity_resolution' | 'follow_up_conversion';
+  sourceRecordId: string;
+  projectId?: string;
+}
+
+export interface ReportVerifiedExecutionLink {
+  linkedTaskId: string;
+  relationshipType: 'task_source_recording' | 'continuity_resolution' | 'follow_up_conversion';
+  sourceRecordId: string;
+  projectId: string;
+}
+
+export interface ReportContinuityTopicFinding {
+  itemId: string;
+  category: string;
+  projectId: string;
+  title: string;
+  reason: string;
+  sourceTaskId?: string;
+  sourceRecordingIds: string[];
+  hasVerifiedExecutionLink: boolean;
+  verifiedExecutionLink?: ReportVerifiedExecutionLink;
+  evidenceInsightId?: string;
+}
+
+export interface ReportContinuityIntelligenceSection {
+  status: IntelligenceEvaluationStatus;
+  period: ReportIntelligencePeriod;
+  unresolvedItemsCount: number;
+  findings: ReportContinuityTopicFinding[];
+  structuredAgendaRef?: StructuredFollowUpAgenda | null;
+  limitations: string[];
+  warnings: string[];
+  failureReason?: string;
+}
+
+export interface ReportDeterministicIntelligence {
+  executionSignals?: ReportExecutionIntelligenceSection;
+  riskEvaluation?: ReportRiskIntelligenceSection;
+  continuity?: ReportContinuityIntelligenceSection;
+}
+
+export interface ReportAiConclusion {
+  conclusionId: string;
+  category: string;
+  statement: string;
+  origin: 'ai_interpretation';
+  projectId: string;
+  supportingEvidenceIds: string[];
+  reportingPeriod: ReportIntelligencePeriod;
+  evidenceStrength: ReportConfidenceLevel;
+  interpretationConfidence: ReportConfidenceLevel;
+  limitations: string[];
+}
+
+export interface ReportAiRecommendation {
+  recommendationId: string;
+  projectId: string;
+  proposedAction: string;
+  rationale: string;
+  supportingEvidenceIds: string[];
+  expectedOutcomeHypothesis: string;
+  priority: 'low' | 'medium' | 'high' | 'urgent';
+  priorityJustification: string;
+  limitations: string[];
+  requiresHumanApproval: true;
+}
+
+export type ReportAiStatus =
+  | 'not_requested'
+  | 'unsupported_report_type'
+  | 'complete'
+  | 'partial'
+  | 'truncated'
+  | 'insufficient_data'
+  | 'failed';
+
+export type ReportAiReason =
+  | 'quota_exhausted'
+  | 'provider_unconfigured'
+  | 'insufficient_evidence'
+  | 'provider_timeout'
+  | 'provider_non_execution'
+  | 'provider_error'
+  | 'malformed_output'
+  | 'validation_failed'
+  | 'partial_validation'
+  | 'truncated_data'
+  | 'unsupported_report_type';
+
+export interface ReportAiSynthesisSection {
+  status: IntelligenceEvaluationStatus;
+  period: ReportIntelligencePeriod;
+  conclusions: ReportAiConclusion[];
+  recommendations: ReportAiRecommendation[];
+  limitations: string[];
+  warnings: string[];
+  failureReason?: string;
+}
+
+export interface ReportProvenanceMetadata {
+  reportingContext: ReportReportingContext;
+  sourceScopes: {
+    authorizedProjectIds: string[];
+    authorizedRecordingIds: string[];
+    authorizedTaskIds: string[];
+  };
+  evidenceItems: ReportInsightEvidence[];
+}
+
 export interface MeetingReportData {
   meetingId: string;
   title: string;
@@ -1939,15 +4017,27 @@ export interface MeetingReportData {
   strategicTakeaways?: string[];
   tasks: Array<{
     id: string;
+    projectId?: string;
     title: string;
     assigneeName?: string;
     assigneeEmail: string;
     status: string;
     priority: string;
     dueDate?: string;
+    resolution?: { outcome?: string } | null;
   }>;
   speakers: string[];
   transcriptExcerptCount: number;
+  transcriptExcerpts?: Array<{
+    speaker: string;
+    text: string;
+    startTime?: number;
+    endTime?: number;
+  }>;
+  transcriptExcerptsTruncated?: boolean;
+  transcriptStorageSource?: 'legacy_inline' | 'versioned_chunks';
+  transcriptVersion?: number;
+  provenance?: ReportProvenanceMetadata;
 }
 
 export interface ProjectReportMetrics {
@@ -1959,6 +4049,10 @@ export interface ProjectReportMetrics {
   tasksWithoutDeadline: number;
   tasksDueNext7Days: number;
   blockedTasks: number;
+  activeOrFulfilledTasks?: number;
+  activeTasks?: number;
+  supersededOrCancelledTasks?: number;
+  completionRate?: number;
 }
 
 export interface ProjectReportData {
@@ -1968,17 +4062,19 @@ export interface ProjectReportData {
   metrics: ProjectReportMetrics;
   tasks: Array<{
     id: string;
+    projectId?: string;
     title: string;
     description?: string;
     assigneeName?: string;
     assigneeEmail: string;
-    status: 'pending' | 'in_progress' | 'completed';
+    status: 'pending' | 'in_progress' | 'completed' | 'done' | 'cancelled' | 'canceled';
     priority: 'low' | 'medium' | 'high' | 'urgent';
     startDate?: string;
     dueDate?: string;
     isOverdue: boolean;
     dependencyStatus?: string;
     blockingPrerequisitesCount: number;
+    resolution?: { outcome?: string } | null;
   }>;
   meetings: Array<{
     id: string;
@@ -1992,6 +4088,7 @@ export interface ProjectReportData {
     title: string;
     source: string;
     date: string;
+    recordingId?: string;
   }>;
   outstandingActionItems: Array<{
     title: string;
@@ -2000,6 +4097,9 @@ export interface ProjectReportData {
     priority: string;
     status: string;
   }>;
+  provenance?: ReportProvenanceMetadata;
+  deterministicIntelligence?: ReportDeterministicIntelligence;
+  aiSynthesis?: ReportAiSynthesisSection;
 }
 
 export interface ManagementReviewData {
@@ -2021,6 +4121,7 @@ export interface ManagementReviewData {
     decision: string;
     context?: string;
     date: string;
+    recordingId?: string;
   }>;
   blockersAndRisks: Array<{
     taskTitle: string;
@@ -2040,6 +4141,37 @@ export interface ManagementReviewData {
     title: string;
     date: string;
   }>;
+  structuredAgenda?: StructuredFollowUpAgenda | null;
+  pendingRecommendations?: Array<{
+    id: string;
+    type: string;
+    title: string;
+    priority: string;
+    status: string;
+    targetId: string;
+  }>;
+  approvedUnappliedRecommendations?: Array<{
+    id: string;
+    type: string;
+    title: string;
+    priority: string;
+    status: string;
+    targetId: string;
+  }>;
+  executionSignalsSummary?: {
+    totalSignals: number;
+    byType: Record<string, number>;
+  };
+  riskDiffSummary?: {
+    newRiskIds: string[];
+    continuingRiskIds: string[];
+    resolvedRiskIds: string[];
+    previousOccurrenceId?: string | null;
+  };
+  limitations?: string[];
+  provenance?: ReportProvenanceMetadata;
+  deterministicIntelligence?: ReportDeterministicIntelligence;
+  aiSynthesis?: ReportAiSynthesisSection;
 }
 // ============================================================================
 // AH.186: REUSABLE PROJECT TEMPLATES & END-TO-END PROJECT WORKFLOWS
@@ -2289,6 +4421,7 @@ export interface RecurringScheduleOccurrence {
   } | null;
   artifacts: GeneratedReportArtifact[];
   meetingId?: string | null;
+  evaluatedRiskIds?: string[];
   error?: string | null;
   retryCount: number;
   claimedAt?: string | null;
@@ -2308,6 +4441,7 @@ export interface ProcessRecurringResult {
     status: RecurringOccurrenceStatus;
     error?: string;
   }>;
+  provenance?: ReportProvenanceMetadata;
 }
 
 // ==========================================
@@ -2364,4 +4498,251 @@ export interface ReportDownloadTokenClaims {
   occurrenceId: string;
   exp: number; // Expiration epoch in seconds
   iat: number;
+}
+
+// ============================================================================
+// PHASE 2, STEP C.5B.2: AUTONOMOUS MONITORING OUTBOX & CONTROL-PLANE CONTRACTS
+// ============================================================================
+
+export interface SourceSyncScheduleRecord {
+  id: string;
+  organizationId: string | null;
+  userId: string;
+  status: 'active' | 'paused' | 'disabled';
+  nextSyncAt: string;
+  activeDispatchId: string | null;
+  dispatchClaimOwner: string | null;
+  dispatchClaimExpiresAt: number | null;
+  dispatchFencingToken: number;
+  version: number;
+  updatedAt: string;
+}
+
+export type MonitoredSourceDispatchStatus =
+  | 'claimed'
+  | 'enqueued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'abandoned';
+
+export interface MonitoredSourceDispatchRecord {
+  id: string;
+  sourceId: string;
+  organizationId: string | null;
+  userId: string;
+  fencingToken: number;
+  claimOwner: string;
+  claimExpiresAt: number;
+  status: MonitoredSourceDispatchStatus;
+  taskName: string | null;
+  retryCount: number;
+  maxRetries: number;
+  retryable?: boolean;
+  nextRetryAt?: number | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type MonitoredSourceDiscoveryStatus =
+  | 'discovered'
+  | 'deferred'
+  | 'ready'
+  | 'enqueued'
+  | 'processing'
+  | 'completed'
+  | 'failed'
+  | 'unsupported'
+  | 'superseded'
+  | 'purged_recording';
+
+export interface MonitoredSourceDiscoveryRecord {
+  id: string;
+  sourceId: string;
+  organizationId: string | null;
+  userId: string;
+  providerArtifactId: string;
+  providerRevision: string;
+  parentFolderIds?: string[];
+  fileName: string;
+  mimeType: string;
+  fileSize: number;
+  providerModifiedAt: string;
+  status: MonitoredSourceDiscoveryStatus;
+  activeImportKey?: string | null;
+  canonicalRecordingId?: string | null;
+  recordingLifecycleId?: string | null;
+  lastError?: string | null;
+  intelligenceIndexStatus?: 'indexed' | 'failed' | 'not_eligible' | null;
+  intelligenceIndexedAt?: string | null;
+  intelligenceFailedAt?: string | null;
+  intelligenceLastError?: string | null;
+  discoveredAt: string;
+  updatedAt: string;
+}
+
+export interface MonitoredSourceShortcutRecord {
+  id: string;
+  sourceId: string;
+  organizationId: string | null;
+  userId: string;
+  shortcutId: string;
+  targetId: string;
+  targetMimeType?: string | null;
+  parentFolderIds: string[];
+  status: 'active' | 'removed';
+  lastFencingToken?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ============================================================================
+// FOLDER-WIDE INTELLIGENCE & CROSS-MEETING DATABASE TYPES
+// ============================================================================
+
+export interface SpeakerIntelligenceEntry {
+  diarizationKey: string;
+  displayName: string;
+  isCustomName: boolean;
+  occurrenceCount: number;
+  segmentIndices?: number[];
+  firstSpokeTime?: number;
+  lastSpokeTime?: number;
+  linkedIdentityId?: string | null;
+}
+
+export interface RecordingIntelligenceContribution {
+  id: string; // `${sourceId}_${recordingId}`
+  sourceId: string;
+  monitoredSourceId: string;
+  organizationId: string | null;
+  userId: string;
+  discoveryId?: string;
+  providerArtifactId?: string;
+  recordingId: string;
+  recordingLifecycleId?: string;
+  fileName: string;
+  contentHash: string;
+  transcriptVersion: number;
+  status: 'completed' | 'pending' | 'failed';
+  indexedAt: string;
+  keywords: MeetingKeywordRecord[];
+  speakers: SpeakerIntelligenceEntry[];
+  provenance?: Record<string, any>;
+  summary?: CallSummary;
+}
+
+export interface KeywordRecordingReference {
+  recordingId: string;
+  fileName: string;
+  occurrences: number;
+  speakerDistribution: Record<string, number>;
+  firstObservedAt?: string | null;
+  lastObservedAt?: string | null;
+  sampleContexts?: Array<{
+    segmentIndex: number;
+    speaker: string;
+    startTime: number;
+    endTime: number;
+    matchedText: string;
+  }>;
+  provenance?: ReportProvenanceMetadata;
+}
+
+export interface AggregatedFolderKeyword {
+  keyword: string;
+  normalizedKeyword: string;
+  totalOccurrences: number;
+  recordingCount: number;
+  category?: string;
+  recordings: KeywordRecordingReference[];
+}
+
+export interface AggregatedFolderSpeaker {
+  speakerId: string; // `${recordingId}:${diarizationKey}`
+  recordingId: string;
+  fileName: string;
+  diarizationKey: string;
+  displayName: string;
+  isCustomName: boolean;
+  occurrenceCount: number;
+  firstSpokeTime?: number;
+  lastSpokeTime?: number;
+  linkedIdentityId?: string | null;
+}
+
+export interface MonitoredSourceAnalytics {
+  sourceId: string;
+  folderName: string;
+  monitoringStatus: string;
+  lastSuccessfulSyncAt: string | null;
+  totalDiscoveredFiles: number;
+  completedFiles: number;
+  pendingFiles: number;
+  enqueuedFiles: number;
+  processingFiles: number;
+  failedFiles: number;
+  deferredFiles: number;
+  supersededFiles: number;
+  totalUniqueIndexedRecordings: number;
+  totalUniqueKeywords: number;
+  totalKeywordOccurrences: number;
+  topKeywords: Array<{
+    keyword: string;
+    normalizedKeyword: string;
+    totalOccurrences: number;
+    recordingCount: number;
+  }>;
+  speakerCount: number;
+  speakerRosterSummary: Array<{
+    displayName: string;
+    recordingCount: number;
+    recordings: Array<{
+      recordingId: string;
+      fileName: string;
+      diarizationKey: string;
+      isCustomName: boolean;
+    }>;
+  }>;
+  indexingFreshness: 'up_to_date' | 'stale' | 'indexing';
+  lastAnalyticsUpdate: string;
+}
+
+/**
+ * Mirrors firestore.rules isAdmin(): requires a verified email and an
+ * authoritative users/{uid} profile with role === 'admin', accountStatus !== 'closed',
+ * and disabled !== true. Custom claims alone do not grant platform-admin status.
+ */
+export function resolveIsPlatformAdmin(params: {
+  emailVerified?: boolean | null;
+  profile?: {
+    role?: string | null;
+    accountStatus?: string | null;
+    disabled?: boolean | null;
+  } | null;
+}): boolean {
+  const { emailVerified, profile } = params;
+  return Boolean(
+    emailVerified === true &&
+      profile?.role === 'admin' &&
+      profile?.accountStatus !== 'closed' &&
+      profile?.disabled !== true
+  );
+}
+
+export interface AuthenticatedRequest extends Request {
+  user?: admin.auth.DecodedIdToken & {
+    orgId?: string;
+    orgRole?: AuthoritativeOrgRole;
+    role?: 'admin' | 'user';
+    platform_admin?: boolean;
+    isOwner?: boolean;
+    idToken?: string;
+  };
+}
+
+export interface TranscriptExportOptions {
+  languageLabel?: string;
+  isTranslation?: boolean;
 }

@@ -43,6 +43,7 @@ interface ProjectSearchViewProps {
   userProfile?: UserProfile;
   userRole: CollaborationRole;
   onNavigateToRecord?: (result: ProjectSearchResultItem) => void;
+  restoredSearch?: { entry: SearchHistoryEntry; nonce: number } | null;
 }
 
 const TYPE_CONFIG: Record<ProjectSearchResultType, { label: string; icon: any; color: string; bg: string }> = {
@@ -82,7 +83,8 @@ export const ProjectSearchView: React.FC<ProjectSearchViewProps> = ({
   project,
   userProfile,
   userRole,
-  onNavigateToRecord
+  onNavigateToRecord,
+  restoredSearch
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
@@ -121,6 +123,24 @@ export const ProjectSearchView: React.FC<ProjectSearchViewProps> = ({
   useEffect(() => {
     fetchSearchHistory();
   }, [fetchSearchHistory]);
+
+  // Restore search query & filters when navigated from Global Search History
+  const lastRestoredNonceRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!restoredSearch?.entry || restoredSearch.nonce === lastRestoredNonceRef.current) return;
+    if (restoredSearch.entry.projectId && restoredSearch.entry.projectId !== project.id) return;
+    lastRestoredNonceRef.current = restoredSearch.nonce;
+    const entry = restoredSearch.entry;
+    setSearchTerm(entry.query);
+    setDebouncedQuery(entry.query);
+    setSelectedTypes(new Set<ProjectSearchResultType>(entry.filters?.selectedTypes || []));
+    setStartDate(entry.filters?.startDate || '');
+    setEndDate(entry.filters?.endDate || '');
+    setPage(1);
+    if ((entry.filters?.selectedTypes && entry.filters.selectedTypes.length > 0) || entry.filters?.startDate || entry.filters?.endDate) {
+      setIsFilterOpen(true);
+    }
+  }, [restoredSearch, project.id]);
 
   // Record a submitted search
   const recordSubmittedSearch = useCallback(async (queryToRecord: string, types: Set<ProjectSearchResultType>, sDate: string, eDate: string) => {
@@ -184,17 +204,22 @@ export const ProjectSearchView: React.FC<ProjectSearchViewProps> = ({
         controller.signal
       );
 
+      if (controller.signal.aborted || abortControllerRef.current !== controller) {
+        return;
+      }
+
       if (res.ok && res.data) {
         setSearchResponse(res.data);
       } else {
         toast.error(res.error || 'Failed to execute project search');
       }
     } catch (err: any) {
-      if (err.name !== 'AbortError') {
-        console.error('Project search error:', err);
-        const errMsg = err?.safeMessage || err?.message || 'Error executing project search';
-        toast.error(errMsg);
+      if (err?.name === 'AbortError' || controller.signal.aborted || abortControllerRef.current !== controller) {
+        return;
       }
+      console.error('Project search error:', err);
+      const errMsg = err?.safeMessage || err?.message || 'Error executing project search';
+      toast.error(errMsg);
     } finally {
       if (abortControllerRef.current === controller) {
         setLoading(false);
@@ -205,6 +230,14 @@ export const ProjectSearchView: React.FC<ProjectSearchViewProps> = ({
   useEffect(() => {
     executeSearch(page);
   }, [page, executeSearch]);
+
+  useEffect(() => {
+    return () => {
+      const controller = abortControllerRef.current;
+      abortControllerRef.current = null;
+      controller?.abort();
+    };
+  }, []);
 
   // Explicit user submission (press Enter or click Search) records the search
   const handleSearchSubmit = (e?: React.FormEvent) => {
@@ -679,7 +712,7 @@ export const ProjectSearchView: React.FC<ProjectSearchViewProps> = ({
                         <span>Assignee: <strong className="text-slate-700">{result.metadata.assignee}</strong></span>
                       )}
                       {result.metadata.status && (
-                        <span className="capitalize">Status: <strong className="text-slate-700">{result.metadata.status}</strong></span>
+                        <span className="capitalize">Status: <strong className="text-slate-700">{result.metadata.status.replace(/_/g, ' ')}</strong></span>
                       )}
                     </div>
 
@@ -781,7 +814,7 @@ export const ProjectSearchView: React.FC<ProjectSearchViewProps> = ({
                 {selectedResult.metadata.status && (
                   <div>
                     <span className="text-[10px] font-bold uppercase text-slate-400 block">Status</span>
-                    <span className="font-bold text-slate-800 capitalize">{selectedResult.metadata.status}</span>
+                    <span className="font-bold text-slate-800 capitalize">{selectedResult.metadata.status.replace(/_/g, ' ')}</span>
                   </div>
                 )}
                 {selectedResult.metadata.provenanceManifestId && (

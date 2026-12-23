@@ -1,4 +1,3 @@
-import { db, collection, addDoc, serverTimestamp } from '../firebase';
 import { AuthStatus, ProductEventName } from '../types';
 import { trackProductEvent } from './productAnalyticsService';
 
@@ -99,7 +98,7 @@ export async function trackActivationEvent(payload: ActivationEventPayload): Pro
   // 2. Feed into strongly-typed unified Product Event system
   try {
     const pEventName = payload.eventName as unknown as ProductEventName;
-    trackProductEvent({
+    await trackProductEvent({
       eventName: pEventName,
       userId: payload.userId,
       plan: payload.plan,
@@ -119,25 +118,6 @@ export async function trackActivationEvent(payload: ActivationEventPayload): Pro
     plan: payload.plan || 'guest',
     metadata: payload.metadata
   });
-
-  // 4. Record to Firestore activationEvents collection
-  if (payload.userId && payload.userId !== 'guest' && db) {
-    try {
-      await addDoc(collection(db, 'activationEvents'), {
-        eventName: payload.eventName,
-        userId: payload.userId,
-        userEmail: payload.userEmail || null,
-        plan: payload.plan || 'free',
-        source: payload.source || null,
-        recordId: payload.recordId || null,
-        metadata: payload.metadata || {},
-        sessionId,
-        createdAt: serverTimestamp()
-      });
-    } catch (err) {
-      console.debug('Firestore activation event save skipped:', err);
-    }
-  }
 }
 
 export function getLocalActivationEvents(): StoredActivationEvent[] {

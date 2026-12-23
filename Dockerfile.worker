@@ -1,0 +1,173 @@
+# ==============================================================================
+# EchoNote Dedicated Staging Ingestion Worker Multi-Stage Dockerfile
+# ==============================================================================
+# Target: Google Cloud Run private worker (Linux x86_64, non-root user)
+# Entrypoint: workerServer.ts -> dist/worker.cjs
+# Base: Node.js 22 LTS Bookworm (Debian slim)
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# Stage 1: Worker Build & Type-Check Stage
+# ------------------------------------------------------------------------------
+FROM node:22-bookworm-slim AS builder
+
+WORKDIR /app
+
+# Install Debian FFmpeg/FFprobe before npm ci so FFMPEG_BIN skips static download
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    ffmpeg \
+    && test -x /usr/bin/ffmpeg \
+    && test -x /usr/bin/ffprobe \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV FFMPEG_BIN=/usr/bin/ffmpeg
+ENV FFMPEG_PATH=/usr/bin/ffmpeg
+ENV FFPROBE_PATH=/usr/bin/ffprobe
+
+COPY package.json package-lock.json ./
+RUN npm ci
+
+ARG TARGET_ENV=staging
+
+# Copy worker TypeScript config, staging Firebase config, and exact worker dependency manifest
+COPY tsconfig.json tsconfig.worker.json firebase-applet-config.staging.json workerServer.ts types.ts ./
+COPY config/planConfig.ts ./config/
+COPY \
+    lib/adminWorkerRoutes.ts \
+    lib/audioUtils.ts \
+    lib/cloudTasksClientFactory.ts \
+    lib/cloudTasksQueueAdapter.ts \
+    lib/executionMetrics.ts \
+    lib/firebaseAdmin.ts \
+    lib/folderIntelligenceService.ts \
+    lib/gcsAudioLoader.ts \
+    lib/geminiTranscriptionService.ts \
+    lib/googleDriveOAuthTokenProvider.ts \
+    lib/googleDriveProviderAdapter.ts \
+    lib/googleDriveSyncWorkerRunner.ts \
+    lib/ingestionJobFirestoreAdapter.ts \
+    lib/ingestionJobReconciler.ts \
+    lib/ingestionJobService.ts \
+    lib/ingestionProcessorFactory.ts \
+    lib/ingestionReconcilerRoutes.ts \
+    lib/ingestionWorkerActivation.ts \
+    lib/ingestionWorkerRoutes.ts \
+    lib/integrationSecurity.ts \
+    lib/keywordAnalysisService.ts \
+    lib/keywordProvenance.ts \
+    lib/languageUtils.ts \
+    lib/monitoredSourceConsumer.ts \
+    lib/monitoredSourceCredentialStore.ts \
+    lib/monitoredSourceDispatchService.ts \
+    lib/monitoredSourceFactory.ts \
+    lib/monitoredSourceFirestoreAdapter.ts \
+    lib/monitoredSourceProviderClient.ts \
+    lib/monitoredSourceService.ts \
+    lib/monitoredSourceStorageAdapter.ts \
+    lib/notificationModel.ts \
+    lib/overdueTaskAlertService.ts \
+    lib/quotaReaperRoutes.ts \
+    lib/recordingDeletionRoutes.ts \
+    lib/recordingLifecycleService.ts \
+    lib/retentionPolicyService.ts \
+    lib/taskScheduling.ts \
+    lib/transcriptChunkService.ts \
+    lib/transcriptPaginationService.ts \
+    lib/transcriptPublicationGate.ts \
+    lib/transcriptStagingFirestoreAdapter.ts \
+    lib/transcriptStagingService.ts \
+    lib/transcriptionIngestionProcessor.ts \
+    lib/transcriptionPrompt.ts \
+    lib/transcriptionQuotaCoordinator.ts \
+    lib/transcriptionQuotaService.ts \
+    lib/uploadSessionService.ts \
+    ./lib/
+
+# Validate staging Firebase client configuration and select runtime filename
+RUN if [ "$TARGET_ENV" != "staging" ]; then \
+      echo "ERROR: Dockerfile.worker supports TARGET_ENV=staging only, got '$TARGET_ENV'." >&2; \
+      exit 1; \
+    fi && \
+    node --input-type=module -e ' \
+      import fs from "node:fs"; \
+      const stagingPath = "firebase-applet-config.staging.json"; \
+      if (!fs.existsSync(stagingPath)) { \
+        console.error("Missing staging Firebase config:", stagingPath); \
+        process.exit(1); \
+      } \
+      const cfg = JSON.parse(fs.readFileSync(stagingPath, "utf8")); \
+      if (cfg.projectId !== "echonote-staging") { \
+        console.error("Invalid staging projectId:", cfg.projectId); \
+        process.exit(1); \
+      } \
+      if (String(cfg.messagingSenderId) !== "113524085497") { \
+        console.error("Invalid staging messagingSenderId:", cfg.messagingSenderId); \
+        process.exit(1); \
+      } \
+      if (cfg.appId !== "1:113524085497:web:20f341904fbb72c131c828") { \
+        console.error("Invalid staging appId:", cfg.appId); \
+        process.exit(1); \
+      } \
+      if (cfg.authDomain !== "echonote-staging.firebaseapp.com") { \
+        console.error("Invalid staging authDomain:", cfg.authDomain); \
+        process.exit(1); \
+      } \
+      if (cfg.storageBucket !== "echonote-staging.firebasestorage.app") { \
+        console.error("Invalid staging storageBucket:", cfg.storageBucket); \
+        process.exit(1); \
+      } \
+      if (!cfg.apiKey || typeof cfg.apiKey !== "string" || cfg.apiKey.length < 20) { \
+        console.error("Missing or invalid staging apiKey"); \
+        process.exit(1); \
+      } \
+      const forbiddenKeys = ["private_key", "private_key_id", "client_secret", "secretKey", "serviceAccount", "credentials"]; \
+      for (const k of forbiddenKeys) { \
+        if (k in cfg) { \
+          console.error("Prohibited server credential field found in client staging config:", k); \
+          process.exit(1); \
+        } \
+      } \
+      fs.copyFileSync(stagingPath, "firebase-applet-config.json"); \
+      console.log("Selected and verified staging Firebase configuration for worker."); \
+    '
+
+# Worker-scoped type-check and bundle generation (no source maps)
+RUN npx tsc -p tsconfig.worker.json --noEmit && \
+    npx esbuild workerServer.ts --bundle --platform=node --format=cjs --packages=external --outfile=dist/worker.cjs
+
+# ------------------------------------------------------------------------------
+# Stage 2: Production Worker Runtime Image
+# ------------------------------------------------------------------------------
+FROM node:22-bookworm-slim AS runner
+
+WORKDIR /app
+
+# Install only required runtime system packages (FFmpeg/FFprobe & CA certs)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    ffmpeg \
+    && test -x /usr/bin/ffmpeg \
+    && test -x /usr/bin/ffprobe \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV NODE_ENV=production
+ENV PORT=8080
+ENV FFMPEG_BIN=/usr/bin/ffmpeg
+ENV FFMPEG_PATH=/usr/bin/ffmpeg
+ENV FFPROBE_PATH=/usr/bin/ffprobe
+
+# Install production dependencies only after FFmpeg & FFMPEG_BIN are configured
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+
+# Copy compiled worker bundle and staging Firebase config only
+COPY --from=builder /app/dist/worker.cjs ./dist/worker.cjs
+COPY --from=builder /app/firebase-applet-config.json ./firebase-applet-config.json
+
+# Run as non-root user node (UID 1000)
+USER node
+
+EXPOSE 8080
+
+CMD ["node", "dist/worker.cjs"]

@@ -1,0 +1,12 @@
+.gcloudignore
+.git
+.gitignore
+README.md
+#!include:.gitignore
+.firebase-emulator-work*
+firebase-export-*
+backups/
+artifacts/
+dist/
+tests/
+docs/

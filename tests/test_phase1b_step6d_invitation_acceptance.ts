@@ -653,7 +653,13 @@ async function runStep6DTestSuite() {
 
     // P & Q: Claims synchronization & refreshClaims exposure
     const firebaseProviderCode = fs.readFileSync("components/FirebaseProvider.tsx", "utf8");
-    assertTest("P.1 refreshClaims is exposed in FirebaseContext.Provider value", firebaseProviderCode.includes("refreshClaims") && firebaseProviderCode.includes("<FirebaseContext.Provider value={{ user, profile, customClaims, isAuthReady, refreshClaims }}>"));
+    const hasProviderValue =
+      firebaseProviderCode.includes("<FirebaseContext.Provider") &&
+      firebaseProviderCode.includes("refreshClaims") &&
+      firebaseProviderCode.includes("profileStatus") &&
+      firebaseProviderCode.includes("profileError") &&
+      firebaseProviderCode.includes("retryProfileSetup");
+    assertTest("P.1 refreshClaims and profile readiness are exposed in FirebaseContext.Provider value", hasProviderValue);
     assertTest("P.2 OrgInviteAcceptPage invokes refreshClaims on acceptance", acceptPageCode.includes("await refreshClaims()"));
 
     const engineerUid = "uid_engineer_alpha_com";

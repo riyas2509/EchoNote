@@ -15,7 +15,8 @@ import {
   KEY_ID_PREFIX,
   DEFAULT_KEY_VERSION
 } from '../lib/integrationSecurity.ts';
-import { isJiraOAuthConfigured } from '../functions/index.ts';
+// Dynamic import used below for safe test environment initialization
+let isJiraOAuthConfigured: any;
 import path from 'path';
 import fs from 'fs';
 
@@ -42,7 +43,9 @@ async function runStep12OTests() {
   try {
     console.log('\n--- Suite 1: Functions v2 Generation & Module Exports ---');
 
+    process.env.NODE_ENV = process.env.NODE_ENV || 'test';
     const functionsModule = await import('../functions/index.ts');
+    isJiraOAuthConfigured = functionsModule.isJiraOAuthConfigured;
 
     check('F1-01', 'Functions module exports onAudioUpload trigger', typeof functionsModule.onAudioUpload === 'function');
     check('F1-02', 'Functions module exports sendInviteEmail callable', typeof functionsModule.sendInviteEmail === 'function');
@@ -52,6 +55,8 @@ async function runStep12OTests() {
     check('F1-06', 'Functions module exports exchangeJiraCode callable', typeof functionsModule.exchangeJiraCode === 'function');
     check('F1-07', 'Functions module exports syncToJira callable', typeof functionsModule.syncToJira === 'function');
     check('F1-08', 'Functions module exports isJiraOAuthConfigured helper', typeof functionsModule.isJiraOAuthConfigured === 'function');
+    check('F1-09', 'Functions module exports validateEventBucket helper', typeof functionsModule.validateEventBucket === 'function');
+    check('F1-10', 'Functions module exports resolveFunctionsStorageBucket helper', typeof functionsModule.resolveFunctionsStorageBucket === 'function');
 
     console.log('\n--- Suite 2: Jira Disabled-Until-Configured Validation ---');
 

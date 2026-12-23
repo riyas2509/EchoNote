@@ -27,6 +27,11 @@ import {
   completeReasoningMeeting,
   PropagationPreviewResultData
 } from '../lib/apiClient';
+import {
+  isActiveTask,
+  isFulfilledCompleted,
+  isTerminalResolution
+} from '../lib/executionMetrics';
 
 export interface ReasoningMeetingCompletionModalProps {
   isOpen: boolean;
@@ -168,8 +173,10 @@ export const ReasoningMeetingCompletionModal: React.FC<ReasoningMeetingCompletio
     (previewResult?.affectedCompletedTasks && previewResult.affectedCompletedTasks.length > 0)
   );
 
+  const isTargetTaskActive = Boolean(targetTask && isActiveTask(targetTask));
+
   const isFormValid =
-    Boolean(targetTask) &&
+    isTargetTaskActive &&
     isRootCauseValid &&
     isDueDateValid &&
     isDateOrderValid &&
@@ -255,7 +262,7 @@ export const ReasoningMeetingCompletionModal: React.FC<ReasoningMeetingCompletio
     >
       <div
         ref={modalRef}
-        className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[NNvh]"
+        className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[90vh]"
       >
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-slate-50/50">
@@ -304,17 +311,23 @@ export const ReasoningMeetingCompletionModal: React.FC<ReasoningMeetingCompletio
           {/* Context Card: Meeting & Task Information */}
           {targetTask && (
             <div className="bg-slate-50 rounded-xl p-4 border border-slate-200 space-y-3">
-              <div className="flex itemu-start justify-between gap-4">
+              <div className="flex items-start justify-between gap-4">
                 <div>
                   <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Target Task</span>
                   <h3 className="font-bold text-slate-900 text-sm mt-0.5">{targetTask.title}</h3>
                 </div>
                 <span className={'px-2 py-0.5 rounded text-xs font-semibold uppercase tracking-wider ' + (
-                  targetTask.status === 'completed'
-                    ? 'bg-emerald-100 text-emerald-800'
-                    : 'bg-amber-100 text-amber-800'
+                  isTerminalResolution(targetTask)
+                    ? 'bg-slate-200 text-slate-700'
+                    : isFulfilledCompleted(targetTask)
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-amber-100 text-amber-800'
                 )}>
-                  {targetTask.status.replace('_', ' ')}
+                  {isTerminalResolution(targetTask)
+                    ? (targetTask.resolution?.outcome || targetTask.status).replace(/_/g, ' ')
+                    : isFulfilledCompleted(targetTask)
+                      ? 'completed'
+                      : targetTask.status.replace(/_/g, ' ')}
                 </span>
               </div>
 
@@ -365,7 +378,7 @@ export const ReasoningMeetingCompletionModal: React.FC<ReasoningMeetingCompletio
               onChange={e => setRootCause(e.target.value)}
               placeholder="State why the task could not be completed on time..."
               disabled={isSubmitting || !targetTask}
-              className="w-full px-3 py-2 text-sm rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus)ring-amber-500 focus:border-amber-500 disabled:bg-slate-100 disabled:text-slate-500 resize-none"
+              className="w-full px-3 py-2 text-sm rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-amber-500 focus:border-amber-500 disabled:bg-slate-100 disabled:text-slate-500 resize-none"
             />
             {rootCause.length > 0 && trimmedRootCause.length === 0 && (
               <p className="text-xs text-rose-600">Root cause cannot be only whitespace.</p>
@@ -500,7 +513,7 @@ export const ReasoningMeetingCompletionModal: React.FC<ReasoningMeetingCompletio
                             <li key={idx}>{c}</li>
                           ))}
                           {previewResult.affectedCompletedTasks?.map(ct => (
-                            <li key={ct.taskId}>Completed task "{ct.title}" would be rescheduled.</li>
+                            <li key={ct.taskId}>Protected terminal task "{ct.title}" would be rescheduled.</li>
                           ))}
                         </ul>
                       </div>
@@ -522,7 +535,7 @@ export const ReasoningMeetingCompletionModal: React.FC<ReasoningMeetingCompletio
                         <div className="max-h-40 overflow-y-auto divide-y divide-slate-100">
                           {downstreamTasks.map(task => (
                             <div key={task.taskId} className="p-2.5 flex items-center justify-between gap-2">
-                              <div className="truncate max-w-[50%;">
+                              <div className="truncate max-w-[50%]">
                                 <span className="font-medium text-slate-900 block truncate">{task.title}</span>
                                 <span className="text-[10px] text-slate-400 capitalize">{task.status.replace('_', ' ')}</span>
                               </div>

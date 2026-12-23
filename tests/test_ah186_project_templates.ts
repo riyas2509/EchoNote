@@ -618,7 +618,6 @@ async function runTests() {
 
     instantiatedTasks.forEach(t => {
       batch.set(db.collection("tasks").doc(t.id), t);
-      batch.set(db.collection("projectTasks").doc(t.id), t);
     });
 
     await batch.commit();
@@ -628,12 +627,12 @@ async function runTests() {
     assert(projDoc.exists, "Project document created atomically");
     assert(projDoc.data().templateId === "starter_meeting_followup", "Project references source template ID");
 
-    // Verify Dual-Written Tasks
+    // Verify Canonical-Only Tasks (no projectTasks mirror created)
     const tasksInTasksCol = await db.collection("tasks").where("projectId", "==", newProjectId).get();
     assert(tasksInTasksCol.size === 4, "All 4 tasks written to 'tasks' collection");
 
     const tasksInProjectTasksCol = await db.collection("projectTasks").where("projectId", "==", newProjectId).get();
-    assert(tasksInProjectTasksCol.size === 4, "All 4 tasks dual-written to 'projectTasks' collection");
+    assert(tasksInProjectTasksCol.size === 0, "0 tasks written to 'projectTasks' collection (canonical-only)");
 
     // Verify UTC Date Offsets Grounding
     const task1 = instantiatedTasks.find(t => t.title.includes("Review Meeting Summary"));
@@ -658,9 +657,11 @@ async function runTests() {
     assert(task2.assigneeEmail === "pm@example.com", "Task 2 correctly assigned to Project Manager");
     assert(task3.assigneeEmail === "dev@example.com", "Task 3 correctly assigned to Dana Developer");
 
-    // Verify Batch Size Safeguard (< 500 writes)
-    const taskCount = 250;
-    const totalWrites = 2 + (taskCount * 2);
+    // Verify Batch Size Safeguard (<= 500 canonical writes: 2 + taskCount)
+    const boundaryTaskCount = 498;
+    assert(2 + boundaryTaskCount === 500, "Boundary 498 tasks fits within 500-write batch limit");
+    const overTaskCount = 499;
+    const totalWrites = 2 + overTaskCount;
     const exceedsLimit = totalWrites > 500;
     assert(exceedsLimit === true, "Batch size limit (>500 writes) correctly detected for oversized templates");
   }

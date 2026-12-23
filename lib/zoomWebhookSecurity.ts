@@ -205,6 +205,29 @@ export function computeZoomProvenanceManifestId(externalMeetingId: string, insta
   }
   return `zoom_prov_${externalMeetingId.replace(/[^a-zA-Z0-9_\-]/g, "_")}`;
 }
+/**
+ * Normalizes an array of meeting participants into a deduplicated list of lowercase valid email addresses.
+ * Excludes invalid, empty, or missing email values.
+ */
+export function extractNormalizedParticipantEmails(
+  participants?: Array<{ email?: string | null } | null | undefined> | null
+): string[] {
+  if (!Array.isArray(participants) || participants.length === 0) {
+    return [];
+  }
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  const set = new Set<string>();
+  for (const p of participants) {
+    if (p && typeof p.email === 'string') {
+      const normalized = p.email.trim().toLowerCase();
+      if (normalized && emailRegex.test(normalized)) {
+        set.add(normalized);
+      }
+    }
+  }
+  return Array.from(set);
+}
+
 
 /**
  * Validates and extracts Zoom meeting event payload details.
@@ -514,6 +537,7 @@ export async function processZoomWebhookEvent(
       },
       provenanceManifestId: manifestId,
       status: "ingested",
+      participantEmails: extractNormalizedParticipantEmails(participants),
       updatedAt: nowIso
     };
 
@@ -570,12 +594,14 @@ export async function processZoomWebhookEvent(
         transaction.set(sessionDocRef, {
           ...sessionRecordUpdate,
           participants: mergedParticipants,
+          participantEmails: extractNormalizedParticipantEmails(mergedParticipants),
           createdAt: existingData.createdAt || nowIso
         }, { merge: true });
       } else {
         transaction.set(sessionDocRef, {
           ...sessionRecordUpdate,
           participants,
+          participantEmails: extractNormalizedParticipantEmails(participants),
           createdAt: nowIso
         }, { merge: true });
       }

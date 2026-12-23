@@ -531,7 +531,7 @@ const SubscriptionModal: React.FC<SubscriptionModalProps> = ({ isOpen, onClose, 
                               }`}
                             >
                               {plan.badge && (
-                                <div className="absolute top-[-12px] left-1/2 -translate-x-1/2 bg-echo-accent text-brand-primary text-[8px] font-black px-3 py-1 rounded-full uppercase tracking-widest shadow-md">
+                                <div className="absolute top-[-12px] left-1/2 -translate-x-1/2 bg-amber-400 text-slate-900 text-[8px] font-black px-3 py-1 rounded-full uppercase tracking-widest shadow-md">
                                   {plan.badge}
                                 </div>
                               )}
@@ -579,7 +579,7 @@ const SubscriptionModal: React.FC<SubscriptionModalProps> = ({ isOpen, onClose, 
                                 className={`w-full py-3 rounded-lg font-black tracking-[0.15em] text-[9px] uppercase transition-all shadow-md active:scale-95 ${
                                   isCurrent
                                     ? (plan.highlighted ? 'bg-white/20 text-white cursor-default' : 'bg-slate-50 text-slate-400 cursor-default border border-slate-200')
-                                    : (plan.highlighted ? 'bg-echo-accent text-brand-primary hover:bg-white' : 'bg-brand-primary text-white hover:bg-brand-secondary')
+                                    : (plan.highlighted ? 'bg-amber-400 text-slate-900 font-bold hover:bg-amber-300' : 'bg-brand-primary text-slate-900 font-bold hover:bg-blue-400')
                                 }`}
                               >
                                 {loading && !isCurrent ? '...' : ctaText}

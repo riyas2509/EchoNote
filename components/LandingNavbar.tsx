@@ -176,7 +176,7 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
                       setIsMobileMenuOpen(false);
                       onGoToDashboard?.();
                     }}
-                    className="bg-brand-primary text-slate-900 text-center py-3.5 rounded-xl font-bold uppercase tracking-wider text-[12px] shadow-sm"
+                    className="bg-brand-primary text-slate-900 text-center py-3.5 rounded-xl font-bold uppercase tracking-wider text-[12px] shadow-sm hover:bg-blue-400 transition-all"
                   >
                     Go to Dashboard
                   </button>
@@ -186,7 +186,7 @@ export const LandingNavbar: React.FC<LandingNavbarProps> = ({
                       setIsMobileMenuOpen(false);
                       onStartFree?.();
                     }}
-                    className="bg-brand-primary text-slate-900 text-center py-3.5 rounded-xl font-bold uppercase tracking-wider text-[12px] shadow-sm"
+                    className="bg-brand-primary text-slate-900 text-center py-3.5 rounded-xl font-bold uppercase tracking-wider text-[12px] shadow-sm hover:bg-blue-400 transition-all"
                   >
                     Get Started Free
                   </button>

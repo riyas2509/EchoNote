@@ -78,7 +78,7 @@ const testPaths = [
   { path: '/api/tasks', expectedDest: 'https://echonote-zfo2izdqla-uw.a.run.app/api/tasks', shouldProxy: true },
   { path: '/api/search-history', expectedDest: 'https://echonote-zfo2izdqla-uw.a.run.app/api/search-history', shouldProxy: true },
   { path: '/api/projects/proj_123/search', expectedDest: 'https://echonote-zfo2izdqla-uw.a.run.app/api/projects/proj_123/search', shouldProxy: true },
-  { path: '/api/recordings/rec_999/trim', expectedDest: 'https://echonote-zfo2izdqla-uw.a.run.app/api/recordings/rec_999/trim', shouldProxy: true },
+  { path: '/api/recordings/rec_999/transcript', expectedDest: 'https://echonote-zfo2izdqla-uw.a.run.app/api/recordings/rec_999/transcript', shouldProxy: true },
   { path: '/', expectedDest: '/index.html', shouldProxy: false },
   { path: '/app', expectedDest: '/index.html', shouldProxy: false },
   { path: '/join', expectedDest: '/index.html', shouldProxy: false },

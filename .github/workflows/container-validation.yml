@@ -2,7 +2,11 @@ name: EchoNote Container Build and Runtime Validation
 
 on:
   push:
-    branches: [main, master]
+    branches:
+      - main
+      - master
+      - 'integration/**'
+      - 'audit/**'
   pull_request:
     branches: [main, master]
   workflow_dispatch:
@@ -14,7 +18,7 @@ jobs:
   validate-container:
     name: Build & Validate Linux Container Runtime
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
 
     steps:
       - name: Checkout Source Code
@@ -24,21 +28,28 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: 'npm'
 
-      - name: Install Dependencies
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install Dependencies from Committed npm Lockfile
         run: npm ci
 
       - name: TypeScript Type Checking
-        run: npx tsc --noEmit
+        run: bunx tsc --noEmit
 
       - name: Application Production Build
-        run: npm run build
+        run: bun run build
 
       - name: Run Focused Container Architecture & Startup Audit Tests
         run: |
-          npx tsx tests/test_ah192_container_validation.ts
-          npx tsx tests/test_ah193_container_ci_readiness.ts
+          bunx tsx tests/test_ah192_container_validation.ts
+          bunx tsx tests/test_ah193_container_ci_readiness.ts
+          bunx tsx tests/test_dockerfile_and_tag_safety.ts
+          bunx tsx tests/test_audio_utils_executable_resolution.ts
+
+      - name: Run Full Hermetic Regression Suite
+        run: bun run test
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -114,6 +125,212 @@ jobs:
             exit 1
           fi
           echo "✅ Negative path verified (returned HTTP 404)."
+
+      - name: Verify Container User Identity and Non-Root Privileges
+        run: |
+          echo "Checking container user identity..."
+          USER_NAME=$(docker exec echonote-test-instance whoami)
+          USER_ID=$(docker exec echonote-test-instance id -u)
+          echo "Container running as user: $USER_NAME (UID: $USER_ID)"
+          if [ "$USER_NAME" != "node" ]; then
+            echo "❌ Expected user 'node', got '$USER_NAME'"
+            exit 1
+          fi
+          if [ "$USER_ID" -ne 1000 ]; then
+            echo "❌ Expected UID 1000, got '$USER_ID'"
+            exit 1
+          fi
+          echo "✅ Container user verified as 'node' (UID: 1000)."
+
+      - name: Verify In-Container FFmpeg/FFprobe Environment Variables
+        run: |
+          echo "Verifying environment variables..."
+          docker exec echonote-test-instance sh -c '
+            echo "FFMPEG_PATH: $FFMPEG_PATH"
+            echo "FFPROBE_PATH: $FFPROBE_PATH"
+            echo "FFMPEG_BIN: $FFMPEG_BIN"
+            [ "$FFMPEG_PATH" = "/usr/bin/ffmpeg" ] || { echo "❌ FFMPEG_PATH mismatch"; exit 1; }
+            [ "$FFPROBE_PATH" = "/usr/bin/ffprobe" ] || { echo "❌ FFPROBE_PATH mismatch"; exit 1; }
+            [ "$FFMPEG_BIN" = "/usr/bin/ffmpeg" ] || { echo "❌ FFMPEG_BIN mismatch"; exit 1; }
+          '
+          echo "✅ Environment variables verified."
+
+      - name: Verify In-Container FFmpeg and FFprobe Binary Execution
+        run: |
+          echo "Verifying /usr/bin/ffmpeg version..."
+          docker exec echonote-test-instance /usr/bin/ffmpeg -version | head -n 3
+          echo "Verifying /usr/bin/ffprobe version..."
+          docker exec echonote-test-instance /usr/bin/ffprobe -version | head -n 3
+          echo "✅ FFmpeg and FFprobe binary execution verified."
+
+      - name: Verify Non-Root File System /tmp Writability
+        run: |
+          echo "Testing non-root write access to /tmp..."
+          docker exec echonote-test-instance sh -c '
+            TMP_FILE="/tmp/ci_write_test_$$"
+            touch "$TMP_FILE" || { echo "❌ Failed to touch $TMP_FILE"; exit 1; }
+            [ -f "$TMP_FILE" ] || { echo "❌ File was not created"; exit 1; }
+            rm "$TMP_FILE" || { echo "❌ Failed to remove $TMP_FILE"; exit 1; }
+            [ ! -f "$TMP_FILE" ] || { echo "❌ File still exists"; exit 1; }
+          '
+          echo "✅ /tmp filesystem writability verified for non-root node user."
+
+      - name: Verify In-Container ffmpeg-static Module Resolution
+        run: |
+          echo "Verifying ffmpeg-static resolution inside container..."
+          docker exec echonote-test-instance node -e "
+            const assert = require('assert');
+            const p = require('ffmpeg-static');
+            console.log('require(\"ffmpeg-static\") returned:', p);
+            assert.strictEqual(p, '/usr/bin/ffmpeg', 'ffmpeg-static must resolve to /usr/bin/ffmpeg');
+          "
+          echo "✅ ffmpeg-static module resolution verified."
+
+      - name: Run In-Container Synthetic Audio Trimming and Cleanup Smoke Test
+        run: |
+          echo "Running in-container audio trimming and file cleanup smoke test..."
+          docker exec -i echonote-test-instance node << 'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const os = require('os');
+          const assert = require('assert');
+          const ffmpeg = require('fluent-ffmpeg');
+
+          ffmpeg.setFfmpegPath(process.env.FFMPEG_PATH || '/usr/bin/ffmpeg');
+          ffmpeg.setFfprobePath(process.env.FFPROBE_PATH || '/usr/bin/ffprobe');
+
+          function createSyntheticWav(durationSeconds = 5, sampleRate = 16000, numChannels = 1) {
+            const bytesPerSample = 2;
+            const blockAlign = numChannels * bytesPerSample;
+            const byteRate = sampleRate * blockAlign;
+            const numSamples = Math.floor(sampleRate * durationSeconds);
+            const dataSize = numSamples * blockAlign;
+            const buffer = Buffer.alloc(44 + dataSize);
+
+            buffer.write('RIFF', 0);
+            buffer.writeUInt32LE(36 + dataSize, 4);
+            buffer.write('WAVE', 8);
+            buffer.write('fmt ', 12);
+            buffer.writeUInt32LE(16, 16);
+            buffer.writeUInt16LE(1, 20); // PCM format
+            buffer.writeUInt16LE(numChannels, 22);
+            buffer.writeUInt32LE(sampleRate, 24);
+            buffer.writeUInt32LE(byteRate, 28);
+            buffer.writeUInt16LE(blockAlign, 32);
+            buffer.writeUInt16LE(16, 34); // 16-bit
+            buffer.write('data', 36);
+            buffer.writeUInt32LE(dataSize, 40);
+
+            for (let i = 0; i < numSamples; i++) {
+              const t = i / sampleRate;
+              const sample = Math.round(Math.sin(2 * Math.PI * 440 * t) * 16000);
+              buffer.writeInt16LE(sample, 44 + i * blockAlign);
+            }
+            return buffer;
+          }
+
+          async function testTrimming() {
+            const tmpIn = path.join(os.tmpdir(), `ci_synthetic_in_${Date.now()}.wav`);
+            const tmpOut = path.join(os.tmpdir(), `ci_synthetic_out_${Date.now()}.wav`);
+
+            try {
+              const inputBuf = createSyntheticWav(5);
+              fs.writeFileSync(tmpIn, inputBuf);
+
+              await new Promise((resolve, reject) => {
+                ffmpeg(tmpIn)
+                  .setStartTime(1)
+                  .setDuration(2)
+                  .toFormat('wav')
+                  .audioCodec('pcm_s16le')
+                  .audioFrequency(16000)
+                  .audioChannels(1)
+                  .on('error', (err, stdout, stderr) => {
+                    console.error('FFmpeg execution error:', err.message);
+                    if (stderr) console.error('FFmpeg stderr:', stderr.slice(-300));
+                    reject(err);
+                  })
+                  .on('end', resolve)
+                  .save(tmpOut);
+              });
+
+              assert(fs.existsSync(tmpOut), 'Trimmed output file must exist');
+              const outBuf = fs.readFileSync(tmpOut);
+              assert(outBuf.length > 0, 'Trimmed output buffer must not be empty');
+              assert.strictEqual(outBuf.subarray(0, 4).toString(), 'RIFF', 'Output header must start with RIFF');
+              assert.strictEqual(outBuf.subarray(8, 12).toString(), 'WAVE', 'Output header must contain WAVE');
+              assert(outBuf.length < inputBuf.length, 'Trimmed buffer must be smaller than 5-second input buffer');
+              console.log(`Trim smoke test succeeded: input=${inputBuf.length}B -> output=${outBuf.length}B`);
+            } finally {
+              if (fs.existsSync(tmpIn)) fs.unlinkSync(tmpIn);
+              if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+            }
+
+            assert(!fs.existsSync(tmpIn), 'Temporary input file must be cleaned up');
+            assert(!fs.existsSync(tmpOut), 'Temporary output file must be cleaned up');
+            console.log('Temporary audio files cleanly unlinked.');
+          }
+
+          testTrimming().catch(err => {
+            console.error('Trim smoke test failed:', err);
+            process.exit(1);
+          });
+          EOF
+          echo "✅ Audio trimming and cleanup smoke test passed."
+
+      - name: Verify In-Container Audio Processing Error Handling and Cleanup
+        run: |
+          echo "Testing error handling and temp file cleanup on corrupt audio..."
+          docker exec -i echonote-test-instance node << 'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const os = require('os');
+          const assert = require('assert');
+          const ffmpeg = require('fluent-ffmpeg');
+
+          ffmpeg.setFfmpegPath(process.env.FFMPEG_PATH || '/usr/bin/ffmpeg');
+
+          async function testCorruptInput() {
+            const tmpIn = path.join(os.tmpdir(), `ci_corrupt_in_${Date.now()}.wav`);
+            const tmpOut = path.join(os.tmpdir(), `ci_corrupt_out_${Date.now()}.wav`);
+            let caughtError = false;
+
+            try {
+              fs.writeFileSync(tmpIn, Buffer.from('corrupt non-audio content 1234567890'));
+
+              await new Promise((resolve, reject) => {
+                ffmpeg(tmpIn)
+                  .setStartTime(1)
+                  .setDuration(2)
+                  .toFormat('wav')
+                  .on('error', (err) => {
+                    caughtError = true;
+                    resolve();
+                  })
+                  .on('end', () => {
+                    reject(new Error('Expected corrupt audio to fail FFmpeg processing'));
+                  })
+                  .save(tmpOut);
+              });
+
+              assert(caughtError, 'Expected FFmpeg to reject corrupt audio input');
+              console.log('Corrupt input correctly rejected by FFmpeg.');
+            } finally {
+              if (fs.existsSync(tmpIn)) fs.unlinkSync(tmpIn);
+              if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+            }
+
+            assert(!fs.existsSync(tmpIn), 'Corrupt input temp file must be cleaned up');
+            assert(!fs.existsSync(tmpOut), 'Partial output temp file must be cleaned up');
+            console.log('Error cleanup verified: no leaked files in /tmp.');
+          }
+
+          testCorruptInput().catch(err => {
+            console.error('Corrupt audio handling test failed:', err);
+            process.exit(1);
+          });
+          EOF
+          echo "✅ Error handling and temporary file cleanup verified."
 
       - name: Verify Graceful Shutdown & Cleanup
         if: always()

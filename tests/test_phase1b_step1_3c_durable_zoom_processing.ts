@@ -166,6 +166,19 @@ class MockStorageBucket {
       },
       exists: async (): Promise<[boolean]> => {
         return [this.storedFiles.has(path)];
+      },
+      getMetadata: async (): Promise<[any]> => {
+        const entry = this.storedFiles.get(path);
+        if (!entry) {
+          throw new Error(`Object not found: ${path}`);
+        }
+        return [{
+          name: path,
+          size: entry.buffer.length,
+          generation: '1',
+          contentType: entry.metadata?.contentType ?? 'audio/mp4',
+          metadata: entry.metadata?.metadata ?? {},
+        }];
       }
     };
   }
@@ -451,9 +464,20 @@ async function runDurableProcessingTests() {
 
     const jobId = computeZoomImportJobId("98765432107", "uuid-durable-07", "rec-file-07");
     const existingStoragePath = "recordings/user-07/rec_test_07/zoom_98765432107_rec-file-07.m4a";
+    const existingWriterId = `zoom_writer_${jobId}`;
+    const existingLifecycleId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
-    // Pre-populate mock storage with file bytes
-    await bucket.file(existingStoragePath).save(Buffer.from("existing-audio-bytes"));
+    // Pre-populate mock storage with file bytes and required ownership metadata
+    await bucket.file(existingStoragePath).save(Buffer.from("existing-audio-bytes"), {
+      metadata: {
+        contentType: "audio/mp4",
+        metadata: {
+          writerId: existingWriterId,
+          recordingId: "rec_test_07",
+          lifecycleId: existingLifecycleId,
+        },
+      },
+    });
 
     // Pre-populate Firestore job in 'stored' state (interrupted before transcription)
     await db.collection("zoom_import_jobs").doc(jobId).set({
@@ -466,6 +490,8 @@ async function runDurableProcessingTests() {
       fileSize: 20,
       status: "stored",
       recordingId: "rec_test_07",
+      recordingLifecycleId: existingLifecycleId,
+      writerId: existingWriterId,
       storagePath: existingStoragePath,
       userId: "user-07",
       leaseExpiresAt: null,

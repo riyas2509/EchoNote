@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useLayoutEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Globe, 
@@ -22,11 +22,28 @@ import {
   Database, 
   Power,
   Shield,
-  FileText
+  FileText,
+  Mic,
+  HardDrive,
+  AlertCircle
 } from 'lucide-react';
 import { auth } from '../firebase';
 import { logAction } from '../services/auditService';
-import { getApiBaseUrl, getAuthHeaders, parseApiResponse } from '../lib/apiClient';
+import {
+  getApiBaseUrl,
+  getAuthHeaders,
+  parseApiResponse,
+  resolveZoomWebhookUrl,
+  maskHistoricalTeamsWebhookUrl
+} from '../lib/apiClient';
+import {
+  getAuthUrl,
+  getConnectionStatus,
+  disconnectCredential,
+  GoogleDriveConnectionStatusResponse,
+  GoogleDriveCredentialSummary
+} from '../services/googleDriveClient';
+import { GoogleDriveFolderManager } from './GoogleDriveFolderManager';
 import { Toaster, toast } from 'sonner';
 
 interface IntegrationsViewProps {
@@ -48,6 +65,8 @@ interface IntegrationItem {
   icon: React.ReactNode;
   brandColor: string;
   docsUrl: string;
+  isPlanned?: boolean;
+  phase?: string;
 }
 
 export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization, userProfile }) => {
@@ -55,6 +74,228 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
   const [integrationStates, setIntegrationStates] = useState<Record<string, { enabled: boolean; status: 'connected' | 'disconnected'; config: any }>>({});
   const [loading, setLoading] = useState(true);
   const [configuringId, setConfiguringId] = useState<string | null>(null);
+
+  // Google Drive connection status state (Milestone 2C.2 & 2C.2.2)
+  const [googleDriveStatus, setGoogleDriveStatus] = useState<GoogleDriveConnectionStatusResponse | null>(null);
+  const [googleDriveStatusOrgId, setGoogleDriveStatusOrgId] = useState<string | null>(null);
+  const [googleDriveLoading, setGoogleDriveLoading] = useState<boolean>(true);
+  const [googleDriveError, setGoogleDriveError] = useState<string | null>(null);
+
+  // Google Drive connect and disconnect state (Milestone 2C.3 & 2C.3.2)
+  const [connectLoading, setConnectLoading] = useState<boolean>(false);
+  const [disconnectingId, setDisconnectingId] = useState<string | null>(null);
+  const [confirmDisconnectState, setConfirmDisconnectState] = useState<{
+    cred: GoogleDriveCredentialSummary;
+    orgId: string;
+  } | null>(null);
+
+  // Persistent component-level lifecycle, request-generation, action-generation, and ownership-aware lock guards (Milestone 2C.2.2 - 2C.3.2)
+  const isMountedRef = useRef<boolean>(true);
+  const requestGenerationRef = useRef<number>(0);
+  const actionGenerationRef = useRef<number>(0);
+  const disconnectLockSeqRef = useRef<number>(0);
+  const disconnectLocksRef = useRef<Map<string, number>>(new Map());
+  const latestOrgIdRef = useRef<string | undefined>(organization?.id);
+
+  useLayoutEffect(() => {
+    latestOrgIdRef.current = organization?.id;
+    actionGenerationRef.current += 1;
+    disconnectLocksRef.current.clear();
+  }, [organization?.id]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      requestGenerationRef.current += 1;
+      actionGenerationRef.current += 1;
+      disconnectLocksRef.current.clear();
+    };
+  }, []);
+
+  const fetchGoogleDriveStatus = useCallback(async () => {
+    const targetOrgId = latestOrgIdRef.current;
+    if (!targetOrgId) {
+      setGoogleDriveLoading(false);
+      return;
+    }
+
+    const currentGen = ++requestGenerationRef.current;
+
+    setGoogleDriveLoading(true);
+    setGoogleDriveError(null);
+
+    try {
+      const res = await getConnectionStatus(targetOrgId);
+      if (!isMountedRef.current || currentGen !== requestGenerationRef.current || targetOrgId !== latestOrgIdRef.current) {
+        return;
+      }
+
+      if (res.ok && res.data) {
+        setGoogleDriveStatus(res.data);
+        setGoogleDriveStatusOrgId(targetOrgId);
+        setGoogleDriveError(null);
+      } else {
+        setGoogleDriveStatus(null);
+        setGoogleDriveStatusOrgId(targetOrgId);
+        setGoogleDriveError(res.error || 'Failed to retrieve Google Drive connection status.');
+      }
+    } catch (err: any) {
+      if (!isMountedRef.current || currentGen !== requestGenerationRef.current || targetOrgId !== latestOrgIdRef.current) {
+        return;
+      }
+      setGoogleDriveStatus(null);
+      setGoogleDriveStatusOrgId(targetOrgId);
+      setGoogleDriveError(err?.message || 'An unexpected error occurred while fetching Google Drive status.');
+    } finally {
+      if (isMountedRef.current && currentGen === requestGenerationRef.current && targetOrgId === latestOrgIdRef.current) {
+        setGoogleDriveLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    setGoogleDriveStatus(null);
+    setGoogleDriveStatusOrgId(null);
+    setGoogleDriveError(null);
+    setConfirmDisconnectState(null);
+    setDisconnectingId(null);
+    setConnectLoading(false);
+    fetchGoogleDriveStatus();
+    return () => {
+      requestGenerationRef.current += 1;
+      actionGenerationRef.current += 1;
+      disconnectLocksRef.current.clear();
+    };
+  }, [organization?.id, fetchGoogleDriveStatus]);
+
+  const handleConnectGoogleDrive = async () => {
+    const targetOrgId = latestOrgIdRef.current;
+    if (!targetOrgId) {
+      toast.error('No organization selected.');
+      return;
+    }
+
+    const currentActionGen = actionGenerationRef.current;
+    setConnectLoading(true);
+
+    try {
+      const res = await getAuthUrl(targetOrgId, '/app');
+      if (
+        !isMountedRef.current ||
+        targetOrgId !== latestOrgIdRef.current ||
+        currentActionGen !== actionGenerationRef.current
+      ) {
+        return;
+      }
+
+      if (!res.ok || !res.data?.url || typeof res.data.url !== 'string') {
+        throw new Error(res.error || 'Failed to generate Google Drive authorization URL.');
+      }
+
+      // Validate the Google OAuth authorization URL before navigation
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(res.data.url);
+      } catch {
+        throw new Error('Invalid authorization URL received from server.');
+      }
+
+      const isValidGoogleAuthUrl =
+        parsedUrl.protocol === 'https:' &&
+        parsedUrl.hostname === 'accounts.google.com' &&
+        parsedUrl.pathname === '/o/oauth2/v2/auth';
+
+      if (!isValidGoogleAuthUrl) {
+        throw new Error('Untrusted or malformed authorization URL received from server.');
+      }
+
+      // Safe navigation: Redirect to the validated Google OAuth authorization page
+      window.location.assign(parsedUrl.toString());
+    } catch (err: any) {
+      if (
+        !isMountedRef.current ||
+        targetOrgId !== latestOrgIdRef.current ||
+        currentActionGen !== actionGenerationRef.current
+      ) {
+        return;
+      }
+      toast.error(err?.message || 'Failed to start Google Drive connection.');
+    } finally {
+      if (
+        isMountedRef.current &&
+        targetOrgId === latestOrgIdRef.current &&
+        currentActionGen === actionGenerationRef.current
+      ) {
+        setConnectLoading(false);
+      }
+    }
+  };
+
+  const handleDisconnectGoogleDrive = async (
+    cred: GoogleDriveCredentialSummary,
+    sourceOrgId?: string
+  ) => {
+    if (!cred?.id) return;
+
+    // Verify organization context has not shifted between modal selection and execution
+    const targetOrgId = latestOrgIdRef.current;
+    if (!targetOrgId || (sourceOrgId && sourceOrgId !== targetOrgId)) {
+      toast.error('Organization context changed. Please re-confirm.');
+      setConfirmDisconnectState(null);
+      return;
+    }
+
+    // Synchronous ownership-aware lock acquisition (Milestone 2C.3.2)
+    if (disconnectLocksRef.current.has(cred.id)) return;
+    const lockToken = ++disconnectLockSeqRef.current;
+    disconnectLocksRef.current.set(cred.id, lockToken);
+
+    const currentActionGen = actionGenerationRef.current;
+    setDisconnectingId(cred.id);
+
+    try {
+      const res = await disconnectCredential(cred.id, targetOrgId);
+      if (
+        !isMountedRef.current ||
+        targetOrgId !== latestOrgIdRef.current ||
+        currentActionGen !== actionGenerationRef.current
+      ) {
+        return;
+      }
+
+      if (!res.ok) {
+        throw new Error(res.error || 'Failed to disconnect Google Drive account.');
+      }
+
+      toast.success('Google Drive account disconnected. Monitored folders have been paused.');
+      setConfirmDisconnectState(null);
+
+      // Refresh connection status using existing guarded callback
+      await fetchGoogleDriveStatus();
+    } catch (err: any) {
+      if (
+        !isMountedRef.current ||
+        targetOrgId !== latestOrgIdRef.current ||
+        currentActionGen !== actionGenerationRef.current
+      ) {
+        return;
+      }
+      toast.error(err?.message || 'Failed to disconnect Google Drive account.');
+    } finally {
+      // Release the lock ONLY if the stored lock still belongs to this exact request (Milestone 2C.3.2)
+      if (disconnectLocksRef.current.get(cred.id) === lockToken) {
+        disconnectLocksRef.current.delete(cred.id);
+      }
+      if (
+        isMountedRef.current &&
+        targetOrgId === latestOrgIdRef.current &&
+        currentActionGen === actionGenerationRef.current
+      ) {
+        setDisconnectingId(null);
+      }
+    }
+  };
 
   // States for webhooks
   const [webhooks, setWebhooks] = useState<any[]>([]);
@@ -83,13 +324,13 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
 
   const availableIntegrations: IntegrationItem[] = [
     {
-      id: 'google-workspace',
-      name: 'Google Workspace',
-      description: 'Sync and export transcripts, summaries, and smart action items directly to Google Drive & Docs.',
+      id: 'google-drive',
+      name: 'Google Drive',
+      description: 'Connect Google Drive to automatically monitor meeting recordings folders and ingest audio files for transcription and intelligence.',
       category: 'productivity',
-      icon: <Globe className="text-emerald-600" size={20} />,
+      icon: <HardDrive className="text-emerald-600" size={20} />,
       brandColor: 'border-l-emerald-500 bg-emerald-50/10',
-      docsUrl: 'https://workspace.google.com'
+      docsUrl: 'https://support.google.com/drive'
     },
     {
       id: 'microsoft-365',
@@ -111,30 +352,34 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
     },
     {
       id: 'zoom',
-      name: 'Zoom',
-      description: 'Auto-import Zoom cloud recordings, generating transcripts and intelligence analysis instantly.',
+      name: 'Zoom Cloud Recordings',
+      description: 'Auto-import Zoom cloud recordings via Server-to-Server OAuth and webhook subscriptions, generating transcripts and decision extraction.',
       category: 'video',
       icon: <Video className="text-sky-600" size={20} />,
       brandColor: 'border-l-sky-500 bg-sky-50/10',
-      docsUrl: 'https://zoom.us'
+      docsUrl: 'https://marketplace.zoom.us'
     },
     {
       id: 'google-meet',
-      name: 'Google Meet',
-      description: 'Leverage our real-time recorder plugin to automatically capture and process Google Meet sessions.',
+      name: 'Google Meet — Google Drive Sync',
+      description: 'Import recorded Google Meet sessions from your Google Drive Meet Recordings folder. Integration is planned for Phase 2.',
       category: 'video',
       icon: <Video className="text-teal-600" size={20} />,
       brandColor: 'border-l-teal-500 bg-teal-50/10',
-      docsUrl: 'https://meet.google.com'
+      docsUrl: 'https://meet.google.com',
+      isPlanned: true,
+      phase: 'Phase 2'
     },
     {
       id: 'microsoft-teams',
-      name: 'Microsoft Teams',
-      description: 'Live-feed integration for Teams video calls, processing meetings in secure corporate workspaces.',
+      name: 'Microsoft Teams — OneDrive & SharePoint Sync',
+      description: 'Import recorded Teams meetings through Microsoft Graph from OneDrive and SharePoint. Integration is planned for Phase 2.',
       category: 'video',
       icon: <Video className="text-indigo-600" size={20} />,
       brandColor: 'border-l-indigo-500 bg-indigo-50/10',
-      docsUrl: 'https://microsoft.com/microsoft-teams'
+      docsUrl: 'https://microsoft.com/microsoft-teams',
+      isPlanned: true,
+      phase: 'Phase 2'
     },
     {
       id: 'zapier',
@@ -255,10 +500,18 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
 
   const handleToggleIntegration = async (id: string, currentEnabled: boolean) => {
     try {
+      if (id === 'google-drive') {
+        return; // Google Drive uses dedicated OAuth authorization flow
+      }
+
+      const item = availableIntegrations.find(i => i.id === id);
+      if (item?.isPlanned) {
+        toast.info(`"${item.name}" is planned for Phase 2 and cannot be activated yet.`);
+        return;
+      }
+
       const nextEnabled = !currentEnabled;
       const nextStatus = nextEnabled ? 'connected' : 'disconnected';
-      const item = availableIntegrations.find(i => i.id === id);
-
       const existingConfig = integrationStates[id]?.config || {};
 
       if (!auth?.currentUser) {
@@ -316,6 +569,9 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
   };
 
   const handleOpenConfig = (id: string) => {
+    if (id === 'google-drive') {
+      return; // Google Drive uses direct OAuth flow, not drawer configuration
+    }
     setConfiguringId(id);
     const existingConfig = integrationStates[id]?.config || {};
     setFormData(existingConfig);
@@ -327,6 +583,11 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
 
     try {
       const item = availableIntegrations.find(i => i.id === configuringId);
+      if (item?.isPlanned) {
+        toast.info(`"${item.name}" is planned for Phase 2 and cannot be configured yet.`);
+        setConfiguringId(null);
+        return;
+      }
 
       if (!auth?.currentUser) {
         // Guest Mode: Update local state only
@@ -844,6 +1105,28 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
         </div>
       </div>
 
+      {/* Phase 1 Local & Direct Audio Banner */}
+      <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+        <div className="flex items-start gap-3.5">
+          <div className="p-2.5 bg-indigo-50 border border-indigo-150 rounded-xl text-indigo-600 shrink-0 mt-0.5 sm:mt-0">
+            <Mic size={20} />
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                Direct Audio Upload & Local Microphone Recording
+              </h3>
+              <span className="text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                Phase 1 Active
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-600 font-medium leading-relaxed max-w-3xl">
+              EchoNote currently supports in-browser microphone capture for live in-person conversations and drag-and-drop audio uploads (MP3, WAV, M4A, AAC). To record or upload directly, navigate to the <strong className="text-slate-800">Record & Transcribe</strong> workflow in the top navigation.
+            </p>
+          </div>
+        </div>
+      </div>
+
       {/* Grid Subtab Selectors */}
       <div className="flex flex-wrap gap-1 bg-slate-100 p-1 rounded-xl self-start">
         {[
@@ -870,6 +1153,201 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
       {/* Active Bento Integration Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {filteredIntegrations.map(item => {
+          if (item.id === 'google-drive') {
+            // Render-time organization scope check (Milestone 2C.2.2)
+            const isOrgMatch = Boolean(organization?.id && googleDriveStatusOrgId === organization.id);
+            const isEffectiveLoading = organization?.id ? (googleDriveLoading || !isOrgMatch) : false;
+            const effectiveStatus = isOrgMatch ? googleDriveStatus : null;
+            const effectiveError = isOrgMatch ? googleDriveError : null;
+
+            const activeGoogleDriveCreds = (effectiveStatus?.credentials || []).filter(c => c.status === 'active');
+            const isGoogleDriveConnected = Boolean(isOrgMatch && effectiveStatus?.connected && activeGoogleDriveCreds.length > 0);
+
+            return (
+              <motion.div
+                key={item.id}
+                layout
+                className={`border border-slate-200/80 hover:border-slate-300 rounded-2xl p-5 flex flex-col justify-between bg-white shadow-sm hover:shadow-md transition-all duration-300 border-l-4 ${item.brandColor}`}
+              >
+                <div className="space-y-4">
+                  {/* Card Header */}
+                  <div className="flex justify-between items-start">
+                    <div className="p-2.5 bg-white border border-slate-100 rounded-xl shadow-inner">
+                      {item.icon}
+                    </div>
+
+                    {/* Status Badge */}
+                    <div className="flex items-center gap-2">
+                      {isEffectiveLoading ? (
+                        <span className="text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200 flex items-center gap-1">
+                          <RefreshCw size={10} className="animate-spin" />
+                          Checking...
+                        </span>
+                      ) : effectiveError ? (
+                        <span className="text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
+                          Status Unavailable
+                        </span>
+                      ) : isGoogleDriveConnected ? (
+                        <span className="text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-100 flex items-center gap-1">
+                          <Check size={10} />
+                          Connected
+                        </span>
+                      ) : (
+                        <span className="text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 border border-slate-200">
+                          Disconnected
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Info Text */}
+                  <div className="space-y-1">
+                    <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">{item.name}</h3>
+                    <p className="text-[10px] text-slate-500 font-medium leading-relaxed">
+                      {item.description}
+                    </p>
+                  </div>
+
+                  {/* Live Connection Details */}
+                  {isEffectiveLoading ? (
+                    <div className="rounded-xl border border-slate-100 bg-slate-50/50 p-3 text-[11px] text-slate-500 flex items-center gap-2">
+                      <RefreshCw size={12} className="animate-spin text-slate-400 shrink-0" />
+                      <span>Checking Google Drive connection status...</span>
+                    </div>
+                  ) : effectiveError ? (
+                    <div className="rounded-xl border border-rose-200 bg-rose-50/50 p-3 space-y-2">
+                      <div className="flex items-center gap-1.5 text-[11px] font-bold text-rose-700">
+                        <AlertCircle size={13} className="shrink-0" />
+                        <span>Failed to check status</span>
+                      </div>
+                      <p className="text-[10px] text-rose-600 leading-normal">{effectiveError}</p>
+                      <button
+                        type="button"
+                        onClick={() => fetchGoogleDriveStatus()}
+                        className="px-2.5 py-1 bg-white border border-rose-300 hover:bg-rose-50 rounded-lg text-[10px] font-bold text-rose-700 flex items-center gap-1 transition-all shadow-sm"
+                      >
+                        <RefreshCw size={10} />
+                        Retry
+                      </button>
+                    </div>
+                  ) : isGoogleDriveConnected ? (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
+                          Connected Account{activeGoogleDriveCreds.length > 1 ? 's' : ''}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={connectLoading}
+                          onClick={handleConnectGoogleDrive}
+                          className="text-[9px] font-bold uppercase tracking-wider text-emerald-700 hover:text-emerald-800 hover:underline flex items-center gap-1 disabled:opacity-50"
+                          title="Connect another Google Drive account"
+                        >
+                          {connectLoading ? (
+                            <RefreshCw size={10} className="animate-spin" />
+                          ) : (
+                            <Plus size={10} />
+                          )}
+                          Add Account
+                        </button>
+                      </div>
+                      <div className="space-y-1.5">
+                        {activeGoogleDriveCreds.map((cred) => (
+                          <div
+                            key={cred.id}
+                            className="flex items-center justify-between p-2.5 rounded-xl border border-emerald-100 bg-emerald-50/40 text-[11px]"
+                          >
+                            <div className="min-w-0 pr-2">
+                              <div className="font-semibold text-emerald-950 truncate max-w-[170px]" title={cred.connectedAccountEmail || 'Connected Google Account'}>
+                                {cred.connectedAccountEmail || 'Connected Google Account'}
+                              </div>
+                              <div className="text-[9px] font-bold text-emerald-600 uppercase tracking-wider">
+                                Active
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={disconnectingId === cred.id}
+                              onClick={() => {
+                                if (organization?.id) {
+                                  setConfirmDisconnectState({ cred, orgId: organization.id });
+                                }
+                              }}
+                              className="px-2 py-1 bg-white hover:bg-rose-50 text-rose-600 hover:text-rose-700 border border-rose-200 hover:border-rose-300 rounded-lg text-[9px] font-bold uppercase tracking-wider transition-all shadow-sm shrink-0 flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
+                              title={`Disconnect ${cred.connectedAccountEmail || 'this account'}`}
+                            >
+                              {disconnectingId === cred.id ? (
+                                <RefreshCw size={10} className="animate-spin" />
+                              ) : (
+                                <Power size={10} />
+                              )}
+                              Disconnect
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-slate-100 bg-slate-50/50 p-3 space-y-3">
+                      <p className="text-[10px] text-slate-500 font-medium leading-relaxed">
+                        Google Drive is disconnected. Connect an account to monitor selected folders for meeting recordings.
+                      </p>
+                      <button
+                        type="button"
+                        disabled={connectLoading}
+                        onClick={handleConnectGoogleDrive}
+                        className="w-full py-2 px-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl text-[10px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all shadow-sm"
+                      >
+                        {connectLoading ? (
+                          <>
+                            <RefreshCw size={12} className="animate-spin" />
+                            Connecting...
+                          </>
+                        ) : (
+                          <>
+                            <HardDrive size={12} />
+                            Connect Google Drive
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Footer Area */}
+                <div className="flex items-center justify-between pt-4 border-t border-slate-100 mt-4">
+                  {effectiveError ? (
+                    <button
+                      type="button"
+                      onClick={() => fetchGoogleDriveStatus()}
+                      className="py-1.5 px-3 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg text-[10px] font-bold text-rose-700 uppercase tracking-wider flex items-center gap-1 transition-all"
+                    >
+                      <RefreshCw size={12} className={isEffectiveLoading ? 'animate-spin' : ''} />
+                      Retry Check
+                    </button>
+                  ) : isGoogleDriveConnected ? (
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 flex items-center gap-1">
+                      <Check size={12} />
+                      Account Active
+                    </span>
+                  ) : (
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      {isEffectiveLoading ? 'Checking...' : connectLoading ? 'Connecting...' : 'Disconnected'}
+                    </span>
+                  )}
+                  <a
+                    href={item.docsUrl}
+                    target="_blank"
+                    referrerPolicy="no-referrer"
+                    className="py-1.5 px-3 hover:bg-slate-50 border border-transparent hover:border-slate-200 rounded-lg text-[10px] font-bold text-slate-500 uppercase tracking-wider text-center transition-all"
+                  >
+                    Docs
+                  </a>
+                </div>
+              </motion.div>
+            );
+          }
+
           const state = integrationStates[item.id] || { enabled: false, status: 'disconnected', config: {} };
           const isEnabled = state.enabled;
 
@@ -888,26 +1366,48 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
 
                   {/* Toggle Switch */}
                   <div className="flex items-center gap-2">
-                    <span className={`text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full ${
-                      isEnabled 
-                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-100' 
-                        : 'bg-slate-100 text-slate-500 border border-slate-200'
-                    }`}>
-                      {isEnabled ? 'Active' : 'Disabled'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleToggleIntegration(item.id, isEnabled)}
-                      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                        isEnabled ? 'bg-indigo-600' : 'bg-slate-200'
-                      }`}
-                    >
-                      <span
-                        className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                          isEnabled ? 'translate-x-4' : 'translate-x-0'
+                    {item.isPlanned ? (
+                      <span className="text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                        Coming in Phase 2
+                      </span>
+                    ) : (
+                      <span className={`text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full ${
+                        isEnabled
+                          ? (item.id === 'zoom'
+                              ? (state.config?.zoomAccountId || state.config?.zoomClientId
+                                  ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                                  : 'bg-slate-100 text-slate-600 border border-slate-200')
+                              : 'bg-emerald-50 text-emerald-700 border border-emerald-100')
+                          : 'bg-slate-100 text-slate-500 border border-slate-200'
+                      }`}>
+                        {isEnabled ? (item.id === 'zoom' ? 'Configured' : 'Configured') : 'Disabled'}
+                      </span>
+                    )}
+
+                    {item.isPlanned ? (
+                      <button
+                        type="button"
+                        disabled={true}
+                        aria-label={`${item.name} is planned for Phase 2 and cannot be activated`}
+                        className="relative inline-flex h-5 w-9 shrink-0 cursor-not-allowed rounded-full border-2 border-transparent bg-slate-200 opacity-50"
+                      >
+                        <span className="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 translate-x-0" />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleToggleIntegration(item.id, isEnabled)}
+                        className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                          isEnabled ? 'bg-indigo-600' : 'bg-slate-200'
                         }`}
-                      />
-                    </button>
+                      >
+                        <span
+                          className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                            isEnabled ? 'translate-x-4' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -927,8 +1427,17 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
                   onClick={() => handleOpenConfig(item.id)}
                   className="flex-1 py-1.5 px-3 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg text-[10px] font-bold text-slate-700 uppercase tracking-wider flex items-center justify-center gap-1 transition-all"
                 >
-                  <Settings size={12} className="text-slate-500" />
-                  Configure
+                  {item.isPlanned ? (
+                    <>
+                      <Info size={12} className="text-slate-500" />
+                      Roadmap Details
+                    </>
+                  ) : (
+                    <>
+                      <Settings size={12} className="text-slate-500" />
+                      Configure
+                    </>
+                  )}
                 </button>
                 <a
                   href={item.docsUrl}
@@ -943,6 +1452,15 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
           );
         })}
       </div>
+
+      {/* Google Drive Monitored Folders Management (Milestone 2C.4.3) */}
+      {(activeSubTab === 'all' || activeSubTab === 'productivity') && (
+        <GoogleDriveFolderManager
+          organization={organization}
+          credentials={googleDriveStatus?.credentials || []}
+          onFolderListChanged={fetchGoogleDriveStatus}
+        />
+      )}
 
       {/* Inline Configuration Portal Drawer Overlay */}
       <AnimatePresence>
@@ -976,43 +1494,6 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
               </div>
 
               <form onSubmit={handleSaveConfig} className="space-y-4 max-w-2xl">
-                {/* Google Workspace fields */}
-                {configuringId === 'google-workspace' && (
-                  <div className="space-y-3">
-                    <div>
-                      <label className="block text-[9px] font-bold text-slate-500 uppercase tracking-wider mb-1">G-Suite Domain</label>
-                      <input
-                        type="text"
-                        placeholder="e.g. acme-corp.com"
-                        value={formData.googleDomain || ''}
-                        onChange={(e) => setFormData(prev => ({ ...prev, googleDomain: e.target.value }))}
-                        className="w-full px-3 py-1.5 rounded-xl border border-slate-200 text-[11px] bg-white focus:outline-none focus:border-indigo-600"
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[9px] font-bold text-slate-500 uppercase tracking-wider mb-1">Service Account Key (JSON Payload)</label>
-                      <textarea
-                        rows={3}
-                        placeholder="{ 'type': 'service_account', ... }"
-                        value={formData.googleServiceAccount || ''}
-                        onChange={(e) => setFormData(prev => ({ ...prev, googleServiceAccount: e.target.value }))}
-                        className="w-full px-3 py-1.5 rounded-xl border border-slate-200 text-[10px] font-mono bg-white focus:outline-none focus:border-indigo-600"
-                      />
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        id="googleSync"
-                        checked={formData.googleSync || false}
-                        onChange={(e) => setFormData(prev => ({ ...prev, googleSync: e.target.checked }))}
-                        className="rounded text-indigo-600"
-                      />
-                      <label htmlFor="googleSync" className="text-[10px] font-semibold text-slate-600">Auto-sync daily meetings with Google Calendar resources</label>
-                    </div>
-                  </div>
-                )}
-
                 {/* Microsoft 365 fields */}
                 {configuringId === 'microsoft-365' && (
                   <div className="space-y-3">
@@ -1102,8 +1583,77 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
 
                 {/* Zoom fields */}
                 {configuringId === 'zoom' && (
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-4">
+                    <div className="p-3.5 bg-sky-50/60 border border-sky-150 rounded-xl space-y-1.5 text-[11px] text-sky-950">
+                      <div className="font-bold flex items-center gap-1.5 text-sky-900 text-xs">
+                        <Video size={14} className="text-sky-600" /> Zoom Server-to-Server OAuth Setup
+                      </div>
+                      <p className="text-[10px] text-sky-800 leading-relaxed font-medium">
+                        EchoNote integrates with Zoom using <strong>Server-to-Server OAuth</strong>. Create a Server-to-Server app in your <a href="https://marketplace.zoom.us/develop/create" target="_blank" rel="noreferrer" className="underline font-semibold hover:text-sky-950">Zoom App Marketplace</a> and provide the Account ID, Client ID, and Client Secret below. EchoNote securely encrypts these credentials at rest.
+                      </p>
+                    </div>
+
+                    <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-xl space-y-1 text-[10px] text-slate-600">
+                      <div className="font-semibold text-slate-700 flex items-center gap-1">
+                        <Zap size={12} className="text-amber-500" /> Required Zoom Event Subscription
+                      </div>
+                      <p className="leading-relaxed">
+                        In your Zoom app's <strong>Feature &gt; Event Subscriptions</strong>, add an event subscription with the event: <code className="bg-slate-200/80 text-slate-900 px-1 py-0.5 rounded font-mono font-semibold">recording.completed</code>.
+                      </p>
+                    </div>
+
+                    {(() => {
+                      const resolution = resolveZoomWebhookUrl();
+                      const isResolved = resolution.status === 'resolved' && Boolean(resolution.url);
+                      const displayValue = isResolved
+                        ? resolution.url!
+                        : 'Webhook URL unavailable for this environment';
+
+                      return (
+                        <div className="space-y-1">
+                          <label className="block text-[9px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                            EchoNote Webhook Endpoint URL
+                          </label>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              readOnly
+                              value={displayValue}
+                              className={`w-full px-3 py-1.5 rounded-xl border text-[10px] font-mono focus:outline-none select-all ${
+                                isResolved
+                                  ? 'border-slate-200 bg-slate-50 text-slate-700'
+                                  : 'border-amber-200 bg-amber-50/60 text-amber-800 italic'
+                              }`}
+                            />
+                            {isResolved ? (
+                              <button
+                                type="button"
+                                onClick={() => copyToClipboard(displayValue, "Zoom Webhook URL copied to clipboard")}
+                                className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-xl text-[10px] font-bold text-slate-600 flex items-center gap-1 whitespace-nowrap transition-colors"
+                              >
+                                <Copy size={12} /> Copy
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={true}
+                                title="Webhook URL resolution is unavailable in this environment"
+                                className="px-3 py-1.5 bg-slate-100 border border-slate-200 rounded-xl text-[10px] font-bold text-slate-400 flex items-center gap-1 whitespace-nowrap cursor-not-allowed opacity-50"
+                              >
+                                <Copy size={12} /> Copy
+                              </button>
+                            )}
+                          </div>
+                          <p className="text-[9px] text-slate-400">
+                            {isResolved
+                              ? "Paste this endpoint into your Zoom App's Event Notification Endpoint URL. Zoom will verify it automatically using our CRC challenge responder."
+                              : "The public webhook endpoint cannot be safely determined in this environment. In production deployments, this field displays your confirmed Cloud Run webhook address."}
+                          </p>
+                        </div>
+                      );
+                    })()}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                       <div>
                         <label className="block text-[9px] font-bold text-slate-500 uppercase tracking-wider mb-1">Zoom Account ID</label>
                         <input
@@ -1152,54 +1702,63 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
 
                 {/* Google Meet fields */}
                 {configuringId === 'google-meet' && (
-                  <div className="space-y-3">
-                    <div>
-                      <label className="block text-[9px] font-bold text-slate-500 uppercase tracking-wider mb-1">Google API Client ID (Meet integration)</label>
-                      <input
-                        type="text"
-                        placeholder="apps.googleusercontent.com Client ID"
-                        value={formData.meetClientId || ''}
-                        onChange={(e) => setFormData(prev => ({ ...prev, meetClientId: e.target.value }))}
-                        className="w-full px-3 py-1.5 rounded-xl border border-slate-200 text-[11px] bg-white focus:outline-none focus:border-indigo-600"
-                        required
-                      />
+                  <div className="space-y-4">
+                    <div className="p-4 bg-teal-50/50 border border-teal-200/80 rounded-xl space-y-2">
+                      <div className="flex items-center gap-2 text-teal-800 font-bold text-xs uppercase tracking-wider">
+                        <Video size={14} className="text-teal-600" /> Google Meet Integration (Planned for Phase 2)
+                      </div>
+                      <p className="text-[11px] text-teal-900 leading-relaxed font-medium">
+                        Import recorded Google Meet sessions directly from your Google Drive <code className="bg-teal-100/80 px-1.5 py-0.5 rounded text-teal-900 font-mono text-[10px]">Meet Recordings</code> folder. EchoNote will watch for new recordings, download the audio, transcribe via Gemini AI, and extract project-level action items.
+                      </p>
+                      <div className="p-3 bg-white border border-teal-100 rounded-lg text-[10px] text-slate-600 space-y-1.5">
+                        <div className="font-semibold text-slate-800">Architecture & Roadmap Note:</div>
+                        <div>• In-call live bot capture is not currently available and is deferred to Phase 3.</div>
+                        <div>• Phase 2 uses read-only Google Workspace Drive sync for completed meeting recordings.</div>
+                        <div>• Configuration inputs and activation controls are disabled until the Phase 2 release.</div>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        id="meetAutoRecord"
-                        checked={formData.meetAutoRecord || false}
-                        onChange={(e) => setFormData(prev => ({ ...prev, meetAutoRecord: e.target.checked }))}
-                        className="rounded text-indigo-600"
-                      />
-                      <label htmlFor="meetAutoRecord" className="text-[10px] font-semibold text-slate-600">Auto-inject EchoNote bot when calendar matches meet.google.com link</label>
+                    <div className="flex items-center justify-between text-xs text-slate-500 bg-slate-50 p-3 rounded-xl border border-slate-200/60">
+                      <span className="font-medium text-[11px] text-slate-600">Roadmap Milestone: Phase 2 (Enterprise Cloud Sync)</span>
+                      <span className="text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">Coming in Phase 2</span>
                     </div>
                   </div>
                 )}
 
                 {/* Microsoft Teams fields */}
                 {configuringId === 'microsoft-teams' && (
-                  <div className="space-y-3">
-                    <div>
-                      <label className="block text-[9px] font-bold text-slate-500 uppercase tracking-wider mb-1">Teams Channel Webhook URL</label>
-                      <input
-                        type="url"
-                        placeholder="https://outlook.office.com/webhook/..."
-                        value={formData.teamsWebhookUrl || ''}
-                        onChange={(e) => setFormData(prev => ({ ...prev, teamsWebhookUrl: e.target.value }))}
-                        className="w-full px-3 py-1.5 rounded-xl border border-slate-200 text-[11px] bg-white focus:outline-none focus:border-indigo-600"
-                        required
-                      />
+                  <div className="space-y-4">
+                    <div className="p-4 bg-indigo-50/50 border border-indigo-200/80 rounded-xl space-y-2">
+                      <div className="flex items-center gap-2 text-indigo-800 font-bold text-xs uppercase tracking-wider">
+                        <Video size={14} className="text-indigo-600" /> Microsoft Teams Integration (Planned for Phase 2)
+                      </div>
+                      <p className="text-[11px] text-indigo-900 leading-relaxed font-medium">
+                        Import recorded Teams meetings through Microsoft Graph from OneDrive and SharePoint. EchoNote will monitor recorded meetings, download audio streams via secure delegated permissions, and link decisions to organizational memory.
+                      </p>
+                      <div className="p-3 bg-white border border-indigo-100 rounded-lg text-[10px] text-slate-600 space-y-1.5">
+                        <div className="font-semibold text-slate-800">Architecture & Roadmap Note:</div>
+                        <div>• Real-time in-call video/audio feed capture is not implemented.</div>
+                        <div>• Incoming channel webhooks do not support meeting audio ingestion and are not active.</div>
+                        <div>• Phase 2 will introduce official Azure AD Microsoft Graph recording sync.</div>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        id="teamsBroadcaster"
-                        checked={formData.teamsBroadcaster || false}
-                        onChange={(e) => setFormData(prev => ({ ...prev, teamsBroadcaster: e.target.checked }))}
-                        className="rounded text-indigo-600"
-                      />
-                      <label htmlFor="teamsBroadcaster" className="text-[10px] font-semibold text-slate-600">Broadcast key decision items and transcripts directly on Teams Channels</label>
+                    {/* Preserve existing historical webhook configuration if present */}
+                    {formData.teamsWebhookUrl && (
+                      <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-[10px] text-slate-500 space-y-1.5">
+                        <div className="font-semibold text-slate-600 flex items-center justify-between">
+                          <span>Preserved Historical Webhook URL:</span>
+                          <span className="text-[9px] font-mono font-medium text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded">Masked</span>
+                        </div>
+                        <div className="font-mono text-slate-600 bg-slate-100/70 px-2.5 py-1.5 rounded-lg border border-slate-200/60 truncate select-none">
+                          {maskHistoricalTeamsWebhookUrl(formData.teamsWebhookUrl)}
+                        </div>
+                        <p className="text-[9px] text-slate-400 leading-normal">
+                          Stored safely at rest. Query signatures and tokens are masked to protect channel integrity. Backend dispatcher is inactive pending notification service release.
+                        </p>
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between text-xs text-slate-500 bg-slate-50 p-3 rounded-xl border border-slate-200/60">
+                      <span className="font-medium text-[11px] text-slate-600">Roadmap Milestone: Phase 2 (Enterprise Cloud Sync)</span>
+                      <span className="text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">Coming in Phase 2</span>
                     </div>
                   </div>
                 )}
@@ -1249,19 +1808,31 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
                 )}
 
                 <div className="flex gap-2 pt-2">
-                  <button
-                    type="submit"
-                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[11px] font-bold uppercase tracking-wider transition-all shadow-sm"
-                  >
-                    Save Configuration
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfiguringId(null)}
-                    className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl text-[11px] font-bold uppercase tracking-wider transition-all"
-                  >
-                    Cancel
-                  </button>
+                  {item.isPlanned ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfiguringId(null)}
+                      className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-xl text-[11px] font-bold uppercase tracking-wider transition-all"
+                    >
+                      Close Roadmap Details
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="submit"
+                        className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[11px] font-bold uppercase tracking-wider transition-all shadow-sm"
+                      >
+                        Save Configuration
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfiguringId(null)}
+                        className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl text-[11px] font-bold uppercase tracking-wider transition-all"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  )}
                 </div>
               </form>
             </motion.div>
@@ -1671,6 +2242,77 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
           </div>
         </div>
       )}
+
+      {/* GOOGLE DRIVE DISCONNECT CONFIRMATION MODAL */}
+      {(() => {
+        const isModalForCurrentOrg = Boolean(
+          confirmDisconnectState &&
+          organization?.id &&
+          confirmDisconnectState.orgId === organization.id
+        );
+        if (!isModalForCurrentOrg || !confirmDisconnectState) return null;
+
+        const activeConfirmCred = confirmDisconnectState.cred;
+
+        return (
+          <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-[999] flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl p-6 max-w-md w-full space-y-4 border border-slate-100 shadow-2xl animate-in zoom-in-95">
+              <div className="flex items-center gap-3 border-b border-slate-100 pb-3">
+                <div className="p-2.5 bg-rose-50 border border-rose-100 rounded-xl text-rose-600 shrink-0">
+                  <AlertCircle size={20} />
+                </div>
+                <div>
+                  <h3 className="text-xs font-black text-slate-950 uppercase tracking-wider">
+                    Disconnect Google Drive Account
+                  </h3>
+                  <p className="text-[10px] text-slate-500">Confirm credential removal for this workspace.</p>
+                </div>
+              </div>
+
+              <p className="text-[11px] text-slate-600 leading-relaxed">
+                Are you sure you want to disconnect{' '}
+                <strong className="text-slate-900 font-semibold">
+                  {activeConfirmCred.connectedAccountEmail || 'this Google Drive account'}
+                </strong>
+                ?
+              </p>
+
+              <div className="p-3 bg-amber-50/60 rounded-xl border border-amber-200/80 text-[10px] text-amber-800 leading-relaxed">
+                <strong>Note:</strong> Disconnecting pauses automated meeting ingestion for any monitored folders configured with this account. This updates EchoNote&apos;s local integration and does not revoke permissions on Google&apos;s remote servers.
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={Boolean(disconnectingId)}
+                  onClick={() => setConfirmDisconnectState(null)}
+                  className="py-1.5 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-[10px] font-bold uppercase tracking-wider transition-all disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(disconnectingId)}
+                  onClick={() => handleDisconnectGoogleDrive(activeConfirmCred, confirmDisconnectState.orgId)}
+                  className="py-1.5 px-3 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-[10px] font-bold uppercase tracking-wider transition-all shadow-sm flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {disconnectingId === activeConfirmCred.id ? (
+                    <>
+                      <RefreshCw size={11} className="animate-spin" />
+                      Disconnecting...
+                    </>
+                  ) : (
+                    <>
+                      <Power size={11} />
+                      Confirm Disconnect
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
     </div>
   );

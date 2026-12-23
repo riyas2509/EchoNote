@@ -16,8 +16,7 @@ import {
   ChevronRight,
   ShieldAlert,
   Play,
-  Sparkles,
-  Scissors
+  Sparkles
 } from 'lucide-react';
 import { 
   Project, 
@@ -25,7 +24,6 @@ import {
   CollaborationRole,
   UnassociatedMeetingItem
 } from '../types';
-import { AudioTrimmerModal } from './AudioTrimmerModal';
 import { toast } from 'sonner';
 import { useDemoWorkspace, isDemoIdentifier } from '../lib/demoStateManager';
 import {
@@ -47,21 +45,6 @@ export const ProjectMeetingsView: React.FC<ProjectMeetingsViewProps> = ({
   userRole,
   onSelectMeetingForReview
 }) => {
-  const [meetings, setMeetings] = useState<UnassociatedMeetingItem[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [searchQuery, setSearchQuery] = useState<string>('');
-  
-  // Unassociated meetings modal state
-  const [isAssociateModalOpen, setIsAssociateModalOpen] = useState<boolean>(false);
-  const [unassociatedMeetings, setUnassociatedMeetings] = useState<UnassociatedMeetingItem[]>([]);
-  const [loadingUnassociated, setLoadingUnassociated] = useState<boolean>(false);
-  const [modalSearch, setModalSearch] = useState<string>('');
-  const [associatingId, setAssociatingId] = useState<string | null>(null);
-  const [disassociatingId, setDisassociatingId] = useState<string | null>(null);
-
-  // Audio Trimmer Modal State
-  const [trimmerMeeting, setTrimmerMeeting] = useState<UnassociatedMeetingItem | null>(null);
-
   const canManage = userRole === 'owner' || userRole === 'admin';
 
   const demoContext = useDemoWorkspace();
@@ -69,6 +52,21 @@ export const ProjectMeetingsView: React.FC<ProjectMeetingsViewProps> = ({
     (demoContext?.isDemoMode && (!project?.id || isDemoIdentifier(project?.id) || project?.id === 'demo-proj-migration' || project?.name === 'Enterprise API Migration')) ||
     isDemoIdentifier(project?.id)
   );
+
+  const [meetings, setMeetings] = useState<UnassociatedMeetingItem[]>(() =>
+    isDemoProject ? (demoContext?.demoMeetings || []) : []
+  );
+  const [loading, setLoading] = useState<boolean>(() => !isDemoProject);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  
+  // Unassociated meetings modal state
+  const [isAssociateModalOpen, setIsAssociateModalOpen] = useState<boolean>(false);
+  const [unassociatedMeetings, setUnassociatedMeetings] = useState<UnassociatedMeetingItem[]>([]);
+  const [loadingUnassociated, setLoadingUnassociated] = useState<boolean>(false);
+  const [modalSearch, setModalSearch] = useState<string>('');
+  const [isTruncatedUnassociated, setIsTruncatedUnassociated] = useState<boolean>(false);
+  const [associatingId, setAssociatingId] = useState<string | null>(null);
+  const [disassociatingId, setDisassociatingId] = useState<string | null>(null);
 
   // Fetch meetings associated with active project
   const fetchProjectMeetings = async () => {
@@ -107,6 +105,7 @@ export const ProjectMeetingsView: React.FC<ProjectMeetingsViewProps> = ({
       const res = await getUnassociatedMeetings();
       if (res.ok && res.data) {
         setUnassociatedMeetings(res.data.meetings || []);
+        setIsTruncatedUnassociated(Boolean(res.data.isTruncated));
       } else {
         toast.error(res.error || 'Failed to load unassociated meetings');
       }
@@ -329,7 +328,10 @@ export const ProjectMeetingsView: React.FC<ProjectMeetingsViewProps> = ({
                 key={meeting.id}
                 data-tour={isKickoff ? "meeting-row-kickoff" : (mIdx === 0 ? "meeting-item-first" : undefined)}
                 data-tour-meeting={isKickoff ? "kickoff-sync" : undefined}
-                className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm hover:shadow-md transition-all flex flex-col justify-between"
+                onClick={() => onSelectMeetingForReview && onSelectMeetingForReview(meeting)}
+                className={`bg-white border border-slate-200 rounded-2xl p-5 shadow-sm hover:shadow-md transition-all flex flex-col justify-between ${
+                  onSelectMeetingForReview ? 'cursor-pointer hover:border-indigo-300' : ''
+                }`}
               >
               <div>
                 {/* Header row */}
@@ -419,7 +421,10 @@ export const ProjectMeetingsView: React.FC<ProjectMeetingsViewProps> = ({
                 <div className="flex items-center gap-1.5">
                   {onSelectMeetingForReview && (
                     <button
-                      onClick={() => onSelectMeetingForReview(meeting)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectMeetingForReview(meeting);
+                      }}
                       className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1 transition-colors shadow-xs"
                       title="Inspect Transcript & AI Smart Recap"
                     >
@@ -427,19 +432,12 @@ export const ProjectMeetingsView: React.FC<ProjectMeetingsViewProps> = ({
                       <span>Review Recap</span>
                     </button>
                   )}
-                  {meeting.recordingId && (
-                    <button
-                      onClick={() => setTrimmerMeeting(meeting)}
-                      className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold flex items-center gap-1 transition-colors"
-                      title="Trim and Edit Recording Audio"
-                    >
-                      <Scissors className="w-3.5 h-3.5" />
-                      <span>Trim Audio</span>
-                    </button>
-                  )}
                   {canManage && (
                     <button
-                      onClick={() => handleDisassociateMeeting(meeting.id, meeting.title)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDisassociateMeeting(meeting.id, meeting.title);
+                      }}
                       disabled={disassociatingId === meeting.id}
                       className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
                       title="Remove Association from Project"
@@ -453,22 +451,6 @@ export const ProjectMeetingsView: React.FC<ProjectMeetingsViewProps> = ({
           );
         })}
         </div>
-      )}
-
-      {/* Audio Trimmer Modal */}
-      {trimmerMeeting && trimmerMeeting.recordingId && (
-        <AudioTrimmerModal
-          isOpen={!!trimmerMeeting}
-          onClose={() => setTrimmerMeeting(null)}
-          recordingId={trimmerMeeting.recordingId}
-          recordingTitle={trimmerMeeting.title}
-          initialDuration={trimmerMeeting.durationSeconds || 0}
-          projectId={project.id}
-          getIdToken={() => userProfile?.getIdToken?.() || Promise.resolve(undefined)}
-          onTrimSuccess={() => {
-            fetchProjectMeetings();
-          }}
-        />
       )}
 
       {/* Associate Meeting Modal */}
@@ -591,9 +573,16 @@ export const ProjectMeetingsView: React.FC<ProjectMeetingsViewProps> = ({
 
             {/* Modal Footer */}
             <div className="p-4 bg-slate-50 border-t border-slate-100 flex items-center justify-between">
-              <span className="text-xs text-slate-500">
-                {unassociatedMeetings.length} total unassociated meeting(s) available
-              </span>
+              <div className="flex flex-col text-xs text-slate-500">
+                <span>
+                  Showing {unassociatedMeetings.length} recent unassociated meeting{unassociatedMeetings.length !== 1 ? 's' : ''}.
+                </span>
+                {isTruncatedUnassociated && (
+                  <span className="text-[11px] text-amber-600 font-medium">
+                    This is a bounded recent-results list. Older meetings may not appear here.
+                  </span>
+                )}
+              </div>
               <button
                 onClick={() => setIsAssociateModalOpen(false)}
                 className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-200 transition-colors"

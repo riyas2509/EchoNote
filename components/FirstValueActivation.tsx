@@ -15,19 +15,32 @@ import {
   CallSummary,
   UnifiedMeetingIntelligence
 } from '../types';
-import { transcribeAudio, processUnifiedMeetingIntelligence } from '../services/geminiService';
+import { transcribeAudio, resolvePersistedRecordingContext, processUnifiedMeetingIntelligence } from '../services/geminiService';
+import {
+  isDurableUploadIngestionEnabled,
+  uploadAndEnqueueDurableIngestion,
+} from '../services/durableUploadClient';
+import {
+  isTerminalIngestionJobStatus,
+  mapIngestionJobStatus,
+  useDurableJobPolling,
+} from '../services/durableIngestionStatus';
 import { 
   trackActivationEvent, 
   markFirstValueCompleted 
 } from '../services/activationTracker';
-import { getMinutesUsage } from '../lib/usageUtils';
+import { getMinutesUsage, shouldIncrementClientTranscriptionUsage } from '../lib/usageUtils';
+import { computeAudioContentHash, isValidSha256Hex } from '../lib/audioHashUtils';
+import { checkAudioDuplicate, DuplicateMatchType } from '../lib/audioDuplicateUtils';
+import { DuplicateAudioModal } from './DuplicateAudioModal';
 
 interface FirstValueActivationProps {
   authStatus: AuthStatus;
+  existingRecords?: AudioToTextRecord[];
   userProfile?: UserProfile;
   usageStats: UsageStats;
   onSaveRecord: (record: AudioToTextRecord) => void;
-  onNavigateToHistory: () => void;
+  onNavigateToHistory: (recordId?: string) => void;
   onSignInClick: () => void;
   checkThinkingLimit: () => boolean;
   checkTranscriptionLimit: (minutes: number) => boolean;
@@ -41,6 +54,7 @@ type ActivationStage = 'ready' | 'processing' | 'decision_view' | 'retrieval_vie
 
 export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
   authStatus,
+  existingRecords = [],
   userProfile,
   usageStats,
   onSaveRecord,
@@ -58,11 +72,60 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
   const [recordingDuration, setRecordingDuration] = useState(0);
   const [activeStepIndex, setActiveStepIndex] = useState(0);
   const [statusMessage, setStatusMessage] = useState('');
+  const [duplicateModal, setDuplicateModal] = useState<{
+    isOpen: boolean;
+    matchType: DuplicateMatchType;
+    matchingRecord?: AudioToTextRecord;
+    pendingBlobOrFile?: Blob | File;
+    pendingFileName?: string;
+    pendingSource?: 'live' | 'upload';
+  }>({
+    isOpen: false,
+    matchType: 'none'
+  });
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [lastFailedPayload, setLastFailedPayload] = useState<{
+    blobOrFile: Blob | File;
+    fileName: string;
+    source: 'live' | 'upload';
+  } | null>(null);
   
   // Completed record
   const [completedRecord, setCompletedRecord] = useState<AudioToTextRecord | null>(null);
   const [showFullTranscript, setShowFullTranscript] = useState(false);
+  const isProcessingAudioRef = useRef(false);
+  const guestAccountedHashesRef = useRef<Set<string>>(new Set());
+
+  const activeFirstValueJobId =
+    completedRecord &&
+    typeof completedRecord.ingestionJobId === 'string' &&
+    completedRecord.ingestionJobId.trim().length > 0 &&
+    completedRecord.status !== 'completed' &&
+    completedRecord.status !== 'error' &&
+    !isTerminalIngestionJobStatus(completedRecord.ingestionStatus)
+      ? completedRecord.ingestionJobId
+      : null;
+
+  useDurableJobPolling({
+    jobIds: activeFirstValueJobId ? [activeFirstValueJobId] : [],
+    enabled: Boolean(activeFirstValueJobId),
+    accountKey: userProfile?.uid ?? '',
+    intervalMs: 5000,
+    onUpdate: (st, presentation) => {
+      setCompletedRecord((prev) => {
+        if (!prev || prev.ingestionJobId !== st.jobId) return prev;
+        return {
+          ...prev,
+          status: presentation.recordingStatus,
+          processingStep: presentation.label,
+          ingestionStatus: st.status,
+          ...(presentation.recordingStatus === 'error'
+            ? { errorMessage: st.lastErrorMessage || presentation.label }
+            : {}),
+        };
+      });
+    },
+  });
   
   // Retrieval search state
   const [retrievalQuery, setRetrievalQuery] = useState('');
@@ -450,8 +513,56 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
   };
 
   // Process Real Audio (Uploaded or Recorded)
-  const processCapturedAudio = async (blobOrFile: Blob | File, fileName: string, source: 'live' | 'upload') => {
+  const processCapturedAudio = async (
+    blobOrFile: Blob | File,
+    fileName: string,
+    source: 'live' | 'upload',
+    allowDuplicate = false,
+    existingRecordId?: string
+  ) => {
+    if (isProcessingAudioRef.current) {
+      return;
+    }
+    isProcessingAudioRef.current = true;
+    try {
     setErrorMessage(null);
+
+    let contentHash: string;
+    try {
+      contentHash = await computeAudioContentHash(blobOrFile);
+      if (!isValidSha256Hex(contentHash)) {
+        throw new Error("Invalid cryptographic fingerprint generated.");
+      }
+    } catch (err: any) {
+      console.error("Audio content hashing failed (fail-closed):", err);
+      setErrorMessage("Could not verify audio file fingerprint. The file may be corrupted or inaccessible. Please retry.");
+      setLastFailedPayload({ blobOrFile, fileName, source });
+      setStage('ready');
+      return;
+    }
+    setLastFailedPayload(null);
+
+    if (!allowDuplicate) {
+      const dupResult = checkAudioDuplicate(
+        { contentHash, fileName, fileSize: blobOrFile.size },
+        existingRecords || [],
+        userProfile?.uid,
+        authStatus
+      );
+
+      if (dupResult.isDuplicate && dupResult.matchingRecord) {
+        setDuplicateModal({
+          isOpen: true,
+          matchType: dupResult.matchType,
+          matchingRecord: dupResult.matchingRecord,
+          pendingBlobOrFile: blobOrFile,
+          pendingFileName: fileName,
+          pendingSource: source
+        });
+        return;
+      }
+    }
+
     setStage('processing');
     setActiveStepIndex(0);
     setStatusMessage('Validating audio stream & checking format...');
@@ -465,6 +576,71 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
     }
 
     try {
+      if (authStatus === AuthStatus.LOGGED_IN && isDurableUploadIngestionEnabled()) {
+        setActiveStepIndex(1);
+        setStatusMessage('Uploading audio for durable background transcription...');
+        const durableRes = await uploadAndEnqueueDurableIngestion({
+          file: blobOrFile,
+          fileName,
+          mimeType: blobOrFile.type || 'audio/webm',
+          onProgress: (pct) => {
+            setStatusMessage(`Uploading audio to secure storage (${pct}%)...`);
+          },
+        });
+
+        const existingCanonical = durableRes.deduplicated
+          ? (existingRecords || []).find((r) => r.id === durableRes.recordingId)
+          : undefined;
+        const resolvedJobId = durableRes.jobId ?? existingCanonical?.ingestionJobId ?? null;
+        const resolvedPresentation = durableRes.deduplicated
+          ? existingCanonical?.status === 'completed' || durableRes.recordingStatus === 'completed'
+            ? mapIngestionJobStatus('completed')
+            : existingCanonical?.status === 'error' || durableRes.recordingStatus === 'error'
+              ? mapIngestionJobStatus('failed', existingCanonical?.errorMessage)
+              : resolvedJobId
+                ? mapIngestionJobStatus(existingCanonical?.ingestionStatus ?? 'queued')
+                : mapIngestionJobStatus('completed')
+          : mapIngestionJobStatus(durableRes.jobStatus);
+
+        const newRecord: AudioToTextRecord = {
+          id: durableRes.recordingId,
+          userId: userProfile?.uid || 'unknown',
+          date: existingCanonical?.date || new Date().toLocaleString(),
+          fileName: existingCanonical?.fileName || fileName,
+          sourceType: source === 'live' ? 'live' : 'recorded',
+          originalAudioUrl: `/api/recordings/${durableRes.recordingId}/audio`,
+          transcript:
+            resolvedPresentation.recordingStatus === 'completed' && existingCanonical?.transcript
+              ? existingCanonical.transcript
+              : [],
+          status: resolvedPresentation.recordingStatus,
+          processingStep: resolvedPresentation.label,
+          readStatus: existingCanonical?.readStatus || 'read',
+          bookmarks: existingCanonical?.bookmarks || [],
+          speakerMap: existingCanonical?.speakerMap || {},
+          ownerEmail: userProfile?.email || 'unknown',
+          collaborators: existingCanonical?.collaborators || [],
+          group: existingCanonical?.group || 'General',
+          contentHash,
+          fileSize: blobOrFile.size,
+          uploadSessionId: durableRes.sessionId,
+          ingestionJobId: resolvedJobId,
+          ingestionStatus:
+            durableRes.deduplicated && resolvedPresentation.recordingStatus === 'completed'
+              ? 'completed'
+              : ((durableRes.jobStatus as any) || 'queued'),
+        };
+
+        setCompletedRecord(newRecord);
+        if (!durableRes.deduplicated) {
+          onSaveRecord(newRecord);
+          if (onRecordSavedCallback) onRecordSavedCallback(newRecord);
+        }
+        markFirstValueCompleted();
+        setStage('decision_view');
+        return;
+      }
+
       // Step 1: Read Base64
       const reader = new FileReader();
       const base64Audio = await new Promise<string>((resolve, reject) => {
@@ -487,12 +663,32 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
         source
       });
 
-      const { transcript, qualityScore, summary } = await transcribeAudio(
+      const persistedCtx = resolvePersistedRecordingContext({
+        isAuthenticated: authStatus === AuthStatus.LOGGED_IN,
+        isGuest: authStatus !== AuthStatus.LOGGED_IN,
+        userId: userProfile?.uid,
+        candidateRecordId: existingRecordId,
+        persistedRecords: existingRecords,
+      });
+      const transcribeResult = await transcribeAudio(
         base64Audio, 
         blobOrFile.type || 'audio/webm', 
-        'original'
+        'original',
+        fileName,
+        allowDuplicate,
+        persistedCtx
       );
-      await incrementTranscriptionUsage(estimatedMinutes);
+      const { transcript, qualityScore, summary } = transcribeResult;
+      if (
+        shouldIncrementClientTranscriptionUsage({
+          authStatus,
+          hasUserProfile: Boolean(userProfile),
+        }) &&
+        (allowDuplicate || !guestAccountedHashesRef.current.has(contentHash))
+      ) {
+        guestAccountedHashesRef.current.add(contentHash);
+        await incrementTranscriptionUsage(estimatedMinutes);
+      }
 
       trackActivationEvent({
         eventName: 'TRANSCRIPTION_COMPLETED',
@@ -541,7 +737,7 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
       setActiveStepIndex(3);
       setStatusMessage('Saving decision to persistent organizational memory...');
 
-      const recordId = `rec_${Math.random().toString(36).substring(2, 9)}`;
+      const recordId = persistedCtx?.recordingId || `rec_${Math.random().toString(36).substring(2, 9)}`;
       const newRecord: AudioToTextRecord = {
         id: recordId,
         userId: userProfile?.uid || 'guest',
@@ -559,7 +755,22 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
         group: 'General',
         qualityScore: qualityScore || 95,
         summary,
-        unifiedIntelligence
+        unifiedIntelligence,
+        contentHash: transcribeResult.contentHash || contentHash,
+        fileSize: blobOrFile.size,
+        ...(transcribeResult.detectedLanguage ? { sourceLanguage: transcribeResult.detectedLanguage } : {}),
+        ...(transcribeResult.transcriptVersion !== undefined
+          ? { activeTranscriptVersion: transcribeResult.transcriptVersion }
+          : {}),
+        ...(transcribeResult.keywordIntelligence
+          ? { keywordIntelligence: transcribeResult.keywordIntelligence }
+          : {}),
+        ...(transcribeResult.keywordAnalysisStatus
+          ? { keywordAnalysisStatus: transcribeResult.keywordAnalysisStatus }
+          : {}),
+        ...(transcribeResult.keywordAnalysis
+          ? { keywordAnalysis: transcribeResult.keywordAnalysis }
+          : {}),
       };
 
       setCompletedRecord(newRecord);
@@ -608,6 +819,9 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
         message: 'Could not complete decision extraction. Please retry.',
         type: 'error'
       });
+    }
+    } finally {
+      isProcessingAudioRef.current = false;
     }
   };
 
@@ -778,6 +992,19 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
           <div className="space-y-1">
             <p className="font-semibold text-sm">Processing Alert</p>
             <p className="text-sm text-red-700">{errorMessage}</p>
+            {lastFailedPayload && (
+              <button
+                type="button"
+                onClick={() => {
+                  const { blobOrFile, fileName, source } = lastFailedPayload;
+                  setErrorMessage(null);
+                  processCapturedAudio(blobOrFile, fileName, source);
+                }}
+                className="mt-2 px-3 py-1 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-md transition-all cursor-pointer"
+              >
+                Retry Verification
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -989,7 +1216,7 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
                 className="px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-lg transition-all flex items-center space-x-1.5 cursor-pointer"
               >
                 <Database size={14} />
-                <span>View in Decision History</span>
+                <span>View in History</span>
               </button>
             </div>
           </div>
@@ -1208,6 +1435,28 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
           )}
         </div>
       )}
+
+      <DuplicateAudioModal
+        isOpen={duplicateModal.isOpen}
+        matchType={duplicateModal.matchType}
+        matchingRecord={duplicateModal.matchingRecord}
+        candidateFileName={duplicateModal.pendingFileName || ''}
+        onViewInHistory={(rec) => {
+          setDuplicateModal({ isOpen: false, matchType: 'none' });
+          onNavigateToHistory(rec.id);
+        }}
+        onTranscribeAgain={() => {
+          const { pendingBlobOrFile, pendingFileName, pendingSource } = duplicateModal;
+          setDuplicateModal({ isOpen: false, matchType: 'none' });
+          if (pendingBlobOrFile && pendingFileName && pendingSource) {
+            processCapturedAudio(pendingBlobOrFile, pendingFileName, pendingSource, true);
+          }
+        }}
+        onCancel={() => {
+          setDuplicateModal({ isOpen: false, matchType: 'none' });
+          setStage('ready');
+        }}
+      />
     </div>
   );
 };

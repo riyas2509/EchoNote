@@ -1,14 +1,29 @@
 
 import React, { useState, useEffect } from 'react';
+import { 
+  ChevronDown, 
+  Check, 
+  Plus, 
+  Trash2, 
+  User, 
+  Mic2, 
+  AudioLines, 
+  Play, 
+  Pause, 
+  Download, 
+  Info, 
+  Loader2, 
+  Minimize2, 
+  Maximize2 
+} from 'lucide-react';
 import { synthesizeSpeech, pcmToWavUrl, audioToBlobUrl, audioToBlob } from '../services/geminiService';
-import { uploadAudioToStorage } from '../services/recordingService';
+import { uploadDurableAudioOnly } from '../services/durableUploadClient';
 import { executeDownload } from '../services/downloadService';
 import { TextToAudioRecord, AuthStatus, VoiceGender, PlaybackMetadata, PlaybackStatus, AppNotification, Project, UserProfile, OrgRole } from '../types';
 
 interface TextToAudioViewProps {
   onSave: (record: TextToAudioRecord) => void;
   projects: Project[];
-  onAddGroup: (name: string) => void;
   authStatus: AuthStatus;
   userProfile?: UserProfile;
   onNewProject: () => void;
@@ -23,7 +38,7 @@ interface TextToAudioViewProps {
 }
 
 const TextToAudioView: React.FC<TextToAudioViewProps> = ({ 
-  onSave, projects, onAddGroup, authStatus, userProfile, onNewProject, lastCreatedProjectId,
+  onSave, projects, authStatus, userProfile, onNewProject, lastCreatedProjectId,
   activePlaybackId, playbackStatus, onPlay, onPause, addNotification, userOrgRole
 }) => {
   const checkPermission = (groupName: string, action: 'edit' | 'delete') => {
@@ -86,7 +101,8 @@ const TextToAudioView: React.FC<TextToAudioViewProps> = ({
     isOpen, 
     setIsOpen, 
     disabled = false,
-    showLabel = true
+    showLabel = true,
+    className = ''
   }: { 
     selected: string; 
     onSelect: (name: string) => void; 
@@ -94,8 +110,9 @@ const TextToAudioView: React.FC<TextToAudioViewProps> = ({
     setIsOpen: (open: boolean) => void;
     disabled?: boolean;
     showLabel?: boolean;
+    className?: string;
   }) => (
-    <div className="flex flex-col relative project-dropdown-container w-full md:w-64">
+    <div className={`flex flex-col relative project-dropdown-container ${className || 'w-full md:w-64'}`}>
       {showLabel && <label className="text-[8px] font-black text-slate-400 mb-1 ml-1 uppercase tracking-widest">Project</label>}
       <button 
         onClick={() => !disabled && setIsOpen(!isOpen)}
@@ -103,7 +120,7 @@ const TextToAudioView: React.FC<TextToAudioViewProps> = ({
         className={`flex items-center justify-between w-full bg-white border border-brand-divider/20 px-4 py-2 text-[13px] font-medium rounded-lg transition-all ${disabled ? 'text-slate-400 cursor-not-allowed' : 'text-brand-primary hover:border-brand-primary/30'}`}
       >
         <span className="truncate">{selected}</span>
-        <i className={`fa-solid fa-chevron-down text-[10px] transition-transform ${isOpen ? 'rotate-180' : ''}`}></i>
+        <ChevronDown className={`w-3.5 h-3.5 text-slate-400 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
       </button>
 
       {isOpen && (
@@ -120,7 +137,7 @@ const TextToAudioView: React.FC<TextToAudioViewProps> = ({
                 className={`w-full flex items-center justify-between px-4 py-2 text-[13px] hover:bg-slate-50 transition-colors ${selected === p.name ? 'font-bold text-brand-primary' : 'text-slate-600'}`}
               >
                 <span className="truncate">{p.name}</span>
-                {selected === p.name && <i className="fa-solid fa-check text-[10px] text-brand-primary"></i>}
+                {selected === p.name && <Check className="w-3.5 h-3.5 text-brand-primary" />}
               </button>
             ))}
           </div>
@@ -132,7 +149,7 @@ const TextToAudioView: React.FC<TextToAudioViewProps> = ({
               }}
               className="w-full flex items-center gap-2 px-4 py-2 text-[13px] font-bold text-brand-primary hover:bg-slate-50 transition-colors"
             >
-              <i className="fa-solid fa-plus text-[10px]"></i>
+              <Plus className="w-3.5 h-3.5" />
               <span>Create New Project</span>
             </button>
           </div>
@@ -299,16 +316,28 @@ const TextToAudioView: React.FC<TextToAudioViewProps> = ({
           const synthResult = await synthesizeSpeech(script.text, targetGender);
           
           const blob = audioToBlob(synthResult.data, synthResult.mimeType);
-          let url = URL.createObjectURL(blob);
-          const recordId = Math.random().toString(36).substr(2, 9);
+          const tempClientId = Math.random().toString(36).substr(2, 9);
+          let recordId = tempClientId;
+          let url = '';
+          let tempObjectUrl: string | null = null;
 
           if (authStatus === AuthStatus.LOGGED_IN) {
-            try {
-              const fileName = `synthesis_${recordId}.mp3`;
-              url = await uploadAudioToStorage(blob, userProfile?.uid || 'unknown', recordId, fileName);
-            } catch (storageError) {
-              console.error("Firebase Storage TTS upload failed, falling back to local Blob:", storageError);
-            }
+            const fileName = `synthesis_${tempClientId}.mp3`;
+            const matchedProject =
+              script.group && script.group !== 'General'
+                ? projects.find((p) => p.name === script.group)
+                : undefined;
+            const durableRes = await uploadDurableAudioOnly({
+              file: blob,
+              fileName,
+              mimeType: synthResult.mimeType || blob.type || 'audio/mpeg',
+              projectId: matchedProject?.id ?? null,
+            });
+            recordId = durableRes.recordingId;
+            url = durableRes.audioUrl || `/api/recordings/${recordId}/audio`;
+          } else {
+            tempObjectUrl = URL.createObjectURL(blob);
+            url = tempObjectUrl;
           }
 
           const record = {
@@ -324,6 +353,9 @@ const TextToAudioView: React.FC<TextToAudioViewProps> = ({
           
           if (authStatus === AuthStatus.LOGGED_IN) {
             onSave(record);
+          }
+          if (tempObjectUrl && authStatus === AuthStatus.LOGGED_IN) {
+            URL.revokeObjectURL(tempObjectUrl);
           }
           return record;
         } finally {
@@ -369,20 +401,37 @@ const TextToAudioView: React.FC<TextToAudioViewProps> = ({
       </header>
 
       {downloadModal && (
-        <div className="fixed inset-0 bg-brand-primary/60 backdrop-blur-sm z-[200] flex items-center justify-center p-6">
-          <div className="bg-white rounded-lg p-10 max-w-sm w-full space-y-8 shadow-2xl animate-in zoom-in-95">
-            <div className="text-center space-y-2">
-              <h2 className="text-brand-primary text-[26px] font-medium">Audio export</h2>
-              <p className="text-slate-500 text-sm font-normal">Asset: {downloadModal.name}</p>
+        <div className="fixed inset-0 bg-brand-primary/60 backdrop-blur-sm z-[200] flex items-center justify-center p-4 sm:p-6">
+          <div className="bg-white rounded-2xl p-6 sm:p-8 max-w-md w-full max-h-[85vh] flex flex-col space-y-6 shadow-2xl animate-in zoom-in-95">
+            <div className="text-center space-y-1.5 shrink-0">
+              <h2 className="text-brand-primary text-xl sm:text-2xl font-bold">Audio export</h2>
+              <p className="text-slate-500 text-xs sm:text-sm font-normal">Asset: {downloadModal.name}</p>
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-2 gap-3 shrink-0">
               {['WAV', 'MP3'].map(fmt => (
-                <button key={fmt} onClick={() => setSelectedFormat(fmt)} className={`py-3 rounded-lg text-[11px] font-medium border-2 transition-all ${selectedFormat === fmt ? 'bg-brand-accent text-brand-primary border-brand-accent scale-[1.02]' : 'bg-brand-background text-slate-400 border-brand-divider/30 hover:border-brand-accent'}`}>{fmt}</button>
+                <button 
+                  key={fmt} 
+                  onClick={() => setSelectedFormat(fmt)} 
+                  className={`py-3 rounded-xl text-xs font-bold border-2 transition-all ${selectedFormat === fmt ? 'bg-brand-primary text-white border-brand-primary scale-[1.02] shadow-sm' : 'bg-slate-50 text-slate-600 border-slate-200 hover:border-brand-primary/40'}`}
+                >
+                  {fmt}
+                </button>
               ))}
             </div>
-            <div className="flex flex-col space-y-3">
-              <button onClick={handleDownloadConfirm} disabled={!selectedFormat} className="w-full py-4 bg-brand-primary text-white rounded-lg font-medium tracking-widest text-[11px] disabled:opacity-50 transition-all shadow-xl active:scale-[0.98]">Confirm & start download</button>
-              <button onClick={() => setDownloadModal(null)} className="text-[13px] font-medium text-slate-400 text-center hover:text-slate-600 transition-colors">Cancel Request</button>
+            <div className="flex flex-col space-y-3 shrink-0 pt-2">
+              <button 
+                onClick={handleDownloadConfirm} 
+                disabled={!selectedFormat} 
+                className="w-full py-3.5 bg-brand-primary text-white rounded-xl font-bold tracking-wider text-xs uppercase disabled:opacity-50 transition-all shadow-md active:scale-[0.98]"
+              >
+                Confirm & start download
+              </button>
+              <button 
+                onClick={() => setDownloadModal(null)} 
+                className="text-xs font-semibold text-slate-400 text-center hover:text-slate-600 transition-colors py-1"
+              >
+                Cancel Request
+              </button>
             </div>
           </div>
         </div>
@@ -390,7 +439,7 @@ const TextToAudioView: React.FC<TextToAudioViewProps> = ({
 
       <div className="space-y-8">
         {scripts.map((script, index) => (
-          <div key={script.id} className={`bg-white rounded-lg p-10 shadow-sm border transition-all space-y-10 relative overflow-hidden animate-in slide-in-from-bottom-4 ${processingIds.has(script.id) ? 'border-brand-accent ring-1 ring-brand-accent/20' : 'border-brand-divider/20'}`}>
+          <div key={script.id} className={`bg-white rounded-xl p-6 sm:p-8 lg:p-10 shadow-sm border transition-all space-y-6 sm:space-y-8 relative overflow-hidden animate-in slide-in-from-bottom-4 ${processingIds.has(script.id) ? 'border-brand-accent ring-1 ring-brand-accent/20' : 'border-brand-divider/20'}`}>
             {processingIds.has(script.id) && (
               <div className="absolute inset-0 bg-white/60 backdrop-blur-[1px] z-10 flex flex-col items-center justify-center space-y-4">
                 <div className="w-10 h-10 border-4 border-brand-primary border-t-transparent rounded-full animate-spin"></div>
@@ -409,8 +458,8 @@ const TextToAudioView: React.FC<TextToAudioViewProps> = ({
               </div>
               <div className="flex items-center space-x-3">
                 {scripts.length > 1 && (
-                  <button onClick={() => removeScript(script.id)} className="text-red-400 hover:text-red-500 transition-colors">
-                    <i className="fa-solid fa-trash-can"></i>
+                  <button onClick={() => removeScript(script.id)} className="p-1.5 text-slate-400 hover:text-red-500 rounded-md hover:bg-red-50 transition-colors" title="Delete script">
+                    <Trash2 className="w-4 h-4" />
                   </button>
                 )}
               </div>
@@ -419,83 +468,105 @@ const TextToAudioView: React.FC<TextToAudioViewProps> = ({
             {!script.isMinimized && (
               <>
                 {/* Step 1: Voice Selection */}
-                <div className={`space-y-4 transition-all ${showGenderError === script.id ? 'animate-bounce' : ''}`}>
+                <div className={`space-y-3 transition-all ${showGenderError === script.id ? 'animate-bounce' : ''}`}>
                   <div className="flex items-center justify-between">
-                    <label className="block text-[11px] font-medium text-slate-500 tracking-widest">
+                    <label className="block text-[11px] font-semibold text-slate-600 tracking-wider uppercase">
                       Step 1: Choose voice archetype
                     </label>
                   </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                      <button 
+                       type="button"
                        onClick={() => authStatus !== AuthStatus.GUEST && updateScript(script.id, { gender: 'male' })}
                        disabled={authStatus === AuthStatus.GUEST}
-                       className={`group relative py-10 rounded-xl font-bold uppercase tracking-[0.2em] text-[10px] transition-all flex flex-col items-center justify-center space-y-4 border-2 ${script.gender === 'male' ? 'bg-brand-primary text-brand-accent border-brand-primary shadow-2xl scale-[1.02]' : 'bg-brand-background text-slate-400 border-brand-divider/10 hover:border-brand-primary/30'} ${authStatus === AuthStatus.GUEST ? 'cursor-not-allowed opacity-50' : ''}`}
+                       className={`group relative p-4 rounded-xl text-left border transition-all flex items-center gap-4 ${script.gender === 'male' ? 'bg-brand-primary text-white border-brand-primary shadow-md ring-2 ring-brand-primary/20' : 'bg-brand-background text-slate-700 border-brand-divider/20 hover:border-brand-primary/30 hover:bg-white'} ${authStatus === AuthStatus.GUEST ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}`}
                      >
-                        <div className={`w-12 h-12 rounded-full flex items-center justify-center transition-colors ${script.gender === 'male' ? 'bg-brand-accent/20' : 'bg-slate-100 group-hover:bg-brand-primary/10'}`}>
-                          <i className="fa-solid fa-person text-xl"></i>
+                        <div className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 transition-colors ${script.gender === 'male' ? 'bg-white/10 text-brand-accent' : 'bg-slate-100 text-slate-600 group-hover:bg-brand-primary/10 group-hover:text-brand-primary'}`}>
+                          <User className="w-5 h-5" />
                         </div>
-                        <span>Masculine Archetype</span>
-                        {script.gender === 'male' && <div className="absolute top-3 right-3 w-2 h-2 bg-brand-accent rounded-full animate-pulse"></div>}
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center justify-between">
+                            <span className="text-sm font-semibold truncate">Masculine Voice</span>
+                            {script.gender === 'male' && <Check className="w-4 h-4 text-brand-accent shrink-0" />}
+                          </div>
+                          <p className={`text-xs mt-0.5 truncate ${script.gender === 'male' ? 'text-slate-300' : 'text-slate-500'}`}>Professional deep timbre narrative</p>
+                        </div>
                      </button>
                      <button 
+                       type="button"
                        onClick={() => authStatus !== AuthStatus.GUEST && updateScript(script.id, { gender: 'female' })}
                        disabled={authStatus === AuthStatus.GUEST}
-                       className={`group relative py-10 rounded-xl font-bold uppercase tracking-[0.2em] text-[10px] transition-all flex flex-col items-center justify-center space-y-4 border-2 ${script.gender === 'female' ? 'bg-brand-primary text-brand-accent border-brand-primary shadow-2xl scale-[1.02]' : 'bg-brand-background text-slate-400 border-brand-divider/10 hover:border-brand-primary/30'} ${authStatus === AuthStatus.GUEST ? 'cursor-not-allowed opacity-50' : ''}`}
+                       className={`group relative p-4 rounded-xl text-left border transition-all flex items-center gap-4 ${script.gender === 'female' ? 'bg-brand-primary text-white border-brand-primary shadow-md ring-2 ring-brand-primary/20' : 'bg-brand-background text-slate-700 border-brand-divider/20 hover:border-brand-primary/30 hover:bg-white'} ${authStatus === AuthStatus.GUEST ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}`}
                      >
-                        <div className={`w-12 h-12 rounded-full flex items-center justify-center transition-colors ${script.gender === 'female' ? 'bg-brand-accent/20' : 'bg-slate-100 group-hover:bg-brand-primary/10'}`}>
-                          <i className="fa-solid fa-person-dress text-xl"></i>
+                        <div className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 transition-colors ${script.gender === 'female' ? 'bg-white/10 text-brand-accent' : 'bg-slate-100 text-slate-600 group-hover:bg-brand-primary/10 group-hover:text-brand-primary'}`}>
+                          <Mic2 className="w-5 h-5" />
                         </div>
-                        <span>Feminine Archetype</span>
-                        {script.gender === 'female' && <div className="absolute top-3 right-3 w-2 h-2 bg-brand-accent rounded-full animate-pulse"></div>}
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center justify-between">
+                            <span className="text-sm font-semibold truncate">Feminine Voice</span>
+                            {script.gender === 'female' && <Check className="w-4 h-4 text-brand-accent shrink-0" />}
+                          </div>
+                          <p className={`text-xs mt-0.5 truncate ${script.gender === 'female' ? 'text-slate-300' : 'text-slate-500'}`}>Articulate clear conversational tone</p>
+                        </div>
                      </button>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 md:gap-8 pt-4 border-t border-brand-divider/20">
-                    <div className="flex-1">
-                      <ProjectDropdown 
-                        selected={script.group}
-                        onSelect={(name) => handleGroupChange(script.id, name)}
-                        isOpen={activeDropdownId === script.id}
-                        setIsOpen={(open) => setActiveDropdownId(open ? script.id : null)}
-                        disabled={authStatus === AuthStatus.GUEST}
-                      />
-                    </div>
+                {/* Step 2 & 3: Project and Intelligence Details Grid */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-6 pt-4 border-t border-brand-divider/20">
+                  <div className="space-y-2 text-left">
+                    <label className="block text-[11px] font-semibold text-slate-600 tracking-wider uppercase">
+                      Step 2: Assign Project
+                    </label>
+                    <ProjectDropdown 
+                      selected={script.group}
+                      onSelect={(name) => handleGroupChange(script.id, name)}
+                      isOpen={activeDropdownId === script.id}
+                      setIsOpen={(open) => setActiveDropdownId(open ? script.id : null)}
+                      disabled={authStatus === AuthStatus.GUEST}
+                      showLabel={false}
+                      className="w-full"
+                    />
+                  </div>
 
-                  <div className="space-y-4 text-left">
-                     <label className="block text-[11px] font-medium text-slate-500 tracking-widest">Step 3: Intelligence details</label>
-                     <div className="bg-brand-background border border-brand-divider/30 rounded-lg px-4 py-4 flex items-center justify-between">
-                        <div className="flex flex-col">
-                           <span className="text-[11px] font-medium text-slate-400">Target voice</span>
-                           <span className={`text-sm font-medium ${script.gender ? 'text-brand-primary' : 'text-slate-300'}`}>
-                             {script.gender ? (script.gender === 'male' ? 'Masculine' : 'Feminine') : 'None selected'}
-                           </span>
-                        </div>
-                        <div className="h-8 w-[1px] bg-brand-divider/20"></div>
-                        <div className="flex flex-col text-right">
-                           <span className="text-[11px] font-medium text-slate-400">Status</span>
-                           <span className={`text-sm font-medium ${!script.gender ? 'text-slate-300' : script.text.trim() ? 'text-emerald-600' : 'text-brand-primary'}`}>
-                             {!script.gender ? 'Awaiting selection' : script.text.trim() ? 'Ready' : 'Pending input'}
-                           </span>
-                        </div>
-                     </div>
+                  <div className="space-y-2 text-left">
+                    <label className="block text-[11px] font-semibold text-slate-600 tracking-wider uppercase">
+                      Step 3: Intelligence details
+                    </label>
+                    <div className="bg-brand-background border border-brand-divider/30 rounded-lg px-4 py-2.5 flex items-center justify-between min-h-[42px]">
+                      <div className="flex flex-col">
+                        <span className="text-[10px] font-medium text-slate-500 uppercase tracking-wider">Target voice</span>
+                        <span className={`text-xs font-semibold ${script.gender ? 'text-brand-primary' : 'text-slate-400'}`}>
+                          {script.gender ? (script.gender === 'male' ? 'Masculine' : 'Feminine') : 'None selected'}
+                        </span>
+                      </div>
+                      <div className="h-7 w-[1px] bg-brand-divider/20"></div>
+                      <div className="flex flex-col text-right">
+                        <span className="text-[10px] font-medium text-slate-500 uppercase tracking-wider">Status</span>
+                        <span className={`text-xs font-semibold ${!script.gender ? 'text-slate-400' : script.text.trim() ? 'text-emerald-600' : 'text-brand-primary'}`}>
+                          {!script.gender ? 'Awaiting selection' : script.text.trim() ? 'Ready' : 'Pending input'}
+                        </span>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
-                <div className="space-y-4 text-left">
-                  <label className="block text-[11px] font-medium text-slate-500 tracking-widest">Script content</label>
+                <div className="space-y-3 text-left">
+                  <div className="flex items-center justify-between">
+                    <label className="block text-[11px] font-semibold text-slate-600 tracking-wider uppercase">Script content</label>
+                    <span className="text-xs text-slate-500 font-mono">{script.text.length} characters</span>
+                  </div>
                   <textarea
                     value={script.text}
                     onChange={(e) => updateScript(script.id, { text: e.target.value })}
                     placeholder="Enter professional script for narrative synthesis..."
-                    className="w-full h-40 p-8 rounded-lg bg-brand-background border border-brand-divider/30 focus:ring-4 focus:ring-brand-primary/5 focus:outline-none resize-none text-brand-primary placeholder:text-slate-300 transition-all font-normal"
+                    className="w-full min-h-[180px] p-4 rounded-lg bg-brand-background border border-brand-divider/30 focus:bg-white focus:border-brand-primary focus:ring-2 focus:ring-brand-primary/10 focus:outline-none resize-y text-brand-primary placeholder:text-slate-400 transition-all text-sm leading-relaxed"
                   />
                 </div>
 
-                <div className="flex items-center justify-between pt-4 border-t border-brand-divider/10">
-                  <span className="text-[11px] font-medium text-slate-400 tracking-widest">
-                    {script.text.length} chars / target: {script.group}
-                  </span>
+                <div className="flex items-center justify-between pt-3 border-t border-brand-divider/10 text-xs text-slate-500">
+                  <span>Project target: <strong className="text-brand-primary font-medium">{script.group}</strong></span>
+                  <span>{script.text.trim().split(/\s+/).filter(Boolean).length} words</span>
                 </div>
               </>
             )}
@@ -503,40 +574,43 @@ const TextToAudioView: React.FC<TextToAudioViewProps> = ({
         ))}
       </div>
 
-      <div className="flex justify-end items-center gap-4">
+      <div className="flex flex-col sm:flex-row justify-end items-stretch sm:items-center gap-4">
         <button 
+          type="button"
           onClick={addScript}
-          className="text-[11px] font-medium tracking-widest text-brand-primary bg-white border border-brand-divider/30 px-6 py-3 rounded-lg hover:bg-brand-background transition-all shadow-sm"
+          className="text-xs font-semibold text-brand-primary bg-white border border-brand-divider/30 px-5 py-2.5 rounded-lg hover:bg-brand-background transition-all shadow-sm flex items-center justify-center gap-2"
         >
-          <i className="fa-solid fa-plus mr-2"></i>
-          Add another script
+          <Plus className="w-3.5 h-3.5" />
+          <span>Add another script</span>
         </button>
-        <div className="flex flex-col items-end gap-2">
+        <div className="flex flex-col items-stretch sm:items-end gap-2">
           {scripts.some(s => !s.text.trim() || (authStatus !== AuthStatus.GUEST && !s.gender)) && (
-            <p className="text-[10px] text-amber-600 font-medium animate-pulse">
-              <i className="fa-solid fa-circle-info mr-1"></i>
-              Complete all scripts to enable generation
+            <p className="text-xs text-amber-700 font-medium flex items-center gap-1.5 bg-amber-50 px-3 py-1 rounded-md border border-amber-200">
+              <Info className="w-3.5 h-3.5 shrink-0" />
+              <span>Complete all scripts and voice selections to synthesize</span>
             </p>
           )}
           <button
+            type="button"
             onClick={handleGenerateAll}
             disabled={isProcessing || scripts.some(s => !s.text.trim() || (authStatus !== AuthStatus.GUEST && !s.gender))}
-            className={`flex items-center justify-center gap-4 px-16 py-6 rounded-xl font-bold uppercase tracking-[0.2em] text-[11px] transition-all shadow-2xl active:scale-95 ${isProcessing || scripts.some(s => !s.text.trim() || (authStatus !== AuthStatus.GUEST && !s.gender)) ? 'bg-slate-200 text-slate-400 cursor-not-allowed' : 'bg-brand-primary text-[#0F172A] shadow-brand-primary/20 hover:brightness-110 hover:scale-[1.02]'}`}>
-            {isProcessing ? <i className="fa-solid fa-circle-notch animate-spin text-lg" /> : <i className="fa-solid fa-waveform text-lg" />}
-            {isProcessing ? 'Synthesizing Intelligence...' : `Initialize ${scripts.length > 1 ? `Batch (${scripts.length})` : 'Synthesis Module'}`}
+            className={`flex items-center justify-center gap-3 px-8 py-3.5 rounded-xl font-semibold text-xs tracking-wider transition-all shadow-md active:scale-95 ${isProcessing || scripts.some(s => !s.text.trim() || (authStatus !== AuthStatus.GUEST && !s.gender)) ? 'bg-slate-200 text-slate-400 cursor-not-allowed' : 'bg-brand-primary text-white shadow-brand-primary/20 hover:bg-brand-secondary'}`}
+          >
+            {isProcessing ? <Loader2 className="w-4 h-4 animate-spin" /> : <AudioLines className="w-4 h-4" />}
+            <span>{isProcessing ? 'Synthesizing Narrative...' : `Synthesize ${scripts.length > 1 ? `Batch (${scripts.length})` : 'Speech'}`}</span>
           </button>
         </div>
       </div>
 
       {generatedAudios.length > 0 && (
         <div className="space-y-6">
-          <h2 className="text-brand-primary tracking-widest text-left text-[26px] font-medium">Session intelligence</h2>
+          <h2 className="text-brand-primary tracking-tight text-left text-2xl font-semibold">Session intelligence</h2>
           <div className="space-y-4">
             {generatedAudios.map((item) => (
-              <div key={item.id} className="bg-white border border-brand-divider/20 rounded-lg p-8 shadow-sm space-y-6 animate-in slide-in-from-top-4">
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
-                    <div className="flex flex-col space-y-2 text-left">
-                        <div className="flex items-center gap-4">
+              <div key={item.id} className="bg-white border border-brand-divider/20 rounded-xl p-5 sm:p-6 shadow-sm space-y-4 animate-in slide-in-from-top-4">
+                <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 sm:gap-6">
+                    <div className="flex flex-col space-y-3 text-left flex-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-4">
                           <div className="flex flex-col">
                             <ProjectDropdown 
                               selected={item.group}
@@ -547,35 +621,36 @@ const TextToAudioView: React.FC<TextToAudioViewProps> = ({
                             />
                           </div>
                           <div className="flex flex-col">
-                            <label className="text-xs text-gray-500 mb-1 block">
-                              Type
+                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1 block">
+                              Voice
                             </label>
-                            <span className={`px-3 py-1 text-xs rounded-full font-semibold ${item.gender === 'male' ? 'bg-blue-100 text-blue-600' : 'bg-pink-100 text-pink-600'}`}>
-                              {item.gender} narrative
+                            <span className={`px-2.5 py-1 text-xs rounded-full font-semibold inline-flex items-center gap-1.5 ${item.gender === 'male' ? 'bg-blue-50 text-blue-700 border border-blue-200' : 'bg-rose-50 text-rose-700 border border-rose-200'}`}>
+                              {item.gender === 'male' ? <User className="w-3 h-3" /> : <Mic2 className="w-3 h-3" />}
+                              <span className="capitalize">{item.gender}</span>
                             </span>
                           </div>
                           <div className="flex flex-col">
-                            <label className="text-xs text-gray-500 mb-1 block">
+                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1 block">
                               Date
                             </label>
                             <div className="flex items-center gap-2">
-                              <p className="text-[11px] text-slate-400 font-medium tracking-widest">{item.date}</p>
+                              <p className="text-xs text-slate-500 font-mono">{item.date}</p>
                             </div>
                           </div>
                         </div>
                        <div className="space-y-2">
-                         <p className={`text-brand-primary text-base font-normal italic leading-relaxed ${expandedTextIds.has(item.id) ? '' : 'line-clamp-2 max-w-xl'}`}>
+                         <p className={`text-slate-800 text-sm leading-relaxed ${expandedTextIds.has(item.id) ? '' : 'line-clamp-2 max-w-2xl'}`}>
                            "{item.fullText}"
                          </p>
                          {item.fullText.length > 100 && (
                            <button 
                              onClick={() => toggleTextExpansion(item.id)}
-                             className="text-[11px] font-medium text-brand-primary hover:underline flex items-center gap-1"
+                             className="text-xs font-semibold text-brand-primary hover:underline inline-flex items-center gap-1"
                            >
                              {expandedTextIds.has(item.id) ? (
-                               <><i className="fa-solid fa-compress"></i> show less</>
+                               <><Minimize2 className="w-3.5 h-3.5" /> <span>Show less</span></>
                              ) : (
-                               <><i className="fa-solid fa-expand"></i> show full narrative</>
+                               <><Maximize2 className="w-3.5 h-3.5" /> <span>Show full script</span></>
                              )}
                            </button>
                          )}
@@ -585,17 +660,17 @@ const TextToAudioView: React.FC<TextToAudioViewProps> = ({
                   <div className="flex items-center space-x-3 shrink-0">
                     <button 
                       onClick={() => handlePlayAudio(item)}
-                      className={`flex items-center space-x-2 px-6 py-3 rounded-lg font-medium text-[11px] tracking-widest transition-all shadow-md ${activePlaybackId === item.id && playbackStatus === 'playing' ? 'bg-brand-secondary text-[#0F172A]' : 'bg-brand-primary text-[#0F172A] shadow-brand-primary/10'}`}
+                      className={`flex items-center space-x-2 px-5 py-2.5 rounded-lg font-semibold text-xs transition-all shadow-sm ${activePlaybackId === item.id && playbackStatus === 'playing' ? 'bg-brand-secondary text-white' : 'bg-brand-primary text-white hover:bg-brand-secondary'}`}
                     >
-                      <i className={`fa-solid ${activePlaybackId === item.id && playbackStatus === 'playing' ? 'fa-pause' : 'fa-play'}`}></i>
+                      {activePlaybackId === item.id && playbackStatus === 'playing' ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
                       <span>{activePlaybackId === item.id && playbackStatus === 'playing' ? 'Pause' : 'Play'}</span>
                     </button>
                     <button 
                       onClick={() => triggerDownload(item.id, `Speech_${item.id}`, item.audioUrl)}
-                      className="p-3 bg-slate-50 text-slate-500 rounded-lg hover:bg-brand-primary hover:text-white transition-all shadow-sm"
+                      className="p-2.5 bg-slate-50 text-slate-600 rounded-lg hover:bg-brand-primary hover:text-white transition-all shadow-sm border border-slate-200"
                       title="Download synthesized audio"
                     >
-                      <i className="fa-solid fa-download text-xs"></i>
+                      <Download className="w-4 h-4" />
                     </button>
                   </div>
                 </div>

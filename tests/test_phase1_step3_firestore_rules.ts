@@ -53,7 +53,7 @@ export class FirestoreRulesEngine {
     if (!fs.existsSync(resolvedPath)) {
       throw new Error(`firestore.rules file not found at ${resolvedPath}`);
     }
-    this.rulesContent = fs.readFileSync(resolvedPath, 'utf-8');
+    this.rulesContent = fs.readFileSync(resolvedPath, 'utf-8').replace(/\r\n/g, '\n');
     this.dbState = {
       documents: new Map()
     };
@@ -233,7 +233,7 @@ export class FirestoreRulesEngine {
     docId: string,
     operation: 'get' | 'list' | 'create' | 'update' | 'delete',
     context: SecurityRequestContext
-  ): { allowed: boolean; reason: string } {
+  ): { allowed: boolean; reason: string; resultingData?: Record<string, any> } {
     const isAuth = this.evalIsAuthenticated(context);
     const existingData = context.resourceData || (operation !== 'create' ? this.getDoc(`${collection}/${docId}`) : undefined);
     const incomingData = context.incomingData;
@@ -356,18 +356,44 @@ export class FirestoreRulesEngine {
       }
       if (operation === 'update') {
         if (!existingData) return { allowed: false, reason: "Member doc not found" };
+        const resultingData = { ...existingData, ...incomingData };
         const isSelf = existingData.userId === context.auth!.uid;
-        // Check role escalation
-        if (incomingData?.role !== existingData.role) {
-          if (isSelf && !isAdmin) return { allowed: false, reason: "Self role escalation forbidden" };
-          if (!this.evalCanManageProjectMembers(context, existingData.projectId)) {
-            return { allowed: false, reason: "Only project managers can change roles" };
-          }
-          if (incomingData?.role === 'owner') {
-            return { allowed: false, reason: "Cannot promote member to owner" };
-          }
+
+        // Immutable identity and project association fields
+        if (resultingData.userId !== existingData.userId || resultingData.projectId !== existingData.projectId) {
+          return { allowed: false, reason: "Cannot modify immutable identity or project fields" };
         }
-        return { allowed: true, reason: "Member update allowed" };
+
+        // Check role escalation and owner demotion protection (SEC-07):
+        // Ordinary project admin/editor cannot demote or modify an existing owner
+        if (existingData.role === 'owner' && !isSelf && !isAdmin) {
+          return { allowed: false, reason: "Permission denied: project admin cannot demote or modify project owner" };
+        }
+
+        const roleChanged = resultingData.role !== existingData.role;
+
+        // Self-role modification forbidden (Case 2 requires request.resource.data.role == resource.data.role)
+        if (isSelf && !isAdmin && roleChanged) {
+          return { allowed: false, reason: "Self role escalation forbidden" };
+        }
+
+        // Only managers (or platform admin) can change roles
+        if (roleChanged && !isAdmin && !this.evalCanManageProjectMembers(context, existingData.projectId)) {
+          return { allowed: false, reason: "Only project managers can change roles" };
+        }
+
+        // Nobody (including platform admin) can promote a non-owner to owner
+        // ((isAdmin() && request.resource.data.role == resource.data.role) || request.resource.data.role != 'owner')
+        if (existingData.role !== 'owner' && resultingData.role === 'owner') {
+          return { allowed: false, reason: "Cannot promote member to owner" };
+        }
+
+        // Non-managers who are not self cannot update
+        if (!isSelf && !isAdmin && !this.evalCanManageProjectMembers(context, existingData.projectId)) {
+          return { allowed: false, reason: "Unauthorized: User cannot update project members" };
+        }
+
+        return { allowed: true, reason: "Member update allowed", resultingData };
       }
       if (operation === 'delete') {
         if (!existingData) return { allowed: false, reason: "Member not found" };
@@ -439,28 +465,8 @@ export class FirestoreRulesEngine {
         const allowed = isAdmin || (projectId && this.evalCanViewProject(context, projectId));
         return { allowed: Boolean(allowed), reason: allowed ? "Task read allowed" : "Task read denied" };
       }
-      if (operation === 'create') {
-        if (!projectId) return { allowed: false, reason: "Missing projectId" };
-        if (!this.evalCanEditProjectContent(context, projectId)) {
-          return { allowed: false, reason: "Viewer/commenter cannot create tasks" };
-        }
-        return { allowed: true, reason: "Task created" };
-      }
-      if (operation === 'update') {
-        if (!existingData) return { allowed: false, reason: "Task not found" };
-        if (incomingData?.projectId && incomingData.projectId !== existingData.projectId) {
-          return { allowed: false, reason: "Cross-project task move denied" };
-        }
-        if (!this.evalCanEditProjectContent(context, existingData.projectId)) {
-          return { allowed: false, reason: "Viewer/commenter cannot mutate tasks" };
-        }
-        return { allowed: true, reason: "Task updated" };
-      }
-      if (operation === 'delete') {
-        if (!existingData) return { allowed: false, reason: "Task not found" };
-        const allowed = isAdmin || this.evalIsProjectAdmin(context, existingData.projectId) ||
-          (existingData.createdBy === context.auth!.uid && this.evalCanEditProjectContent(context, existingData.projectId));
-        return { allowed, reason: allowed ? "Task deleted" : "Delete denied" };
+      if (operation === 'create' || operation === 'update' || operation === 'delete') {
+        return { allowed: false, reason: "Direct client task mutations denied (server-authoritative)" };
       }
     }
 
@@ -637,7 +643,7 @@ export function runPhase1Step3RulesTestSuite(): { total: number; passed: number;
   console.log("\n================================================================================");
   console.log("🛡️  ECHONOTE PHASE 1 STEP 3: FIRESTORE SECURITY RULES VERIFICATION");
   console.log("================================================================================");
-  console.log("Testing ACTUAL firestore.rules file deterministically against 41 test scenarios.\n");
+  console.log("Testing ACTUAL firestore.rules file deterministically against 47 test scenarios (Deterministic Model, NOT emulator).\n");
 
   const engine = new FirestoreRulesEngine();
   const rules = engine.getRawRules();
@@ -701,6 +707,7 @@ export function runPhase1Step3RulesTestSuite(): { total: number; passed: number;
   });
 
   // Project Members for proj_alpha_1
+  engine.setDoc("projectMembers/user_alpha_owner_proj_alpha_1", { projectId: "proj_alpha_1", userId: "user_alpha_owner", role: "owner", displayName: "Alpha Owner" });
   engine.setDoc("projectMembers/user_alpha_admin_proj_alpha_1", { projectId: "proj_alpha_1", userId: "user_alpha_admin", role: "admin" });
   engine.setDoc("projectMembers/user_alpha_commenter_proj_alpha_1", { projectId: "proj_alpha_1", userId: "user_alpha_commenter", role: "commenter" });
   engine.setDoc("projectMembers/user_alpha_viewer_proj_alpha_1", { projectId: "proj_alpha_1", userId: "user_alpha_viewer", role: "viewer" });
@@ -868,7 +875,7 @@ export function runPhase1Step3RulesTestSuite(): { total: number; passed: number;
     ...ctxAlphaAdmin,
     incomingData: { projectId: "proj_alpha_1", status: "in_progress", title: "Task 1" }
   });
-  recordTest(22, "authorized project admin can update task", t22.allowed, t22.reason, "Allowed");
+  recordTest(22, "project admin direct client task update denied (server-authoritative)", !t22.allowed, t22.reason, "Denied");
 
   // Moving task across projects denied
   const t23 = engine.evaluateOperation('tasks', 'task_alpha_1', 'update', {
@@ -998,6 +1005,55 @@ export function runPhase1Step3RulesTestSuite(): { total: number; passed: number;
   const t41 = engine.evaluateOperation('unknown_sensitive_collection', 'doc_1', 'get', ctxPlatformAdmin);
   recordTest(41, "unknown/unlisted collection access denied", !t41.allowed, t41.reason, "Denied");
 
+  // --------------------------------------------------------------------------
+  // SCENARIOS 42 & 43: PLATFORM-ADMIN OWNER METADATA RETENTION & PROMOTION DENIAL (SEC-07)
+  // --------------------------------------------------------------------------
+  // Platform-admin can update permitted metadata on existing owner while retaining role owner
+  const t42 = engine.evaluateOperation('projectMembers', 'user_alpha_owner_proj_alpha_1', 'update', {
+    ...ctxPlatformAdmin,
+    incomingData: { role: "owner", displayName: "Platform Admin Updated Name" }
+  });
+  recordTest(42, "platform-admin owner metadata retention allowed", t42.allowed, t42.reason, "Allowed");
+
+  // Platform-admin cannot promote non-owner member to owner
+  const t43 = engine.evaluateOperation('projectMembers', 'user_alpha_viewer_proj_alpha_1', 'update', {
+    ...ctxPlatformAdmin,
+    incomingData: { role: "owner" }
+  });
+  recordTest(43, "platform-admin promotion of non-owner to owner denied", !t43.allowed, t43.reason, "Denied");
+
+  // --------------------------------------------------------------------------
+  // SCENARIOS 44 - 47: PARTIAL-UPDATE MODELLING & OWNER PERMISSIONS (SEC-07 Step 1.3.2.1)
+  // --------------------------------------------------------------------------
+  // Test 44 — Owner metadata-only partial update (deliberately omitting role)
+  const t44 = engine.evaluateOperation('projectMembers', 'user_alpha_owner_proj_alpha_1', 'update', {
+    ...ctxAlphaOwner,
+    incomingData: { displayName: "Updated Owner Name" }
+  });
+  recordTest(44, "owner metadata-only partial update allowed", t44.allowed, t44.reason, "Allowed");
+
+  // Test 45 — Owner self-role change remains denied
+  const t45 = engine.evaluateOperation('projectMembers', 'user_alpha_owner_proj_alpha_1', 'update', {
+    ...ctxAlphaOwner,
+    incomingData: { role: "admin" }
+  });
+  recordTest(45, "owner self-role change remains denied", !t45.allowed, t45.reason, "Denied");
+
+  // Test 46 — Platform-admin owner metadata-only partial update (deliberately omitting role)
+  const t46 = engine.evaluateOperation('projectMembers', 'user_alpha_owner_proj_alpha_1', 'update', {
+    ...ctxPlatformAdmin,
+    incomingData: { displayName: "Platform Admin Metadata Update" }
+  });
+  const t46RolePreserved = t46.allowed && (t46.resultingData?.role === 'owner');
+  recordTest(46, "platform-admin owner metadata-only partial update allowed with role owner", t46RolePreserved, t46.reason, "Allowed");
+
+  // Test 47 — Platform-admin promotion of non-owner remains denied
+  const t47 = engine.evaluateOperation('projectMembers', 'user_alpha_viewer_proj_alpha_1', 'update', {
+    ...ctxPlatformAdmin,
+    incomingData: { role: "owner" }
+  });
+  recordTest(47, "platform-admin promotion of non-owner remains denied", !t47.allowed, t47.reason, "Denied");
+
   // Summary
   const passed = results.filter(r => r.passed).length;
   const failed = results.filter(r => !r.passed).length;
@@ -1010,11 +1066,11 @@ export function runPhase1Step3RulesTestSuite(): { total: number; passed: number;
     console.error(`\n❌ Failed tests:`);
     results.filter(r => !r.passed).forEach(r => console.error(`  - [Test ${r.id}] ${r.description}`));
   } else {
-    console.log(`\n🎉 ALL 41 SECURITY RULES SCENARIOS PASSED WITH RIGOROUS ENFORCEMENT!`);
+    console.log(`\n🎉 ALL ${results.length} SECURITY RULES SCENARIOS PASSED WITH RIGOROUS ENFORCEMENT!`);
   }
 
-  console.log("\n[Notice]: Tested directly against actual firestore.rules AST & logic.");
-  console.log("[Notice]: Firebase Local Emulator Suite unavailable in runtime container (Java runtime not found). Deterministic rule engine verified actual rule expressions.\n");
+  console.log("\n[Notice]: Tested directly against deterministic model of firestore.rules logic (NOT actual Firestore Emulator).");
+  console.log("[Notice]: Deterministic model verifies actual rule AST expressions and RBAC invariants in-memory.\n");
 
   return { total: results.length, passed, failed, results };
 }

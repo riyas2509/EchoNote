@@ -137,7 +137,9 @@ export function validateAndResolveApiUrl(
 
 export const APPROVED_PRODUCTION_HOSTS: readonly string[] = [
   'echonote-25.vercel.app',
-  'echonote.vercel.app'
+  'echonote.vercel.app',
+  'echotechai.in',
+  'www.echotechai.in'
 ];
 
 export const APPROVED_STAGING_HOSTS: readonly string[] = [
@@ -291,6 +293,120 @@ export function getApiBaseUrl(): string {
 
   // Node.js / test environments default to same-origin relative URLs
   return '';
+}
+
+export interface WebhookUrlResolution {
+  url: string | null;
+  status: 'resolved' | 'unavailable';
+  reason?: string;
+}
+
+/**
+ * Resolves the confirmed public Zoom webhook endpoint URL.
+ * Safely fails closed if the host is untrusted, invalid, or cannot be determined.
+ * Never falls back to window.location.origin after an untrusted host exception.
+ */
+export function resolveZoomWebhookUrl(options?: {
+  hostname?: string;
+  origin?: string;
+  baseUrl?: string;
+}): WebhookUrlResolution {
+  try {
+    // 1. If explicit baseUrl provided in options, validate and use it
+    if (options?.baseUrl) {
+      const trimmed = options.baseUrl.trim().replace(/\/+$/, '');
+      if (trimmed && trimmed.startsWith('http')) {
+        return { url: `${trimmed}/api/webhooks/zoom`, status: 'resolved' };
+      }
+    }
+
+    // 2. Resolve active host parameters
+    let apiBase = '';
+    const hasWindow = typeof window !== 'undefined' && Boolean(window.location);
+    const activeHostname = options?.hostname ?? (hasWindow ? window.location.hostname : '');
+    const activeOrigin = options?.origin ?? (hasWindow ? window.location.origin : '');
+
+    if (options?.hostname) {
+      // Direct host parameter simulation (unit tests and custom invocation)
+      const normHost = normalizeHostname(options.hostname);
+      if (isApprovedStagingCloudRunHost(normHost) || isApprovedProductionCloudRunHost(normHost)) {
+        apiBase = activeOrigin || `https://${normHost}`;
+      } else if (APPROVED_PRODUCTION_HOSTS.includes(normHost)) {
+        apiBase = CLOUD_RUN_PRODUCTION_BACKEND;
+      } else if (APPROVED_STAGING_HOSTS.includes(normHost)) {
+        apiBase = CLOUD_RUN_STAGING_BACKEND;
+      } else if (normHost === 'localhost' || normHost === '127.0.0.1') {
+        apiBase = activeOrigin || `http://${normHost}:3000`;
+      } else {
+        return {
+          url: null,
+          status: 'unavailable',
+          reason: `Untrusted host "${normHost}" cannot resolve confirmed public webhook endpoint`
+        };
+      }
+    } else {
+      // Runtime browser/Node resolution via getApiBaseUrl()
+      try {
+        apiBase = getApiBaseUrl();
+      } catch (err: any) {
+        // Strict fail-closed: never fall back to window.location.origin after an untrusted host exception
+        return {
+          url: null,
+          status: 'unavailable',
+          reason: err?.message || 'Untrusted host environment'
+        };
+      }
+
+      // If getApiBaseUrl returned empty string (same-origin Cloud Run or localhost), use activeOrigin
+      if (!apiBase && hasWindow) {
+        const normHost = normalizeHostname(window.location.hostname);
+        if (normHost === 'localhost' || normHost === '127.0.0.1' || isApprovedStagingCloudRunHost(normHost) || isApprovedProductionCloudRunHost(normHost)) {
+          apiBase = window.location.origin || '';
+        }
+      }
+    }
+
+    if (!apiBase || !apiBase.startsWith('http')) {
+      return {
+        url: null,
+        status: 'unavailable',
+        reason: 'Public API base URL cannot be determined'
+      };
+    }
+
+    const cleanBase = apiBase.replace(/\/+$/, '');
+    return {
+      url: `${cleanBase}/api/webhooks/zoom`,
+      status: 'resolved'
+    };
+  } catch (err: any) {
+    return {
+      url: null,
+      status: 'unavailable',
+      reason: err?.message || 'Resolution failed safely'
+    };
+  }
+}
+
+/**
+ * Safely masks a Microsoft Teams incoming webhook URL by preserving only the domain
+ * and top-level path prefix, while stripping and masking all query parameters, tokens,
+ * and sensitive channel signature identifiers.
+ */
+export function maskHistoricalTeamsWebhookUrl(rawUrl: string | undefined | null): string {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.host;
+    const pathSegments = parsed.pathname.split('/').filter(Boolean);
+    const firstSegment = pathSegments.length > 0 ? `/${pathSegments[0]}` : '';
+    return `${parsed.protocol}//${host}${firstSegment}/••••••••••••••••`;
+  } catch {
+    return trimmed.slice(0, 15) + '••••••••••••••••';
+  }
 }
 
 export interface MfaPolicyChallengeDetail {
@@ -608,15 +724,173 @@ export function clearRecoveryTicket(): void {
   activeRecoveryTicket = null;
 }
 
+/* ==========================================================================
+   AUTHENTICATION TOKEN REFRESH & SAFE RETRY (Phase 2, Step A.2)
+   ========================================================================== */
+
+export interface InternalApiFetchOptions extends RequestInit {
+  _isRetry?: boolean;
+}
+
+export const RECOGNIZED_TOKEN_ERROR_CODES: ReadonlySet<string> = new Set([
+  'auth/id-token-expired',
+  'auth/id-token-revoked',
+  'auth/invalid-id-token',
+  'auth/invalid-token',
+  'auth/user-token-revoked',
+]);
+
+export const CANONICAL_AUTH_ERROR_MESSAGES: ReadonlySet<string> = new Set([
+  'invalid, expired, or revoked authentication token.',
+]);
+
+/**
+ * Determines whether a 401 error response payload indicates a recognized Firebase
+ * ID token expiration, invalidity, or revocation that can safely be resolved by
+ * refreshing the client-side ID token.
+ */
+export function isFirebaseTokenAuthError(errorData: any): boolean {
+  if (!errorData || typeof errorData !== 'object') return false;
+
+  const rawCode = typeof errorData.code === 'string' ? errorData.code.trim().toLowerCase() : '';
+  // Explicitly disallow argument errors (e.g. malformed inputs / bad arguments)
+  if (rawCode === 'auth/argument-error') {
+    return false;
+  }
+
+  if (rawCode && RECOGNIZED_TOKEN_ERROR_CODES.has(rawCode)) {
+    return true;
+  }
+
+  const rawMessage = typeof errorData.message === 'string' ? errorData.message.trim().toLowerCase() : '';
+  if (rawMessage && CANONICAL_AUTH_ERROR_MESSAGES.has(rawMessage)) {
+    return true;
+  }
+
+  if (
+    /firebase.*id.*token.*expired/i.test(rawMessage) ||
+    /id.*token.*(?:has\s+)?expired/i.test(rawMessage) ||
+    /token.*(?:has\s+)?expired/i.test(rawMessage) ||
+    /id.*token.*revoked/i.test(rawMessage)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Verifies whether the request body can be safely replayed on retry without consuming
+ * or duplicating non-rewindable streams.
+ */
+export function isReplayableRequestBody(body: any, input: RequestInfo | URL): boolean {
+  // If input is a Request whose body has already been consumed or is streaming
+  if (typeof Request !== 'undefined' && input instanceof Request) {
+    if (input.bodyUsed) return false;
+    if (input.body !== null && input.body !== undefined && body === undefined) {
+      return false;
+    }
+  }
+
+  if (body === undefined || body === null) {
+    return true;
+  }
+
+  if (typeof body === 'string') {
+    return true;
+  }
+
+  if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+    return true;
+  }
+
+  if (typeof ArrayBuffer !== 'undefined' && (body instanceof ArrayBuffer || ArrayBuffer.isView(body))) {
+    return true;
+  }
+
+  if (typeof Blob !== 'undefined' && body instanceof Blob) {
+    return true;
+  }
+
+  if (typeof FormData !== 'undefined' && body instanceof FormData) {
+    return true;
+  }
+
+  // ReadableStream or any object with reader/stream interface is not replayable
+  if (
+    typeof (body as any).getReader === 'function' ||
+    typeof (body as any).pipe === 'function' ||
+    typeof (body as any).pipeTo === 'function'
+  ) {
+    return false;
+  }
+
+  return false;
+}
+
+interface InFlightRefresh {
+  uid: string;
+  promise: Promise<string | null>;
+}
+
+let inFlightTokenRefresh: InFlightRefresh | null = null;
+
+/**
+ * Force-refreshes the Firebase ID token for the current user using auth.currentUser.getIdToken(true).
+ * Coalesces concurrent calls for the same authenticated UID into a single shared refresh promise.
+ */
+export async function getRefreshedAuthToken(expectedUid: string): Promise<string | null> {
+  const currentUser = auth?.currentUser;
+  if (!currentUser || currentUser.uid !== expectedUid) {
+    return null;
+  }
+
+  if (inFlightTokenRefresh && inFlightTokenRefresh.uid === expectedUid) {
+    return inFlightTokenRefresh.promise;
+  }
+
+  const refreshPromise = (async () => {
+    try {
+      if (typeof currentUser.getIdToken !== 'function') {
+        return null;
+      }
+      const token = await currentUser.getIdToken(true);
+      return typeof token === 'string' && token.trim().length > 0 ? token.trim() : null;
+    } catch (err: any) {
+      // Never log or leak sensitive credentials or error traces
+      console.warn('[apiClient] Forced Firebase ID token refresh failed:', err?.message || 'Token refresh failed');
+      return null;
+    } finally {
+      if (inFlightTokenRefresh?.promise === refreshPromise) {
+        inFlightTokenRefresh = null;
+      }
+    }
+  })();
+
+  inFlightTokenRefresh = {
+    uid: expectedUid,
+    promise: refreshPromise,
+  };
+
+  return refreshPromise;
+}
+
+export function _resetInFlightTokenRefreshForTesting(): void {
+  inFlightTokenRefresh = null;
+}
+
 /**
  * Wrapper around standard fetch that:
  * 1. Automatically resolves relative endpoints via getApiUrl()
  * 2. Automatically attaches the Firebase ID token in Authorization header
  * 3. Recovery tickets are strictly NEVER attached automatically to general API requests (dedicated recovery calls only)
  * 4. Provides clean error wrapping on network failure without leaking secrets
+ * 5. Automatically handles one-time safe Firebase ID token refresh and replay on 401 token expiration
  */
 export async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
-  let finalInput = input;
+  const isRetry = Boolean((init as InternalApiFetchOptions)._isRetry);
+  const isRequestInput = typeof Request !== 'undefined' && input instanceof Request;
+  let finalInput: RequestInfo | URL = input;
   let targetUrlStr = typeof input === 'string' ? input : input.toString();
 
   if (typeof input === 'string') {
@@ -624,22 +898,60 @@ export async function apiFetch(input: RequestInfo | URL, init: RequestInit = {})
       finalInput = getApiUrl(input);
       targetUrlStr = finalInput;
     }
+  } else if (isRequestInput) {
+    targetUrlStr = (input as Request).url;
   }
 
-  const token = await getAuthToken();
-  const headers = new Headers(init.headers || {});
+  // Pre-capture replay clone if input is a Request before fetch consumes its body
+  let requestCloneForRetry: Request | null = null;
+  if (isRequestInput && !isRetry) {
+    const req = input as Request;
+    if (req.body === null) {
+      requestCloneForRetry = req;
+    } else if (!req.bodyUsed) {
+      try {
+        requestCloneForRetry = req.clone();
+      } catch {
+        requestCloneForRetry = null;
+      }
+    }
+  }
+
+  // Capture user ID at request dispatch time to prevent cross-account replay after switch
+  const initialUser = auth?.currentUser;
+  const initialUid = initialUser?.uid || null;
+
+  // Build merged headers: inherit from Request if present, then layer init.headers
+  const headers = new Headers();
+  if (isRequestInput) {
+    for (const [k, v] of (input as Request).headers.entries()) {
+      headers.set(k, v);
+    }
+  }
+  if (init.headers) {
+    const initHeaders = new Headers(init.headers);
+    for (const [k, v] of initHeaders.entries()) {
+      headers.set(k, v);
+    }
+  }
 
   if (!headers.has('Content-Type') && !(init.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
   }
 
-  if (token && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${token}`);
+  if (!headers.has('Authorization')) {
+    const token = await getAuthToken();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
   }
+
+  // Strip internal retry options before passing to native fetch
+  const { _isRetry, ...fetchInit } = init as InternalApiFetchOptions;
 
   try {
     const res = await fetch(finalInput, {
-      ...init,
+      ...fetchInit,
       headers,
     });
 
@@ -664,10 +976,91 @@ export async function apiFetch(input: RequestInfo | URL, init: RequestInit = {})
       } catch {
         // Safe ignore non-JSON error bodies
       }
+      return res;
+    }
+
+    // One-time automatic token refresh & safe retry on 401
+    if (res.status === 401 && !isRetry) {
+      // 1. Must have an authenticated user matching original caller
+      if (!initialUid || !auth?.currentUser || auth.currentUser.uid !== initialUid) {
+        return res;
+      }
+
+      // 2. Request body must be safely replayable without stream consumption
+      if (isRequestInput) {
+        const req = input as Request;
+        // If request had a body, no init.body was passed, and request could not be cloned (e.g. already consumed or non-replayable)
+        if (req.body !== null && init.body === undefined && !requestCloneForRetry) {
+          return res;
+        }
+        if (init.body !== undefined && !isReplayableRequestBody(init.body, input)) {
+          return res;
+        }
+      } else {
+        if (!isReplayableRequestBody(init.body, input)) {
+          return res;
+        }
+      }
+
+      // 3. Inspect cloned response body for recognized Firebase token error
+      let isTokenError = false;
+      try {
+        const clone = res.clone();
+        const errorJson = await clone.json();
+        isTokenError = isFirebaseTokenAuthError(errorJson);
+      } catch {
+        isTokenError = false;
+      }
+
+      if (!isTokenError) {
+        return res;
+      }
+
+      // 4. Force-refresh token via Firebase Client SDK
+      const refreshedToken = await getRefreshedAuthToken(initialUid);
+      if (!refreshedToken) {
+        return res; // Refresh failed; preserve original 401
+      }
+
+      // 5. Verify user has not changed during async refresh
+      if (!auth?.currentUser || auth.currentUser.uid !== initialUid) {
+        return res; // User switched or logged out; abort replay
+      }
+
+      // 6. Build retry headers with refreshed Authorization bearer token
+      const retryHeaders = new Headers(headers);
+      retryHeaders.set('Authorization', `Bearer ${refreshedToken}`);
+
+      // 7. Replay original request exactly once
+      const retryInit: InternalApiFetchOptions = {
+        ...init,
+        headers: retryHeaders,
+        _isRetry: true,
+      };
+
+      if (isRequestInput && requestCloneForRetry) {
+        const retryRequest = new Request(requestCloneForRetry, {
+          ...fetchInit,
+          headers: retryHeaders,
+        });
+        return await apiFetch(retryRequest, retryInit);
+      }
+
+      return await apiFetch(input, retryInit);
     }
 
     return res;
   } catch (err: any) {
+    // Preserve intentional AbortController cancellations without wrapping in ApiNetworkError
+    if (err?.name === 'AbortError' || fetchInit?.signal?.aborted) {
+      if (err?.name === 'AbortError') {
+        throw err;
+      }
+      const abortErr = new Error(err?.message || 'Request aborted');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
     // If the browser threw TypeError: Failed to fetch, wrap it in a descriptive ApiNetworkError
     console.error(`[apiClient] Network request failed for ${targetUrlStr}:`, err?.message || err);
     throw new ApiNetworkError(targetUrlStr, err);
@@ -1317,20 +1710,197 @@ export async function removeRecordingFromProject(
   return parseApiResponse<RemoveRecordingProjectResponse>(res);
 }
 
+export interface UpdateRecordingSpeakersResponse {
+  ok: boolean;
+  recordingId: string;
+  speakerMap: Record<string, string>;
+}
+
+/**
+ * Atomically updates meeting-local speaker display names for a recording.
+ */
+export async function updateRecordingSpeakers(
+  recordingId: string,
+  speakerMap: Record<string, string>
+): Promise<ApiResponse<UpdateRecordingSpeakersResponse>> {
+  const endpoint = `/api/recordings/${encodeURIComponent(recordingId)}/speakers`;
+  const res = await apiFetch(endpoint, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ speakerMap }),
+  });
+  return parseApiResponse<UpdateRecordingSpeakersResponse>(res);
+}
+
+export async function saveRecordingArchiveViaApi(
+  recordingId: string,
+  payload: {
+    record: Record<string, any>;
+    mode?: 'merge' | 'replace';
+    allowCreate?: boolean;
+    expectedLifecycleId?: string;
+  }
+): Promise<ApiResponse<{ ok: boolean; recording: Record<string, any> }>> {
+  const endpoint = `/api/recordings/${encodeURIComponent(recordingId)}/archive`;
+  const res = await apiFetch(endpoint, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseApiResponse<{ ok: boolean; recording: Record<string, any> }>(res);
+}
+
+export async function setRecordingTrashStateViaApi(
+  recordingId: string,
+  trashed: boolean,
+  expectedLifecycleId?: string
+): Promise<ApiResponse<{ ok: boolean; id: string; deletedAt: string | null; lifecycleId: string }>> {
+  const endpoint = `/api/recordings/${encodeURIComponent(recordingId)}/trash`;
+  const res = await apiFetch(endpoint, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ trashed, ...(expectedLifecycleId ? { expectedLifecycleId } : {}) }),
+  });
+  return parseApiResponse<{ ok: boolean; id: string; deletedAt: string | null; lifecycleId: string }>(res);
+}
+
 // ============================================================================
 // AH.184: REPORT GENERATION CLIENT METHODS
 // ============================================================================
 
-import type { GenerateReportRequest } from '../types';
+import type { GenerateReportRequest, ReportAiReason, ReportAiStatus } from '../types';
 
 export type { GenerateReportRequest };
+
+export interface DownloadReportResult {
+  ok: boolean;
+  error?: string;
+  status?: number;
+  code?: string;
+  retryAfter?: number;
+  truncated?: boolean;
+  warnings?: string[];
+  aiRequested?: boolean;
+  aiStatus?: ReportAiStatus;
+  aiReason?: ReportAiReason;
+}
+
+const VALID_REPORT_AI_STATUSES: ReadonlySet<ReportAiStatus> = new Set<ReportAiStatus>([
+  'not_requested',
+  'unsupported_report_type',
+  'complete',
+  'partial',
+  'truncated',
+  'insufficient_data',
+  'failed',
+]);
+
+const VALID_REPORT_AI_REASONS: ReadonlySet<ReportAiReason> = new Set<ReportAiReason>([
+  'quota_exhausted',
+  'provider_unconfigured',
+  'insufficient_evidence',
+  'provider_timeout',
+  'provider_non_execution',
+  'provider_error',
+  'malformed_output',
+  'validation_failed',
+  'partial_validation',
+  'truncated_data',
+  'unsupported_report_type',
+]);
+
+function readResponseHeader(headers: unknown, name: string): string | undefined {
+  if (!headers || typeof (headers as { get?: unknown }).get !== 'function') {
+    return undefined;
+  }
+  try {
+    const getter = (headers as { get: (headerName: string) => string | null | undefined }).get;
+    const direct = getter.call(headers, name);
+    if (typeof direct === 'string') {
+      return direct;
+    }
+    const lower = getter.call(headers, name.toLowerCase());
+    return typeof lower === 'string' ? lower : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseReportAiOutcomeHeaders(headers: unknown): {
+  aiRequested?: boolean;
+  aiStatus?: ReportAiStatus;
+  aiReason?: ReportAiReason;
+} {
+  const rawRequested = readResponseHeader(headers, 'X-Report-AI-Requested');
+  const normalizedRequested =
+    typeof rawRequested === 'string' ? rawRequested.trim().toLowerCase() : '';
+  const aiRequested: boolean | undefined =
+    normalizedRequested === 'true'
+      ? true
+      : normalizedRequested === 'false'
+        ? false
+        : undefined;
+
+  if (aiRequested === undefined) {
+    return {};
+  }
+
+  const rawStatus = readResponseHeader(headers, 'X-Report-AI-Status');
+  const trimmedStatus = typeof rawStatus === 'string' ? rawStatus.trim() : '';
+  const candidateStatus = VALID_REPORT_AI_STATUSES.has(trimmedStatus as ReportAiStatus)
+    ? (trimmedStatus as ReportAiStatus)
+    : undefined;
+
+  if (candidateStatus === undefined) {
+    return { aiRequested };
+  }
+
+  if (aiRequested === false && candidateStatus !== 'not_requested') {
+    return { aiRequested };
+  }
+
+  if (aiRequested === true && candidateStatus === 'not_requested') {
+    return { aiRequested };
+  }
+
+  if (candidateStatus === 'complete' || candidateStatus === 'not_requested') {
+    return { aiRequested, aiStatus: candidateStatus };
+  }
+
+  const rawReason = readResponseHeader(headers, 'X-Report-AI-Reason');
+  const trimmedReason = typeof rawReason === 'string' ? rawReason.trim() : '';
+  const aiReason = VALID_REPORT_AI_REASONS.has(trimmedReason as ReportAiReason)
+    ? (trimmedReason as ReportAiReason)
+    : undefined;
+
+  return {
+    aiRequested,
+    aiStatus: candidateStatus,
+    ...(aiReason !== undefined ? { aiReason } : {}),
+  };
+}
+
+function parsePositiveRetryAfter(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.ceil(value);
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value.trim());
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.ceil(parsed);
+    }
+  }
+  return undefined;
+}
 
 /**
  * Generates and triggers download of a PowerPoint or Excel report.
  * Receives the raw blob from POST /api/reports/generate, parses Content-Disposition
  * filename, and triggers native browser file download.
  */
-export async function downloadReport(request: GenerateReportRequest): Promise<{ ok: boolean; error?: string }> {
+export async function downloadReport(
+  request: GenerateReportRequest
+): Promise<DownloadReportResult> {
   try {
     const res = await apiFetch('/api/reports/generate', {
       method: 'POST',
@@ -1338,11 +1908,51 @@ export async function downloadReport(request: GenerateReportRequest): Promise<{ 
     });
 
     if (!res.ok) {
-      const errJson = await res.json().catch(() => ({}));
-      return { ok: false, error: errJson.message || `Report generation failed (HTTP ${res.status})` };
+      let errObj: Record<string, any> | null = null;
+      try {
+        const parsed = await res.json();
+        if (parsed && typeof parsed === 'object') {
+          errObj = parsed as Record<string, any>;
+        }
+      } catch {
+        errObj = null;
+      }
+
+      const code =
+        typeof errObj?.code === 'string' && errObj.code.trim()
+          ? errObj.code.trim()
+          : undefined;
+
+      const retryAfterHeader =
+        typeof res.headers?.get === 'function' ? res.headers.get('Retry-After') : null;
+      const retryAfter =
+        parsePositiveRetryAfter(errObj?.retryAfter) ??
+        parsePositiveRetryAfter(retryAfterHeader);
+
+      const message =
+        typeof errObj?.message === 'string' && errObj.message.trim()
+          ? errObj.message.trim()
+          : typeof errObj?.error === 'string' && errObj.error.trim()
+            ? `${errObj.error.trim()} (HTTP ${res.status})`
+            : `Report generation failed (HTTP ${res.status})`;
+
+      return {
+        ok: false,
+        error: message,
+        status: res.status,
+        ...(code ? { code } : {}),
+        ...(retryAfter !== undefined ? { retryAfter } : {})
+      };
     }
 
-    const disposition = res.headers.get('Content-Disposition') || '';
+    const truncated = readResponseHeader(res.headers, 'X-Report-Truncated') === 'true';
+    const warningsHeader = readResponseHeader(res.headers, 'X-Report-Warnings') || '';
+    const warnings = warningsHeader
+      ? warningsHeader.split(/[;|]/).map((w) => w.trim()).filter(Boolean)
+      : [];
+    const aiOutcome = parseReportAiOutcomeHeaders(res.headers);
+
+    const disposition = readResponseHeader(res.headers, 'Content-Disposition') || '';
     let filename = `EchoNote_Report.${request.format}`;
     const filenameMatch = disposition.match(/filename\*?=['"]?(?:UTF-\d['"]*)?([^;\r\n"']+)['"]?/i);
     if (filenameMatch && filenameMatch[1]) {
@@ -1353,7 +1963,7 @@ export async function downloadReport(request: GenerateReportRequest): Promise<{ 
       }
     }
 
-    const contentType = res.headers.get('Content-Type') || (
+    const contentType = readResponseHeader(res.headers, 'Content-Type') || (
       request.format === 'xlsx'
         ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
         : 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
@@ -1378,7 +1988,13 @@ export async function downloadReport(request: GenerateReportRequest): Promise<{ 
       }, 1500);
     }
 
-    return { ok: true };
+    return {
+      ok: true,
+      status: res.status,
+      truncated,
+      warnings,
+      ...aiOutcome,
+    };
   } catch (err: any) {
     return { ok: false, error: err?.message || 'Report download network error' };
   }
@@ -1574,6 +2190,68 @@ export async function deleteTemplate(templateId: string): Promise<ApiResponse<{ 
   return parseApiResponse<{ success: boolean; message: string; templateId: string }>(res);
 }
 
+import type { Project } from '../types';
+
+export interface UpdateProjectPayload {
+  name?: string;
+  description?: string | null;
+  startDate?: string | null;
+  endDate?: string | null;
+}
+
+export interface UpdateProjectResponse {
+  success: boolean;
+  message: string;
+  project: Project;
+}
+
+export interface CreateProjectPayload {
+  name: string;
+  description?: string;
+  isDefault?: boolean;
+  organizationId?: string | null;
+  startDate?: string | null;
+  endDate?: string | null;
+}
+
+export interface CreateProjectResponse {
+  success: boolean;
+  message: string;
+  project: Project;
+}
+
+/**
+ * Creates a standard or organization project via the authoritative backend endpoint.
+ * Calls POST /api/projects
+ */
+export async function createProject(
+  payload: CreateProjectPayload
+): Promise<CreateProjectResponse> {
+  const res = await apiFetch('/api/projects', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return safeApiJson<CreateProjectResponse>(res);
+}
+
+/**
+ * Updates project metadata and scheduling dates via the authoritative backend endpoint.
+ * Calls PATCH /api/projects/:projectId
+ */
+export async function updateProject(
+  projectId: string,
+  updates: UpdateProjectPayload
+): Promise<UpdateProjectResponse> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}`;
+  const res = await apiFetch(endpoint, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(updates)
+  });
+  return safeApiJson<UpdateProjectResponse>(res);
+}
+
 /**
  * Creates a new project and instantiates its tasks atomically from a template.
  */
@@ -1581,6 +2259,8 @@ export async function createProjectFromTemplate(templateId: string, payload: {
   projectName: string;
   projectDescription?: string;
   anchorDate?: string;
+  startDate?: string | null;
+  endDate?: string | null;
   organizationId?: string | null;
   roleMappings?: Record<string, { email: string; name?: string; userId?: string }>;
 }): Promise<ApiResponse<{
@@ -1591,6 +2271,8 @@ export async function createProjectFromTemplate(templateId: string, payload: {
     name: string;
     description?: string;
     organizationId?: string | null;
+    startDate?: string;
+    endDate?: string;
     templateId: string;
     templateName: string;
     createdAt: string;
@@ -1614,6 +2296,7 @@ export async function createProjectFromTemplate(templateId: string, payload: {
 
 import type {
   UnassociatedMeetingItem,
+  UnassociatedMeetingsResponse,
   AssociateMeetingResponse
 } from '../types';
 
@@ -1638,13 +2321,12 @@ export async function getProjectMeetings(
 /**
  * Retrieves unassociated meetings available to the current user / organization.
  */
-export async function getUnassociatedMeetings(): Promise<ApiResponse<{
-  success: boolean;
-  meetings: UnassociatedMeetingItem[];
-  count: number;
-}>> {
-  const res = await apiFetch('/api/meetings/unassociated', { method: 'GET' });
-  return parseApiResponse(res);
+export async function getUnassociatedMeetings(
+  limit?: number
+): Promise<ApiResponse<UnassociatedMeetingsResponse>> {
+  const query = limit && !isNaN(limit) && limit > 0 ? `?limit=${encodeURIComponent(limit)}` : '';
+  const res = await apiFetch(`/api/meetings/unassociated${query}`, { method: 'GET' });
+  return parseApiResponse<UnassociatedMeetingsResponse>(res);
 }
 
 /**
@@ -1670,6 +2352,8 @@ import type {
   RecurringSchedule,
   CreateRecurringScheduleRequest,
   UpdateRecurringScheduleRequest,
+  DecisionIntelligenceResult,
+  DecisionHistoryItem
 } from '../types.ts';
 
 export interface ListRecurringSchedulesResponse {
@@ -1800,3 +2484,1038 @@ export async function getRecurringScheduleHistory(
   });
   return safeApiJson<GetRecurringScheduleHistoryResponse>(res);
 }
+
+export interface SaveProjectDecisionPayload {
+  title?: string;
+  inputType: 'transcript' | 'summary';
+  inputText: string;
+  output: DecisionIntelligenceResult | Record<string, any>;
+  recordingId?: string;
+  sourceRecordingId?: string;
+  meetingSessionId?: string;
+  sourceMeetingSessionId?: string;
+  idempotencyKey?: string;
+}
+
+export interface SaveProjectDecisionResponse {
+  success: boolean;
+  message: string;
+  decision: DecisionHistoryItem & { [key: string]: any };
+  isDuplicateReused?: boolean;
+}
+
+/**
+ * Step 3.1B — Server-Authoritative Decision Persistence.
+ * Persists decision intelligence record to an authorized project via POST /api/projects/:projectId/decisions.
+ */
+export async function saveProjectDecision(
+  projectId: string,
+  payload: SaveProjectDecisionPayload
+): Promise<SaveProjectDecisionResponse> {
+  const endpoint = '/api/projects/' + encodeURIComponent(projectId) + '/decisions';
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return safeApiJson<SaveProjectDecisionResponse>(res);
+}
+
+// ============================================================================
+// Step 3.1D — Authoritative Execution Synchronization and Task Operations
+// ============================================================================
+
+import type { ProjectTask, SubTask } from '../types';
+
+export interface SyncMeetingExecutionOptions {
+  syncDecisions?: boolean;
+  syncActionItems?: boolean;
+  candidateOverrides?: Record<string, {
+    assigneeEmail?: string;
+    priority?: 'low' | 'medium' | 'high' | 'urgent';
+    startDate?: string;
+    dueDate?: string;
+    prerequisiteTaskIds?: string[];
+  }>;
+}
+
+export interface SyncMeetingExecutionTaskSummary {
+  taskId: string;
+  sourceType: string;
+  sourceId: string;
+  status: 'created' | 'reused';
+  title: string;
+}
+
+export interface SyncMeetingExecutionSkippedItem {
+  sourceId: string;
+  title: string;
+  reason: string;
+  message: string;
+}
+
+export interface SyncMeetingExecutionResponse {
+  success: boolean;
+  message: string;
+  projectId: string;
+  meetingId: string;
+  summary: {
+    eligibleDecisionsFound: number;
+    eligibleActionItemsFound: number;
+    totalEligibleFound: number;
+    createdTasksCount: number;
+    reusedTasksCount: number;
+    skippedItemsCount: number;
+  };
+  tasks: SyncMeetingExecutionTaskSummary[];
+  skipped: SyncMeetingExecutionSkippedItem[];
+}
+
+/**
+ * Step 3.1C / 3.1D — Synchronizes extracted meeting decisions and action items into authoritative project tasks.
+ * Calls POST /api/projects/:projectId/meetings/:meetingId/sync-execution
+ */
+export async function syncMeetingExecution(
+  projectId: string,
+  meetingId: string,
+  options: SyncMeetingExecutionOptions = {}
+): Promise<SyncMeetingExecutionResponse> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/meetings/${encodeURIComponent(meetingId)}/sync-execution`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(options)
+  });
+  return safeApiJson<SyncMeetingExecutionResponse>(res);
+}
+
+export interface GetProjectTasksParams {
+  status?: 'pending' | 'in_progress' | 'completed';
+  assigneeId?: string;
+  priority?: 'low' | 'medium' | 'high' | 'urgent';
+  scheduleFilter?: 'all' | 'overdue' | 'due_soon' | 'starting_soon' | 'unscheduled';
+  sortBy?: 'dueDate' | 'startDate' | 'priority' | 'createdAt' | 'status';
+  sortOrder?: 'asc' | 'desc';
+}
+
+export interface GetProjectTasksResponse {
+  success: boolean;
+  projectId: string;
+  tasks: ProjectTask[];
+  executionStats?: {
+    totalTasks: number;
+    activeOrFulfilledTasks?: number;
+    fulfilledCompletedTasks?: number;
+    completedTasks: number;
+    activeTasks?: number;
+    pendingTasks: number;
+    inProgressTasks: number;
+    supersededOrCancelledTasks?: number;
+    overdueTasks: number;
+    dueSoonTasks: number;
+    startingSoonTasks: number;
+    unscheduledTasks: number;
+    assignedTasks: number;
+    unassignedTasks: number;
+    completionRate: number;
+    delayRate?: number;
+  };
+}
+
+/**
+ * Step 3.1D — Queries authoritative project tasks with server filters and metrics.
+ * Calls GET /api/projects/:projectId/tasks
+ */
+export async function getProjectTasks(
+  projectId: string,
+  params?: GetProjectTasksParams
+): Promise<GetProjectTasksResponse> {
+  let endpoint = `/api/projects/${encodeURIComponent(projectId)}/tasks`;
+  if (params) {
+    const q = new URLSearchParams();
+    if (params.status) q.append('status', params.status);
+    if (params.assigneeId) q.append('assigneeId', params.assigneeId);
+    if (params.priority) q.append('priority', params.priority);
+    if (params.scheduleFilter) q.append('scheduleFilter', params.scheduleFilter);
+    if (params.sortBy) q.append('sortBy', params.sortBy);
+    if (params.sortOrder) q.append('sortOrder', params.sortOrder);
+    const queryString = q.toString();
+    if (queryString) {
+      endpoint += `?${queryString}`;
+    }
+  }
+  const res = await apiFetch(endpoint, { method: 'GET' });
+  return safeApiJson<GetProjectTasksResponse>(res);
+}
+
+export interface CreateTaskPayload {
+  title: string;
+  description?: string;
+  assigneeEmail?: string;
+  status?: 'pending' | 'in_progress' | 'completed';
+  priority?: 'low' | 'medium' | 'high' | 'urgent';
+  dueDate?: string;
+  startDate?: string;
+  prerequisiteTaskIds?: string[];
+  sourceType?: 'manual' | 'meeting_action_item' | 'meeting_decision';
+  sourceMeetingSessionId?: string;
+  sourceRecordingId?: string;
+  sourceDecisionId?: string;
+  sourceActionItem?: string;
+  isAiSuggested?: boolean;
+  createdBy?: string;
+}
+
+export interface CreateTaskResponse {
+  success: boolean;
+  message: string;
+  task: ProjectTask;
+  isDuplicateReused?: boolean;
+}
+
+/**
+ * Creates a task via the authoritative backend endpoint.
+ * Calls POST /api/projects/:projectId/tasks
+ */
+export async function createTask(
+  projectId: string,
+  payload: CreateTaskPayload
+): Promise<CreateTaskResponse> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/tasks`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return safeApiJson<CreateTaskResponse>(res);
+}
+
+export interface UpdateTaskPayload {
+  title?: string;
+  description?: string;
+  assigneeEmail?: string;
+  status?: 'pending' | 'in_progress' | 'completed';
+  priority?: 'low' | 'medium' | 'high' | 'urgent';
+  dueDate?: string;
+  startDate?: string;
+  subTasks?: SubTask[];
+  acceptAiSuggested?: boolean;
+  prerequisiteTaskIds?: string[];
+}
+
+export interface UpdateTaskResponse {
+  success: boolean;
+  message: string;
+  task: ProjectTask;
+  completionNotifications?: any;
+}
+
+/**
+ * Step 3.1D — Updates task status, assignee, priority, dates, description, or prerequisites.
+ * Calls PATCH /api/tasks/:taskId
+ */
+export async function updateTask(
+  taskId: string,
+  updates: UpdateTaskPayload
+): Promise<UpdateTaskResponse> {
+  const endpoint = `/api/tasks/${encodeURIComponent(taskId)}`;
+  const res = await apiFetch(endpoint, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(updates)
+  });
+  return safeApiJson<UpdateTaskResponse>(res);
+}
+
+export interface DeleteTaskResponse {
+  success: boolean;
+  message: string;
+}
+
+/**
+ * Deletes a task via the authoritative backend endpoint.
+ * Calls DELETE /api/tasks/:taskId
+ */
+export async function deleteTask(taskId: string): Promise<DeleteTaskResponse> {
+  const endpoint = `/api/tasks/${encodeURIComponent(taskId)}`;
+  const res = await apiFetch(endpoint, {
+    method: 'DELETE'
+  });
+  return safeApiJson<DeleteTaskResponse>(res);
+}
+
+export interface TaskLifecycleActionResponse {
+  success: boolean;
+  message: string;
+  task: ProjectTask;
+  replacementTask?: ProjectTask;
+  downstreamBlockedCount?: number;
+}
+
+export async function cancelTask(
+  taskId: string,
+  reason: string
+): Promise<TaskLifecycleActionResponse> {
+  const endpoint = `/api/tasks/${encodeURIComponent(taskId)}/cancel`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason })
+  });
+  return safeApiJson<TaskLifecycleActionResponse>(res);
+}
+
+export async function supersedeTask(
+  taskId: string,
+  replacementTaskId: string,
+  reason: string
+): Promise<TaskLifecycleActionResponse> {
+  const endpoint = `/api/tasks/${encodeURIComponent(taskId)}/supersede`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ replacementTaskId, reason })
+  });
+  return safeApiJson<TaskLifecycleActionResponse>(res);
+}
+
+export async function reopenTask(
+  taskId: string,
+  targetStatus: 'pending' | 'in_progress' = 'pending',
+  reason?: string
+): Promise<TaskLifecycleActionResponse> {
+  const endpoint = `/api/tasks/${encodeURIComponent(taskId)}/reopen`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ targetStatus, ...(reason ? { reason } : {}) })
+  });
+  return safeApiJson<TaskLifecycleActionResponse>(res);
+}
+
+export async function logProjectActivity(
+  projectId: string,
+  actionType: string,
+  description: string,
+  metadata?: Record<string, any>
+): Promise<{ success: boolean; id?: string }> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/activities`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ actionType, description, ...(metadata ? { metadata } : {}) })
+  });
+  return safeApiJson<{ success: boolean; id?: string }>(res);
+}
+
+import type {
+  TaskTemplate,
+  TaskTemplateItem,
+  TaskException,
+  TaskExceptionType,
+  TaskExceptionSeverity,
+  TaskExceptionStatus
+} from '../types';
+
+export interface ListProjectTaskTemplatesResponse {
+  success: boolean;
+  projectId: string;
+  organizationId: string | null;
+  templates: TaskTemplate[];
+}
+
+/**
+ * Lists task templates available to a project (project-scoped + organization-scoped).
+ * Calls GET /api/projects/:projectId/task-templates
+ */
+export async function listProjectTaskTemplates(
+  projectId: string
+): Promise<ListProjectTaskTemplatesResponse> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/task-templates`;
+  const res = await apiFetch(endpoint, { method: 'GET' });
+  return safeApiJson<ListProjectTaskTemplatesResponse>(res);
+}
+
+export interface CreateProjectTaskTemplatePayload {
+  name: string;
+  description?: string;
+  scope?: 'project' | 'organization';
+  tasks: TaskTemplateItem[];
+}
+
+export interface CreateProjectTaskTemplateResponse {
+  success: boolean;
+  message: string;
+  template: TaskTemplate;
+}
+
+/**
+ * Creates a reusable task template for a project or its organization.
+ * Calls POST /api/projects/:projectId/task-templates
+ */
+export async function createProjectTaskTemplate(
+  projectId: string,
+  payload: CreateProjectTaskTemplatePayload
+): Promise<CreateProjectTaskTemplateResponse> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/task-templates`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return safeApiJson<CreateProjectTaskTemplateResponse>(res);
+}
+
+export interface ApplyTaskTemplatePayload {
+  anchorDate?: string;
+  assigneeEmail?: string;
+}
+
+export interface ApplyTaskTemplateResponse {
+  success: boolean;
+  message: string;
+  templateId: string;
+  templateName: string;
+  createdTasksCount: number;
+  createdTaskIds: string[];
+  tasks: ProjectTask[];
+}
+
+/**
+ * Instantiates a task template into a project via the authoritative backend endpoint.
+ * Calls POST /api/projects/:projectId/task-templates/:templateId/apply
+ */
+export async function applyTaskTemplate(
+  projectId: string,
+  templateId: string,
+  payload?: ApplyTaskTemplatePayload
+): Promise<ApplyTaskTemplateResponse> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/task-templates/${encodeURIComponent(templateId)}/apply`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  });
+  return safeApiJson<ApplyTaskTemplateResponse>(res);
+}
+
+// ============================================================================
+// Step 3.5 — Task Exception Handling Client Wrappers
+// ============================================================================
+
+export interface ListProjectTaskExceptionsFilters {
+  status?: TaskExceptionStatus;
+  severity?: TaskExceptionSeverity;
+  type?: TaskExceptionType;
+  assignedToEmail?: string;
+  taskId?: string;
+}
+
+export interface TaskExceptionMetrics {
+  total: number;
+  open: number;
+  acknowledged: number;
+  in_progress: number;
+  resolved: number;
+  dismissed: number;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  activeTotal: number;
+}
+
+export interface ListProjectTaskExceptionsResponse {
+  success: boolean;
+  projectId: string;
+  exceptions: TaskException[];
+  metrics: TaskExceptionMetrics;
+}
+
+/**
+ * Lists project task exceptions with optional server-side filters and metrics.
+ * Calls GET /api/projects/:projectId/exceptions
+ */
+export async function listProjectTaskExceptions(
+  projectId: string,
+  filters?: ListProjectTaskExceptionsFilters
+): Promise<ListProjectTaskExceptionsResponse> {
+  const params = new URLSearchParams();
+  if (filters?.status) params.set('status', filters.status);
+  if (filters?.severity) params.set('severity', filters.severity);
+  if (filters?.type) params.set('type', filters.type);
+  if (filters?.assignedToEmail) params.set('assignedToEmail', filters.assignedToEmail);
+  if (filters?.taskId) params.set('taskId', filters.taskId);
+  const qs = params.toString();
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/exceptions${qs ? `?${qs}` : ''}`;
+  const res = await apiFetch(endpoint, { method: 'GET' });
+  return safeApiJson<ListProjectTaskExceptionsResponse>(res);
+}
+
+export interface GetTaskExceptionDetailResponse {
+  success: boolean;
+  exception: TaskException;
+  taskSnapshot: {
+    id: string;
+    title: string;
+    status: string;
+    priority: string;
+    assigneeName?: string;
+    assigneeEmail?: string;
+    dueDate?: string;
+    startDate?: string;
+    dependencyStatus?: string;
+  } | null;
+}
+
+/**
+ * Retrieves detailed information and audit history for a single task exception.
+ * Calls GET /api/exceptions/:exceptionId
+ */
+export async function getTaskExceptionDetail(
+  exceptionId: string
+): Promise<GetTaskExceptionDetailResponse> {
+  const endpoint = `/api/exceptions/${encodeURIComponent(exceptionId)}`;
+  const res = await apiFetch(endpoint, { method: 'GET' });
+  return safeApiJson<GetTaskExceptionDetailResponse>(res);
+}
+
+export interface CreateTaskExceptionPayload {
+  type: TaskExceptionType;
+  title: string;
+  description?: string;
+  severity?: TaskExceptionSeverity;
+  assignedToEmail?: string;
+}
+
+export interface TaskExceptionMutationResponse {
+  success: boolean;
+  message: string;
+  exception: TaskException;
+}
+
+/**
+ * Creates an operational exception for a task in an authorized project.
+ * Calls POST /api/projects/:projectId/tasks/:taskId/exceptions
+ */
+export async function createTaskException(
+  projectId: string,
+  taskId: string,
+  payload: CreateTaskExceptionPayload
+): Promise<TaskExceptionMutationResponse> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}/exceptions`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return safeApiJson<TaskExceptionMutationResponse>(res);
+}
+
+export interface UpdateTaskExceptionPayload {
+  status?: TaskExceptionStatus;
+  severity?: TaskExceptionSeverity;
+  description?: string;
+  title?: string;
+  assignedToEmail?: string | null;
+  notes?: string;
+}
+
+/**
+ * Updates exception status, severity, title, description, or assignee.
+ * Calls PATCH /api/exceptions/:exceptionId
+ */
+export async function updateTaskException(
+  exceptionId: string,
+  payload: UpdateTaskExceptionPayload
+): Promise<TaskExceptionMutationResponse> {
+  const endpoint = `/api/exceptions/${encodeURIComponent(exceptionId)}`;
+  const res = await apiFetch(endpoint, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return safeApiJson<TaskExceptionMutationResponse>(res);
+}
+
+/**
+ * Resolves an active exception with a required resolution summary.
+ * Calls POST /api/exceptions/:exceptionId/resolve
+ */
+export async function resolveTaskException(
+  exceptionId: string,
+  payload: { resolutionSummary: string }
+): Promise<TaskExceptionMutationResponse> {
+  const endpoint = `/api/exceptions/${encodeURIComponent(exceptionId)}/resolve`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return safeApiJson<TaskExceptionMutationResponse>(res);
+}
+
+/**
+ * Dismisses an active exception with a required dismissal reason.
+ * Calls POST /api/exceptions/:exceptionId/dismiss
+ */
+export async function dismissTaskException(
+  exceptionId: string,
+  payload: { dismissalReason: string }
+): Promise<TaskExceptionMutationResponse> {
+  const endpoint = `/api/exceptions/${encodeURIComponent(exceptionId)}/dismiss`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return safeApiJson<TaskExceptionMutationResponse>(res);
+}
+
+/**
+ * Reopens a resolved or dismissed exception.
+ * Calls POST /api/exceptions/:exceptionId/reopen
+ */
+export async function reopenTaskException(
+  exceptionId: string,
+  payload?: { reason?: string }
+): Promise<TaskExceptionMutationResponse> {
+  const endpoint = `/api/exceptions/${encodeURIComponent(exceptionId)}/reopen`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  });
+  return safeApiJson<TaskExceptionMutationResponse>(res);
+}
+
+// ============================================================================
+// Step 3.2 — Meeting-to-Meeting Continuity & Unresolved Commitment Tracking
+// ============================================================================
+
+import type {
+  ContinuityItem,
+  GetMeetingContinuityResponse,
+  ResolveContinuityItemPayload,
+  ResolveContinuityItemResponse
+} from '../types';
+
+export type {
+  ContinuityItem,
+  GetMeetingContinuityResponse,
+  ResolveContinuityItemPayload,
+  ResolveContinuityItemResponse
+};
+
+/**
+ * Step 3.2 — Retrieves unresolved commitments, decisions, deferred topics, and blockers from prior meetings.
+ * Calls GET /api/projects/:projectId/meetings/:meetingId/continuity (or /api/projects/:projectId/continuity if no meetingId)
+ */
+export async function getMeetingContinuity(
+  projectId: string,
+  meetingId?: string
+): Promise<GetMeetingContinuityResponse> {
+  const endpoint = meetingId
+    ? `/api/projects/${encodeURIComponent(projectId)}/meetings/${encodeURIComponent(meetingId)}/continuity`
+    : `/api/projects/${encodeURIComponent(projectId)}/continuity`;
+  const res = await apiFetch(endpoint, { method: 'GET' });
+  return safeApiJson<GetMeetingContinuityResponse>(res);
+}
+
+/**
+ * Step 3.2 — Explicitly updates or resolves a carried-forward continuity item (e.g. resolved, superseded, deferred, cancelled).
+ * Calls POST /api/projects/:projectId/meetings/:meetingId/continuity/resolve
+ */
+export async function resolveContinuityItem(
+  projectId: string,
+  meetingId: string,
+  payload: ResolveContinuityItemPayload
+): Promise<ResolveContinuityItemResponse> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/meetings/${encodeURIComponent(meetingId)}/continuity/resolve`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return safeApiJson<ResolveContinuityItemResponse>(res);
+}
+
+// ============================================================================
+// Step 3.3D — Persistent Follow-Up Recommendations & Human Approval Lifecycle
+// ============================================================================
+
+import type {
+  FollowUpRecommendationType,
+  FollowUpRecommendationStatus,
+  FollowUpRecommendationApplyAction,
+  FollowUpRecommendationRecord,
+  FollowUpRecommendationHistoryEntry,
+  ListFollowUpRecommendationsResponse,
+  GenerateFollowUpRecommendationsResponse,
+  ApplyFollowUpRecommendationPayload,
+  FollowUpRecommendationActionResponse
+} from '../types';
+
+export type {
+  FollowUpRecommendationType,
+  FollowUpRecommendationStatus,
+  FollowUpRecommendationApplyAction,
+  FollowUpRecommendationRecord,
+  FollowUpRecommendationHistoryEntry,
+  ListFollowUpRecommendationsResponse,
+  GenerateFollowUpRecommendationsResponse,
+  ApplyFollowUpRecommendationPayload,
+  FollowUpRecommendationActionResponse
+};
+
+export async function listProjectRecommendations(
+  projectId: string,
+  params?: {
+    status?: string;
+    type?: string;
+    priority?: string;
+    limit?: number;
+    offset?: number;
+  }
+): Promise<ListFollowUpRecommendationsResponse> {
+  let endpoint = `/api/projects/${encodeURIComponent(projectId)}/recommendations`;
+  if (params) {
+    const q = new URLSearchParams();
+    if (params.status) q.append('status', params.status);
+    if (params.type) q.append('type', params.type);
+    if (params.priority) q.append('priority', params.priority);
+    if (typeof params.limit === 'number') q.append('limit', String(params.limit));
+    if (typeof params.offset === 'number') q.append('offset', String(params.offset));
+    const qs = q.toString();
+    if (qs) endpoint += `?${qs}`;
+  }
+  const res = await apiFetch(endpoint, { method: 'GET' });
+  return safeApiJson<ListFollowUpRecommendationsResponse>(res);
+}
+
+export async function generateProjectRecommendations(
+  projectId: string
+): Promise<GenerateFollowUpRecommendationsResponse> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/recommendations/generate`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({})
+  });
+  return safeApiJson<GenerateFollowUpRecommendationsResponse>(res);
+}
+
+export async function approveRecommendation(
+  projectId: string,
+  recommendationId: string,
+  payload?: { note?: string; expectedVersion?: number }
+): Promise<FollowUpRecommendationActionResponse> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/recommendations/${encodeURIComponent(recommendationId)}/approve`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  });
+  return safeApiJson<FollowUpRecommendationActionResponse>(res);
+}
+
+export async function dismissRecommendation(
+  projectId: string,
+  recommendationId: string,
+  payload?: { reason?: string; expectedVersion?: number }
+): Promise<FollowUpRecommendationActionResponse> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/recommendations/${encodeURIComponent(recommendationId)}/dismiss`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  });
+  return safeApiJson<FollowUpRecommendationActionResponse>(res);
+}
+
+export async function snoozeRecommendation(
+  projectId: string,
+  recommendationId: string,
+  payload: { snoozedUntil: string; reason?: string; expectedVersion?: number }
+): Promise<FollowUpRecommendationActionResponse> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/recommendations/${encodeURIComponent(recommendationId)}/snooze`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return safeApiJson<FollowUpRecommendationActionResponse>(res);
+}
+
+export async function applyRecommendation(
+  projectId: string,
+  recommendationId: string,
+  payload: ApplyFollowUpRecommendationPayload
+): Promise<FollowUpRecommendationActionResponse> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/recommendations/${encodeURIComponent(recommendationId)}/apply`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return safeApiJson<FollowUpRecommendationActionResponse>(res);
+}
+
+// ============================================================================
+// Step 3.3E — Continuity-Aware Follow-Up Agenda Generation
+// ============================================================================
+
+import type {
+  FollowUpAgendaCategory,
+  FollowUpAgendaItem,
+  FollowUpManualAgendaItem,
+  StructuredFollowUpAgenda,
+  GenerateFollowUpAgendaRequest,
+  GenerateFollowUpAgendaResponse
+} from '../types';
+
+export type {
+  FollowUpAgendaCategory,
+  FollowUpAgendaItem,
+  FollowUpManualAgendaItem,
+  StructuredFollowUpAgenda,
+  GenerateFollowUpAgendaRequest,
+  GenerateFollowUpAgendaResponse
+};
+
+export async function previewFollowUpAgenda(
+  projectId: string,
+  params?: {
+    targetMeetingId?: string;
+    followUpDraftId?: string;
+    referenceDate?: string;
+    maxItems?: number;
+    maxPerCategory?: number;
+    includeCategories?: FollowUpAgendaCategory[];
+  }
+): Promise<GenerateFollowUpAgendaResponse> {
+  let endpoint = `/api/projects/${encodeURIComponent(projectId)}/follow-ups/agenda-preview`;
+  if (params) {
+    const q = new URLSearchParams();
+    if (params.targetMeetingId) q.append('targetMeetingId', params.targetMeetingId);
+    if (params.followUpDraftId) q.append('followUpDraftId', params.followUpDraftId);
+    if (params.referenceDate) q.append('referenceDate', params.referenceDate);
+    if (typeof params.maxItems === 'number') q.append('maxItems', String(params.maxItems));
+    if (typeof params.maxPerCategory === 'number') q.append('maxPerCategory', String(params.maxPerCategory));
+    if (params.includeCategories?.length) q.append('includeCategories', params.includeCategories.join(','));
+    const qs = q.toString();
+    if (qs) endpoint += `?${qs}`;
+  }
+  const res = await apiFetch(endpoint, { method: 'GET' });
+  return safeApiJson<GenerateFollowUpAgendaResponse>(res);
+}
+
+export async function generateOrSaveFollowUpAgenda(
+  projectId: string,
+  payload: GenerateFollowUpAgendaRequest
+): Promise<GenerateFollowUpAgendaResponse> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/follow-ups/agenda`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  });
+  return safeApiJson<GenerateFollowUpAgendaResponse>(res);
+}
+
+export async function getFollowUpMeetingAgenda(
+  projectId: string,
+  followUpId: string
+): Promise<{
+  success: boolean;
+  projectId: string;
+  followUpId: string;
+  status: string;
+  generatedAgenda: string;
+  userAuthoredAgenda?: string | null;
+  structuredAgenda?: StructuredFollowUpAgenda | null;
+  agendaGeneratedAt?: string | null;
+  agendaReferenceDate?: string | null;
+}> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/follow-ups/${encodeURIComponent(followUpId)}/agenda`;
+  const res = await apiFetch(endpoint, { method: 'GET' });
+  return safeApiJson(res);
+}
+
+export async function updateFollowUpDraftManualAgenda(
+  projectId: string,
+  followUpId: string,
+  payload: {
+    manualItems?: FollowUpManualAgendaItem[];
+    userAuthoredAgenda?: string;
+  }
+): Promise<{ success: boolean; message: string; meeting: any }> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/follow-ups/${encodeURIComponent(followUpId)}/agenda`;
+  const res = await apiFetch(endpoint, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return safeApiJson(res);
+}
+
+// ============================================================================
+// Step 3.3F — Notification Routing & Escalation Outcomes
+// ============================================================================
+
+import type {
+  EscalationTier,
+  EscalationRoutingRole,
+  NotificationRoutingOutcome
+} from '../types';
+
+export type {
+  EscalationTier,
+  EscalationRoutingRole,
+  NotificationRoutingOutcome
+};
+
+export async function getProjectNotificationOutcomes(
+  projectId: string
+): Promise<{
+  success: boolean;
+  projectId: string;
+  count: number;
+  outcomes: NotificationRoutingOutcome[];
+}> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/notifications/outcomes`;
+  const res = await apiFetch(endpoint, { method: 'GET' });
+  return safeApiJson(res);
+}
+
+// ============================================================================
+// Step 3.6 — Follow-Up Meetings & Rescheduling
+// ============================================================================
+
+import type {
+  FollowUpMeeting,
+  FollowUpMeetingStatus,
+  FollowUpRecommendationItem,
+  FollowUpRecommendationsResponse,
+  FollowUpListCounts,
+  FollowUpListResponse,
+  CreateFollowUpRequest,
+  UpdateFollowUpRequest,
+  RescheduleFollowUpRequest,
+  FollowUpActionResponse
+} from '../types';
+
+export type {
+  FollowUpMeeting,
+  FollowUpMeetingStatus,
+  FollowUpRecommendationItem,
+  FollowUpRecommendationsResponse,
+  FollowUpListCounts,
+  FollowUpListResponse,
+  CreateFollowUpRequest,
+  UpdateFollowUpRequest,
+  RescheduleFollowUpRequest,
+  FollowUpActionResponse
+};
+
+export async function listProjectFollowUps(
+  projectId: string,
+  filters?: { status?: FollowUpMeetingStatus; taskId?: string; exceptionId?: string }
+): Promise<FollowUpListResponse> {
+  const q = new URLSearchParams();
+  if (filters?.status) q.append('status', filters.status);
+  if (filters?.taskId) q.append('taskId', filters.taskId);
+  if (filters?.exceptionId) q.append('exceptionId', filters.exceptionId);
+  const qs = q.toString();
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/follow-ups${qs ? `?${qs}` : ''}`;
+  const res = await apiFetch(endpoint, { method: 'GET' });
+  return safeApiJson<FollowUpListResponse>(res);
+}
+
+export async function listFollowUpRecommendations(
+  projectId: string
+): Promise<FollowUpRecommendationsResponse> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/follow-ups/recommendations`;
+  const res = await apiFetch(endpoint, { method: 'GET' });
+  return safeApiJson<FollowUpRecommendationsResponse>(res);
+}
+
+export async function createFollowUpMeeting(
+  projectId: string,
+  payload: CreateFollowUpRequest
+): Promise<FollowUpActionResponse> {
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/follow-ups`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return safeApiJson<FollowUpActionResponse>(res);
+}
+
+export async function updateFollowUpMeeting(
+  meetingId: string,
+  payload: UpdateFollowUpRequest
+): Promise<FollowUpActionResponse> {
+  const endpoint = `/api/follow-ups/${encodeURIComponent(meetingId)}`;
+  const res = await apiFetch(endpoint, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return safeApiJson<FollowUpActionResponse>(res);
+}
+
+export async function confirmFollowUpMeeting(
+  meetingId: string
+): Promise<FollowUpActionResponse> {
+  const endpoint = `/api/follow-ups/${encodeURIComponent(meetingId)}/confirm`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ userConfirmed: true })
+  });
+  return safeApiJson<FollowUpActionResponse>(res);
+}
+
+export async function rescheduleFollowUpMeeting(
+  meetingId: string,
+  payload: RescheduleFollowUpRequest
+): Promise<FollowUpActionResponse> {
+  const endpoint = `/api/follow-ups/${encodeURIComponent(meetingId)}/reschedule`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  return safeApiJson<FollowUpActionResponse>(res);
+}
+
+export async function cancelFollowUpMeeting(
+  meetingId: string,
+  reason?: string
+): Promise<FollowUpActionResponse> {
+  const endpoint = `/api/follow-ups/${encodeURIComponent(meetingId)}/cancel`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...(reason ? { reason } : {}) })
+  });
+  return safeApiJson<FollowUpActionResponse>(res);
+}
+
+export async function completeFollowUpMeeting(
+  meetingId: string,
+  outcomeNotes?: string
+): Promise<FollowUpActionResponse> {
+  const endpoint = `/api/follow-ups/${encodeURIComponent(meetingId)}/complete`;
+  const res = await apiFetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...(outcomeNotes ? { outcomeNotes } : {}) })
+  });
+  return safeApiJson<FollowUpActionResponse>(res);
+}
+
+
+

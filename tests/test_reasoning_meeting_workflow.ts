@@ -21,7 +21,9 @@
 
 import assert from "assert";
 import express from "express";
+import fs from "fs";
 import http from "http";
+import path from "path";
 import { AddressInfo } from "net";
 import {
   calculateDeadlinePropagation,
@@ -586,15 +588,14 @@ function createTestServer(db: MockFirestoreDb) {
 
         const FIRESTORE_MAX_TRANSACTION_WRITES = 500;
         const taskWrites = tasksToUpdate.length;
-        const mirrorWrites = tasksToUpdate.length;
         const notifWrites = notificationsToCreate.length;
         const meetingWrites = 1;
         const exceptionWrites = exceptionsToResolve.length + exceptionsToAnnotate.length;
-        const totalPlannedWrites = taskWrites + mirrorWrites + notifWrites + meetingWrites + exceptionWrites;
+        const totalPlannedWrites = taskWrites + notifWrites + meetingWrites + exceptionWrites;
 
         if (totalPlannedWrites > FIRESTORE_MAX_TRANSACTION_WRITES) {
           const payloadErr: any = new Error(
-            `Reasoning meeting completion would perform ${totalPlannedWrites} atomic writes (${taskWrites} primary tasks, ${mirrorWrites} mirror projectTasks, ${notifWrites} notifications, ${meetingWrites} meeting, ${exceptionWrites} exceptions), exceeding the Firestore limit of ${FIRESTORE_MAX_TRANSACTION_WRITES}.`
+            `Reasoning meeting completion would perform ${totalPlannedWrites} atomic writes (${taskWrites} tasks, ${notifWrites} notifications, ${meetingWrites} meeting, ${exceptionWrites} exceptions), exceeding the Firestore limit of ${FIRESTORE_MAX_TRANSACTION_WRITES}.`
           );
           payloadErr.statusCode = 413;
           payloadErr.errorCode = "PAYLOAD_TOO_LARGE";
@@ -602,7 +603,6 @@ function createTestServer(db: MockFirestoreDb) {
             totalPlannedWrites,
             maxAllowedWrites: FIRESTORE_MAX_TRANSACTION_WRITES,
             taskWrites,
-            mirrorWrites,
             notifWrites,
             meetingWrites,
             exceptionWrites
@@ -632,11 +632,6 @@ function createTestServer(db: MockFirestoreDb) {
 
           updateData.activityHistory = [...existingHistory, newActivity];
           transaction.set(docRef, updateData, { merge: true });
-
-          try {
-            const mirrorRef = { id: item.taskId, toString: () => `projectTasks/${item.taskId}` };
-            transaction.set(mirrorRef, updateData, { merge: true });
-          } catch {}
         }
 
         for (const notif of notificationsToCreate) {
@@ -1613,11 +1608,13 @@ async function runTestSuite() {
     }
 
     // --------------------------------------------------------------------------
-    // Test 20: Dual-Write Mirror Consistency Across Primary 'tasks' and 'projectTasks'
+    // Test 20: Canonical-Only Write Behavior & Legacy Mirror Non-Mutation (F1.2D.5.1)
     // --------------------------------------------------------------------------
     {
       seedInitialData(db);
-      // Seed mirror doc for task_1 and task_2 in projectTasks
+      const origT1Due = db.store.get("tasks/task_1").dueDate;
+      const origT2Start = db.store.get("tasks/task_2").startDate;
+      // Seed mirror doc for task_1, task_2, and task_3 in projectTasks
       db.store.set("projectTasks/task_1", { ...db.store.get("tasks/task_1") });
       db.store.set("projectTasks/task_2", { ...db.store.get("tasks/task_2") });
       db.store.set("projectTasks/task_3", { ...db.store.get("tasks/task_3") });
@@ -1629,7 +1626,7 @@ async function runTestSuite() {
         method: "POST",
         headers: { "Content-Type": "application/json", "Authorization": "Bearer token_lead" },
         body: JSON.stringify({
-          rootCause: "Dual-write mirror verification",
+          rootCause: "Canonical-only write verification",
           agreedDueDate: "2026-11-20",
           scheduleVersionToken: token,
           autoPropagateDownstream: true
@@ -1637,18 +1634,114 @@ async function runTestSuite() {
       });
       assert.strictEqual(res.status, 200);
 
-      // Both tasks and projectTasks must have identical new dueDates
+      // Canonical tasks updated; legacy projectTasks mirrors untouched
       const task1Primary = db.store.get("tasks/task_1");
       const task1Mirror = db.store.get("projectTasks/task_1");
       assert.strictEqual(task1Primary.dueDate, "2026-11-20");
-      assert.strictEqual(task1Mirror.dueDate, "2026-11-20");
+      assert.strictEqual(task1Mirror.dueDate, origT1Due);
 
       const task2Primary = db.store.get("tasks/task_2");
       const task2Mirror = db.store.get("projectTasks/task_2");
       assert.strictEqual(task2Primary.startDate, "2026-11-20");
-      assert.strictEqual(task2Mirror.startDate, "2026-11-20");
+      assert.strictEqual(task2Mirror.startDate, origT2Start);
 
-      recordPass("Task updates maintain 100% dual-write consistency between tasks and projectTasks");
+      recordPass("Task updates write canonical tasks only while leaving legacy projectTasks untouched");
+    }
+
+    // --------------------------------------------------------------------------
+    // Test 21: Reasoning-Meeting Write Accounting Excludes Removed Mirror Writes (F1.2D.5.1)
+    // --------------------------------------------------------------------------
+    {
+      const serverSource = fs.readFileSync(path.resolve(process.cwd(), "server.ts"), "utf-8");
+      assert.strictEqual(
+        /\bmirrorWrites\b/.test(serverSource),
+        false,
+        "server.ts must not retain obsolete mirrorWrites variable"
+      );
+
+      // 300 tasks + 1 meeting = 301 writes (<= 500): succeeds now that mirrorWrites is excluded
+      // (under old dual-write accounting this was 601 > 500 and falsely rejected with 413)
+      db.store.clear();
+      seedInitialData(db);
+      const bulkTasks: any[] = [];
+      for (let i = 10; i < 308; i++) {
+        const t = {
+          id: `task_bulk_${i}`,
+          projectId: "proj_alpha",
+          title: `Bulk Task ${i}`,
+          status: "pending",
+          startDate: "2026-11-05",
+          dueDate: "2026-11-08",
+          prerequisiteTaskIds: ["task_1"],
+          assigneeId: "user_lead",
+          assigneeEmail: "lead@apollo.io",
+          activityHistory: [],
+        };
+        db.store.set(`tasks/${t.id}`, t);
+        bulkTasks.push(t);
+      }
+      const allBulkSnapshot = [
+        db.store.get("tasks/task_1"),
+        db.store.get("tasks/task_2"),
+        db.store.get("tasks/task_3"),
+        ...bulkTasks,
+      ];
+      const bulkToken = computeScheduleVersionToken(allBulkSnapshot);
+      const res300 = await fetch(`${baseUrl}/api/follow-ups/meet_reasoning_1/complete-reasoning`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": "Bearer token_lead" },
+        body: JSON.stringify({
+          rootCause: "Canonical-only 300 task budget check",
+          agreedDueDate: "2026-11-20",
+          scheduleVersionToken: bulkToken,
+          autoPropagateDownstream: true
+        })
+      });
+      assert.strictEqual(res300.status, 200, "300 canonical task writes + 1 meeting write must succeed within 500 limit");
+
+      // 500 tasks + 1 meeting = 501 > 500 -> rejected 413 PAYLOAD_TOO_LARGE without mirrorWrites in details
+      db.store.clear();
+      seedInitialData(db);
+      const oversizedTasks: any[] = [];
+      for (let i = 10; i < 508; i++) {
+        const t = {
+          id: `task_over_${i}`,
+          projectId: "proj_alpha",
+          title: `Oversized Task ${i}`,
+          status: "pending",
+          startDate: "2026-11-05",
+          dueDate: "2026-11-08",
+          prerequisiteTaskIds: ["task_1"],
+          assigneeId: "user_lead",
+          assigneeEmail: "lead@apollo.io",
+          activityHistory: [],
+        };
+        db.store.set(`tasks/${t.id}`, t);
+        oversizedTasks.push(t);
+      }
+      const allOverSnapshot = [
+        db.store.get("tasks/task_1"),
+        db.store.get("tasks/task_2"),
+        db.store.get("tasks/task_3"),
+        ...oversizedTasks,
+      ];
+      const overToken = computeScheduleVersionToken(allOverSnapshot);
+      const resOver = await fetch(`${baseUrl}/api/follow-ups/meet_reasoning_1/complete-reasoning`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": "Bearer token_lead" },
+        body: JSON.stringify({
+          rootCause: "Canonical-only 501 write limit check",
+          agreedDueDate: "2026-11-20",
+          scheduleVersionToken: overToken,
+          autoPropagateDownstream: true
+        })
+      });
+      const overData: any = await resOver.json();
+      assert.strictEqual(resOver.status, 413);
+      assert.strictEqual(overData.error, "PAYLOAD_TOO_LARGE");
+      assert.strictEqual("mirrorWrites" in (overData.details || {}), false);
+
+      recordPass("Reasoning-meeting transaction accounting excludes removed mirrorWrites and enforces 500-write limit");
     }
 
 

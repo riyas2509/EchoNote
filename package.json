@@ -5,13 +5,18 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
+    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs && esbuild workerServer.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/worker.cjs",
+    "build:worker": "esbuild workerServer.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/worker.cjs",
     "start": "node dist/server.cjs",
+    "start:worker": "node dist/worker.cjs",
     "preview": "vite preview",
     "lint": "tsc --noEmit",
-    "test": "tsx scripts/run-all-tests.ts"
+    "test": "tsx scripts/run-all-tests.ts",
+    "test:ws2": "tsx scripts/verify-workstream-2.ts",
+    "emulators": "firebase emulators:start --only auth,firestore,storage --project echonote-2509"
   },
   "dependencies": {
+    "@google-cloud/tasks": "^6.3.0",
     "@google/genai": "^1.39.0",
     "@types/cors": "^2.8.19",
     "@types/exceljs": "^0.5.3",
@@ -35,6 +40,7 @@
     "lucide-react": "^0.577.0",
     "motion": "^12.38.0",
     "pptxgenjs": "^4.0.1",
+    "puppeteer-core": "^24.43.1",
     "razorpay": "^2.9.6",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
@@ -47,8 +53,13 @@
     "yaml": "^2.9.1"
   },
   "devDependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
+    "@types/jsdom": "^21.1.7",
     "@types/node": "^22.14.0",
     "@vitejs/plugin-react": "^5.0.0",
+    "firebase-tools": "^15.37.0",
+    "jsdom": "^26.0.0",
     "typescript": "~5.8.2",
     "vite": "^6.2.0"
   },

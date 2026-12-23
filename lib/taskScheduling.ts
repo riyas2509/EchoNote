@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Task Scheduling and Dependency Propagation Engine
  *
  * Core capabilities:
@@ -6,15 +6,56 @@
  * 2. Deterministic downstream deadline propagation calculation using calendar-day arithmetic.
  * 3. Topological sorting of affected tasks respecting prerequisite completion order.
  * 4. Task duration preservation for validly scheduled tasks.
- * 5. Completed task protection: never automatically shifted, reported as warnings/conflicts.
- * 6. Timezone-safe calendar-day arithmetic (pure date strings YYYY-MM-DD or ISO dates parsed in UTC).
+ * 5. Terminal task protection: never automatically shifted, reported as warnings/conflicts.
+ * 6. Timezone-safe calendar-day arithmetic (strict YYYY-MM-DD or valid ISO 8601 timestamps).
  */
+
+import { isFulfilledCompleted, isTerminalTask } from './executionMetrics.ts';
+
+const STRICT_CALENDAR_OR_ISO_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.\d{1,9})?)?(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))?)?$/;
+
+/**
+ * Distinguishes fulfilled completion ('completed'/'done' without cancelled/superseded resolution)
+ * from non-fulfilled terminal states ('cancelled'/'canceled' or superseded/cancelled resolution).
+ */
+export function isFulfilledTaskForScheduling(task: { status?: string; resolution?: { outcome?: string } | null } | null | undefined): boolean {
+  return isFulfilledCompleted(task);
+}
+
+/**
+ * Canonical terminal-state predicate for task scheduling & propagation.
+ * Treats fulfilled/legacy terminal statuses ('completed', 'done', 'cancelled', 'canceled')
+ * and terminal continuity resolutions ('superseded', 'cancelled') as non-shiftable.
+ */
+export function isTerminalTaskForScheduling(task: { status?: string; resolution?: { outcome?: string } | null } | null | undefined): boolean {
+  return isTerminalTask(task);
+}
+
+function inspectStoredDate(raw: unknown): {
+  present: boolean;
+  valid: boolean;
+  formatted: string | null;
+} {
+  if (raw === undefined || raw === null) {
+    return { present: false, valid: true, formatted: null };
+  }
+  if (typeof raw === 'string' && raw.trim() === '') {
+    return { present: false, valid: true, formatted: null };
+  }
+  const parsed = typeof raw === 'string' ? parseCalendarDate(raw) : null;
+  if (!parsed) {
+    return { present: true, valid: false, formatted: null };
+  }
+  return { present: true, valid: true, formatted: formatCalendarDate(parsed) };
+}
 
 export interface SchedulableTask {
   id: string;
   projectId: string;
   title: string;
   status: 'pending' | 'in_progress' | 'completed' | string;
+  resolution?: { outcome?: string } | null;
   startDate?: string | null;
   dueDate?: string | null;
   prerequisiteTaskIds?: string[];
@@ -44,6 +85,7 @@ export interface AffectedTaskPreview {
   durationDays: number | null;
   isDirectTarget: boolean;
   isCompleted: boolean;
+  isTerminal?: boolean;
   warnings?: string[];
 }
 
@@ -63,10 +105,19 @@ export interface PropagationPreviewResult {
 
 /**
  * Calendar Date Utilities (Timezone-safe YYYY-MM-DD arithmetic)
+ *
+ * Accepted formats:
+ * - Strict calendar date: `YYYY-MM-DD` (e.g. `2026-10-20`)
+ * - Valid ISO 8601 timestamp with `T` separator, valid time (`HH:MM` or `HH:MM:SS[.sss]`),
+ *   and optional `Z` or `[+-]HH:MM` offset (e.g. `2026-10-20T14:30:00.000Z`).
+ *
+ * Malformed suffixes, trailing garbage, impossible calendar dates (e.g. Feb 29 on non-leap years,
+ * Apr 31), and invalid times (e.g. T25:00) are strictly rejected (returns null).
  */
 export function parseCalendarDate(dateStr: string | null | undefined): { year: number; month: number; day: number } | null {
   if (!dateStr || typeof dateStr !== 'string') return null;
-  const match = dateStr.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const trimmed = dateStr.trim();
+  const match = trimmed.match(STRICT_CALENDAR_OR_ISO_REGEX);
   if (!match) return null;
   const year = parseInt(match[1], 10);
   const month = parseInt(match[2], 10);
@@ -224,6 +275,93 @@ export function computeScheduleVersionToken(tasks: Array<{
   return 'v1_' + Math.abs(hash).toString(16);
 }
 
+export interface DependencyGraphSummary {
+  downstreamMap: Map<string, string[]>;
+  hasCycle: boolean;
+  cycleTaskIds: Set<string>;
+}
+
+/**
+ * Builds the prerequisite -> downstream adjacency list and evaluates graph cycles.
+ * Shared across deadline propagation and dependency bottleneck risk analysis.
+ */
+export function buildDependencyGraph(
+  tasks: Array<{ id: string; prerequisiteTaskIds?: string[] }>
+): DependencyGraphSummary {
+  const downstreamMap = new Map<string, string[]>();
+  tasks.forEach(t => {
+    if (Array.isArray(t.prerequisiteTaskIds)) {
+      t.prerequisiteTaskIds.forEach(pId => {
+        if (!downstreamMap.has(pId)) {
+          downstreamMap.set(pId, []);
+        }
+        downstreamMap.get(pId)!.push(t.id);
+      });
+    }
+  });
+
+  const visitedCycle = new Set<string>();
+  const recStack = new Set<string>();
+  const cycleTaskIds = new Set<string>();
+  let hasCycle = false;
+
+  function checkGraphCycle(id: string): boolean {
+    visitedCycle.add(id);
+    recStack.add(id);
+    const downstream = downstreamMap.get(id) || [];
+    for (const dId of downstream) {
+      if (!visitedCycle.has(dId)) {
+        if (checkGraphCycle(dId)) {
+          cycleTaskIds.add(id);
+          return true;
+        }
+      } else if (recStack.has(dId)) {
+        cycleTaskIds.add(dId);
+        cycleTaskIds.add(id);
+        return true;
+      }
+    }
+    recStack.delete(id);
+    return false;
+  }
+
+  for (const t of tasks) {
+    if (!visitedCycle.has(t.id)) {
+      if (checkGraphCycle(t.id)) {
+        hasCycle = true;
+      }
+    }
+  }
+
+  return { downstreamMap, hasCycle, cycleTaskIds };
+}
+
+/**
+ * Collects all transitive downstream task IDs starting from rootTaskId using a cycle-safe visited guard.
+ */
+export function collectTransitiveDownstreamIds(
+  rootTaskId: string,
+  downstreamMap: Map<string, string[]>
+): Set<string> {
+  const downstreamTaskIds = new Set<string>();
+  const visited = new Set<string>();
+
+  function dfs(currId: string) {
+    if (visited.has(currId)) return;
+    visited.add(currId);
+    const list = downstreamMap.get(currId) || [];
+    for (const nextId of list) {
+      if (nextId !== rootTaskId && !downstreamTaskIds.has(nextId)) {
+        downstreamTaskIds.add(nextId);
+        dfs(nextId);
+      }
+    }
+  }
+
+  dfs(rootTaskId);
+  return downstreamTaskIds;
+}
+
 export function calculateDeadlinePropagation(
   tasks: SchedulableTask[],
   targetTaskId: string,
@@ -253,47 +391,7 @@ export function calculateDeadlinePropagation(
     };
   }
 
-  // Build adjacency list: prerequisiteId -> dependentTaskIds (downstream)
-  const downstreamMap = new Map<string, string[]>();
-  tasks.forEach(t => {
-    if (Array.isArray(t.prerequisiteTaskIds)) {
-      t.prerequisiteTaskIds.forEach(pId => {
-        if (!downstreamMap.has(pId)) {
-          downstreamMap.set(pId, []);
-        }
-        downstreamMap.get(pId)!.push(t.id);
-      });
-    }
-  });
-
-  // Cycle guard on project graph
-  const visitedCycle = new Set<string>();
-  const recStack = new Set<string>();
-  let hasCycle = false;
-
-  function checkGraphCycle(id: string): boolean {
-    visitedCycle.add(id);
-    recStack.add(id);
-    const downstream = downstreamMap.get(id) || [];
-    for (const dId of downstream) {
-      if (!visitedCycle.has(dId)) {
-        if (checkGraphCycle(dId)) return true;
-      } else if (recStack.has(dId)) {
-        return true;
-      }
-    }
-    recStack.delete(id);
-    return false;
-  }
-
-  for (const t of tasks) {
-    if (!visitedCycle.has(t.id)) {
-      if (checkGraphCycle(t.id)) {
-        hasCycle = true;
-        break;
-      }
-    }
-  }
+  const { downstreamMap, hasCycle } = buildDependencyGraph(tasks);
 
   if (hasCycle) {
     return {
@@ -310,18 +408,29 @@ export function calculateDeadlinePropagation(
     };
   }
 
-  // Transitive downstream collection
-  const downstreamTaskIds = new Set<string>();
-  function collectDownstream(currId: string) {
-    const list = downstreamMap.get(currId) || [];
-    for (const nextId of list) {
-      if (!downstreamTaskIds.has(nextId)) {
-        downstreamTaskIds.add(nextId);
-        collectDownstream(nextId);
-      }
-    }
+  // Terminal target task protection: reject proposed schedule changes to terminal targets
+  const targetIsTerminal = isTerminalTaskForScheduling(targetTask);
+  if (targetIsTerminal) {
+    affectedCompletedTasks.push({ taskId: targetTaskId, title: targetTask.title });
+    warnings.push(`Target task ${targetTask.title} is completed or terminal and cannot be rescheduled.`);
+    conflicts.push(`Target task "${targetTask.title}" is in a terminal state (${targetTask.resolution?.outcome || targetTask.status}) and cannot be shifted.`);
+    return {
+      targetTaskId,
+      scheduleVersionToken: computeScheduleVersionToken(tasks),
+      hasConflicts: true,
+      hasWarnings: true,
+      conflicts,
+      warnings,
+      affectedTasks: [],
+      unaffectedCount: tasks.length,
+      totalProjectTasks: tasks.length,
+      affectedCompletedTasks,
+      unresolvedTasks
+    };
   }
-  collectDownstream(targetTaskId);
+
+  // Transitive downstream collection
+  const downstreamTaskIds = collectTransitiveDownstreamIds(targetTaskId, downstreamMap);
 
   // Compute proposed dates for target task
   let targetProposedStart: string | null = null;
@@ -329,11 +438,40 @@ export function calculateDeadlinePropagation(
   let targetShiftDays: number | null = null;
   let targetDuration: number | null = null;
 
-  const targetCurrentStart = targetTask.startDate ? targetTask.startDate.split('T')[0] : null;
-  const targetCurrentDue = targetTask.dueDate ? targetTask.dueDate.split('T')[0] : null;
+  const targetStartCheck = inspectStoredDate(targetTask.startDate);
+  const targetDueCheck = inspectStoredDate(targetTask.dueDate);
+  if (!targetStartCheck.valid) {
+    unresolvedTasks.push({
+      taskId: targetTaskId,
+      title: targetTask.title,
+      reason: `Stored startDate is malformed: ${String(targetTask.startDate)}`
+    });
+    conflicts.push(`Target task "${targetTask.title}" has a malformed stored startDate (${String(targetTask.startDate)}).`);
+  }
+  if (!targetDueCheck.valid) {
+    unresolvedTasks.push({
+      taskId: targetTaskId,
+      title: targetTask.title,
+      reason: `Stored dueDate is malformed: ${String(targetTask.dueDate)}`
+    });
+    conflicts.push(`Target task "${targetTask.title}" has a malformed stored dueDate (${String(targetTask.dueDate)}).`);
+  }
+
+  const targetCurrentStart = targetStartCheck.formatted;
+  const targetCurrentDue = targetDueCheck.formatted;
 
   if (targetCurrentStart && targetCurrentDue) {
     targetDuration = diffCalendarDays(targetCurrentDue, targetCurrentStart);
+    if (targetDuration !== null && targetDuration < 0) {
+      unresolvedTasks.push({
+        taskId: targetTaskId,
+        title: targetTask.title,
+        reason: `Existing task schedule has negative duration (dueDate ${targetCurrentDue} is earlier than startDate ${targetCurrentStart}).`
+      });
+      conflicts.push(
+        `Target task "${targetTask.title}" has an invalid stored schedule: dueDate (${targetCurrentDue}) is earlier than startDate (${targetCurrentStart}).`
+      );
+    }
   }
 
   // Validate proposed inputs
@@ -370,10 +508,41 @@ export function calculateDeadlinePropagation(
   }
 
   // Target task schedule update conventions:
-  // If proposed newStartDate was provided without newDueDate and task had duration, shift due date to preserve duration.
+  // If proposed newStartDate was provided without newDueDate and task had valid non-negative duration, shift due date to preserve duration.
   // If proposed newDueDate was provided without newStartDate, target startDate is preserved (modifying duration).
   if (proposed.newStartDate && !proposed.newDueDate && targetDuration !== null && targetDuration >= 0 && targetProposedStart) {
     targetProposedDue = addCalendarDays(targetProposedStart, targetDuration);
+  }
+
+  // Validate effective target schedule: reject startDate > dueDate
+  if (targetProposedStart && targetProposedDue) {
+    const effectiveDuration = diffCalendarDays(targetProposedDue, targetProposedStart);
+    if (effectiveDuration !== null && effectiveDuration < 0) {
+      unresolvedTasks.push({
+        taskId: targetTaskId,
+        title: targetTask.title,
+        reason: `Proposed startDate (${targetProposedStart}) cannot be later than dueDate (${targetProposedDue}).`
+      });
+      conflicts.push(
+        `Target task "${targetTask.title}" has an invalid schedule: startDate (${targetProposedStart}) is later than dueDate (${targetProposedDue}).`
+      );
+    }
+  }
+
+  if (conflicts.length > 0) {
+    return {
+      targetTaskId,
+      scheduleVersionToken: computeScheduleVersionToken(tasks),
+      hasConflicts: true,
+      hasWarnings: warnings.length > 0,
+      conflicts,
+      warnings,
+      affectedTasks: [],
+      unaffectedCount: tasks.length,
+      totalProjectTasks: tasks.length,
+      affectedCompletedTasks,
+      unresolvedTasks
+    };
   }
 
   if (targetCurrentDue && targetProposedDue) {
@@ -448,24 +617,65 @@ export function calculateDeadlinePropagation(
     shiftDays: targetShiftDays,
     durationDays: targetDuration,
     isDirectTarget: true,
-    isCompleted: targetTask.status === 'completed',
-    warnings: targetTask.status === 'completed' ? ['Target task is already completed.'] : []
+    isCompleted: false,
+    isTerminal: false,
+    warnings: []
   });
-
-  if (targetTask.status === 'completed') {
-    affectedCompletedTasks.push({ taskId: targetTaskId, title: targetTask.title });
-    warnings.push(`Target task ${targetTask.title} is completed. Date changes for completed tasks should be reviewed carefully.`);
-  }
 
   for (const dId of sortedDownstream) {
     const dTask = taskMap.get(dId)!;
-    const isCompleted = dTask.status === 'completed';
-    const dCurrentStart = dTask.startDate ? dTask.startDate.split('T')[0] : null;
-    const dCurrentDue = dTask.dueDate ? dTask.dueDate.split('T')[0] : null;
+    const isTerminal = isTerminalTaskForScheduling(dTask);
+    const isFulfilled = isFulfilledTaskForScheduling(dTask);
+
+    const dStartCheck = inspectStoredDate(dTask.startDate);
+    const dDueCheck = inspectStoredDate(dTask.dueDate);
+    if (!dStartCheck.valid) {
+      unresolvedTasks.push({
+        taskId: dTask.id,
+        title: dTask.title,
+        reason: `Stored startDate is malformed: ${String(dTask.startDate)}`
+      });
+      conflicts.push(`Downstream task "${dTask.title}" has a malformed stored startDate (${String(dTask.startDate)}).`);
+    }
+    if (!dDueCheck.valid) {
+      unresolvedTasks.push({
+        taskId: dTask.id,
+        title: dTask.title,
+        reason: `Stored dueDate is malformed: ${String(dTask.dueDate)}`
+      });
+      conflicts.push(`Downstream task "${dTask.title}" has a malformed stored dueDate (${String(dTask.dueDate)}).`);
+    }
+
+    const dCurrentStart = dStartCheck.formatted;
+    const dCurrentDue = dDueCheck.formatted;
 
     let dDuration: number | null = null;
     if (dCurrentStart && dCurrentDue) {
       dDuration = diffCalendarDays(dCurrentDue, dCurrentStart);
+    }
+
+    if (dDuration !== null && dDuration < 0) {
+      unresolvedTasks.push({
+        taskId: dTask.id,
+        title: dTask.title,
+        reason: `Existing task schedule has negative duration (dueDate ${dCurrentDue} is earlier than startDate ${dCurrentStart}).`
+      });
+      conflicts.push(
+        `Downstream task "${dTask.title}" has an invalid stored schedule: dueDate (${dCurrentDue}) is earlier than startDate (${dCurrentStart}).`
+      );
+      effectiveSchedule.set(dTask.id, {
+        startDate: dCurrentStart,
+        dueDate: dCurrentDue
+      });
+      continue;
+    }
+
+    if (!dStartCheck.valid || !dDueCheck.valid) {
+      effectiveSchedule.set(dTask.id, {
+        startDate: dCurrentStart,
+        dueDate: dCurrentDue
+      });
+      continue;
     }
 
     // Determine the latest due date among all prerequisites (using effective schedules where updated)
@@ -475,7 +685,9 @@ export function calculateDeadlinePropagation(
     if (Array.isArray(dTask.prerequisiteTaskIds)) {
       for (const pId of dTask.prerequisiteTaskIds) {
         const updated = effectiveSchedule.get(pId);
-        const prereqDue = updated ? updated.dueDate : (taskMap.get(pId)?.dueDate ? taskMap.get(pId)!.dueDate!.split('T')[0] : null);
+        const rawPrereqDue = updated ? updated.dueDate : taskMap.get(pId)?.dueDate;
+        const prereqDueCheck = inspectStoredDate(rawPrereqDue);
+        const prereqDue = prereqDueCheck.valid ? prereqDueCheck.formatted : null;
         if (prereqDue) {
           maxPrereqDueDate = maxPrereqDueDate ? maxCalendarDate(maxPrereqDueDate, prereqDue) : prereqDue;
         } else {
@@ -484,8 +696,8 @@ export function calculateDeadlinePropagation(
       }
     }
 
-    if (isCompleted) {
-      // Completed task protection: do not shift dates!
+    if (isTerminal) {
+      // Completed/terminal task protection: do not shift dates!
       affectedCompletedTasks.push({ taskId: dTask.id, title: dTask.title });
       warnings.push(`Completed downstream task ${dTask.title} would be affected by prerequisite deadline, but completed tasks are not shifted automatically.`);
       effectiveSchedule.set(dTask.id, {
@@ -503,8 +715,9 @@ export function calculateDeadlinePropagation(
         shiftDays: 0,
         durationDays: dDuration,
         isDirectTarget: false,
-        isCompleted: true,
-        warnings: ['Task is completed and was not shifted.']
+        isCompleted: isFulfilled,
+        isTerminal: true,
+        warnings: [isFulfilled ? 'Task is completed and was not shifted.' : 'Task is in a terminal state and was not shifted.']
       });
       continue;
     }
@@ -584,6 +797,24 @@ export function calculateDeadlinePropagation(
         warnings: taskWarnings
       });
     }
+  }
+
+  // Fail closed: if any blocking conflict was discovered during downstream evaluation,
+  // do not return partial executable schedule shifts.
+  if (conflicts.length > 0) {
+    return {
+      targetTaskId,
+      scheduleVersionToken: computeScheduleVersionToken(tasks),
+      hasConflicts: true,
+      hasWarnings: warnings.length > 0,
+      conflicts,
+      warnings,
+      affectedTasks: [],
+      unaffectedCount: tasks.length,
+      totalProjectTasks: tasks.length,
+      affectedCompletedTasks,
+      unresolvedTasks
+    };
   }
 
   const affectedIds = new Set(affectedList.map(a => a.taskId));

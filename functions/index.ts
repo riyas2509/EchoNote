@@ -13,13 +13,22 @@ import { GoogleGenAI } from '@google/genai';
 import { Resend } from 'resend';
 import * as crypto from 'crypto';
 import axios from 'axios';
-import { db } from '../lib/firebaseAdmin.ts';
+import { db, firebaseConfig, DEFAULT_LOCAL_DEV_BUCKET, KNOWN_PRODUCTION_BUCKET } from '../lib/firebaseAdmin.ts';
 import {
   encryptSecret,
   decryptSecret,
   isIntegrationEncryptionConfigured,
   EncryptedPayload
 } from '../lib/integrationSecurity.ts';
+import {
+  assertPurgeGuardAllowsWrite,
+  assertRecordingLifecycleWritable,
+  assertValidLifecycleId,
+  isRecordingPurgeFrozenState,
+  isValidLifecycleId,
+  RECORDING_PURGE_GUARDS_COLLECTION,
+  RecordingLifecycleError,
+} from '../lib/recordingLifecycleService.ts';
 
 let aiClient: GoogleGenAI | null = null;
 function getAiClient(): GoogleGenAI {
@@ -50,84 +59,337 @@ const PLAN_LIMITS = {
   enterprise: 10000,
 };
 
-const STORAGE_BUCKET = process.env.FIREBASE_STORAGE_BUCKET || 'echonote-2509.firebasestorage.app';
+/**
+ * Validates that the event bucket is present and strictly matches the authoritative configured trigger bucket.
+ * Rejects mismatches and missing payloads fail-closed before any Storage operations.
+ */
+export function validateEventBucket(eventBucket: string | undefined | null, authoritativeBucket: string): string {
+  const bucket = eventBucket?.trim();
+  if (!bucket) {
+    throw new Error("[Storage Event Security]: Event payload missing or empty bucket name. Rejecting event before Storage access.");
+  }
+  if (bucket !== authoritativeBucket) {
+    throw new Error(
+      `[Storage Event Security]: Event bucket mismatch! Incoming event bucket '${bucket}' does not match authoritative configured bucket '${authoritativeBucket}'. Refusing Storage access.`
+    );
+  }
+  return bucket;
+}
+
+export function resolveFunctionsStorageBucket(): string {
+  const rawFirebaseStorageBucket = process.env.FIREBASE_STORAGE_BUCKET?.trim();
+  const rawStorageBucket = process.env.STORAGE_BUCKET?.trim();
+  if (rawStorageBucket && rawFirebaseStorageBucket && rawStorageBucket !== rawFirebaseStorageBucket) {
+    throw new Error(
+      `[Functions Configuration Error]: Conflicting storage bucket configuration: STORAGE_BUCKET='${rawStorageBucket}' and FIREBASE_STORAGE_BUCKET='${rawFirebaseStorageBucket}' do not match. When both are configured, their values must be identical.`
+    );
+  }
+  const envBucket = rawFirebaseStorageBucket || rawStorageBucket;
+  const nodeEnv = process.env.NODE_ENV?.trim();
+  const isProduction = nodeEnv === 'production';
+  const isStaging = process.env.STAGING_ISOLATION_REQUIRED === 'true' || nodeEnv === 'staging';
+  const isTest = nodeEnv === 'test';
+  const allowProduction = process.env.ALLOW_PRODUCTION_RESOURCES === 'true';
+
+  const kService = process.env.K_SERVICE?.trim();
+  const functionTarget = process.env.FUNCTION_TARGET?.trim();
+  const kRevision = process.env.K_REVISION?.trim();
+  const isDeployed = Boolean(kService || functionTarget || kRevision);
+
+  const hasEmulator = Boolean(
+    process.env.FUNCTIONS_EMULATOR === 'true' ||
+    process.env.FIRESTORE_EMULATOR_HOST?.trim() ||
+    process.env.FIREBASE_STORAGE_EMULATOR_HOST?.trim()
+  );
+
+  // --- 1. Conflicting Environment Checks ---
+  if (isProduction && isStaging) {
+    throw new Error(
+      "[Functions Configuration Error]: Conflicting environment configuration: both production and staging modes are indicated."
+    );
+  }
+  if (allowProduction && isStaging) {
+    throw new Error(
+      "[Functions Configuration Error]: ALLOW_PRODUCTION_RESOURCES=true cannot be combined with staging mode."
+    );
+  }
+  if (allowProduction && hasEmulator) {
+    throw new Error(
+      "[Functions Configuration Error]: ALLOW_PRODUCTION_RESOURCES=true cannot be combined with active Firebase emulators."
+    );
+  }
+  if (allowProduction && isTest) {
+    throw new Error(
+      "[Functions Configuration Error]: ALLOW_PRODUCTION_RESOURCES=true cannot be combined with test mode."
+    );
+  }
+  if (isDeployed && hasEmulator) {
+    throw new Error(
+      "[Functions Configuration Error]: Deployed Cloud Functions runtime cannot run with local emulator indicators."
+    );
+  }
+
+  // --- 2. Bucket Provided ---
+  if (envBucket) {
+    if (isStaging && envBucket === KNOWN_PRODUCTION_BUCKET) {
+      throw new Error(`[Functions Configuration Error]: Staging cannot target production bucket '${KNOWN_PRODUCTION_BUCKET}'.`);
+    }
+    if ((isDeployed || isStaging) && envBucket === DEFAULT_LOCAL_DEV_BUCKET) {
+      const runtimeContext = isStaging ? "Staging" : "Deployed Cloud Functions";
+      throw new Error(
+        `[Functions Configuration Error]: ${runtimeContext} runtime cannot target local development bucket '${DEFAULT_LOCAL_DEV_BUCKET}'. An authoritative non-development bucket must be explicitly configured.`
+      );
+    }
+    if (envBucket === KNOWN_PRODUCTION_BUCKET && (!isProduction || !allowProduction)) {
+      throw new Error(
+        `[Functions Configuration Error]: Implicit or unauthorized selection of production bucket '${KNOWN_PRODUCTION_BUCKET}' is prohibited in non-production environments.`
+      );
+    }
+    return envBucket;
+  }
+
+  // --- 3. Missing Bucket: Staging Mode Priority ---
+  if (isStaging) {
+    throw new Error(
+      "[Functions Configuration Error]: Staging isolation is required, but STORAGE_BUCKET or FIREBASE_STORAGE_BUCKET is missing or empty. Fail-closed: refusing fallback to development bucket in staging mode."
+    );
+  }
+
+  // --- 4. Missing Bucket: Deployed Runtime Priority ---
+  if (isDeployed) {
+    const serviceIdentifier = kService || functionTarget || kRevision || "unknown";
+    throw new Error(
+      `[Functions Configuration Error]: Deployed Cloud Functions runtime detected (identifier: '${serviceIdentifier}'), but STORAGE_BUCKET or FIREBASE_STORAGE_BUCKET is not configured. Fail-closed: refusing fallback to development bucket.`
+    );
+  }
+
+  // --- 5. Missing Bucket: Production Mode ---
+  if (isProduction) {
+    if (allowProduction) {
+      return KNOWN_PRODUCTION_BUCKET;
+    }
+    throw new Error("[Functions Configuration Error]: Production mode requires ALLOW_PRODUCTION_RESOURCES=true.");
+  }
+
+  // --- 6. Missing Bucket: Genuine Local Emulator Mode ---
+  if (hasEmulator) {
+    return DEFAULT_LOCAL_DEV_BUCKET;
+  }
+
+  // --- 7. Missing Bucket: Local Automated Test Mode ---
+  if (isTest) {
+    return DEFAULT_LOCAL_DEV_BUCKET;
+  }
+
+  // --- 8. Missing Bucket: Local Development Mode ---
+  if (nodeEnv === 'development') {
+    return DEFAULT_LOCAL_DEV_BUCKET;
+  }
+
+  // --- 9. Missing Bucket: Unspecified Mode ---
+  throw new Error(
+    "[Functions Configuration Error]: STORAGE_BUCKET or FIREBASE_STORAGE_BUCKET must be explicitly configured. Fail-closed: refusing fallback to development bucket in deployed mode."
+  );
+}
+
+export const STORAGE_BUCKET = resolveFunctionsStorageBucket();
+
+/**
+ * Core audio upload processing handler, extracted for testability and transactional fence enforcement.
+ */
+export async function processAudioUploadEvent(params: {
+  dbInstance?: any;
+  storageBucket?: string;
+  object: { name?: string; bucket?: string; contentType?: string; size?: number | string };
+  downloadAudioBytes?: (bucketName: string, filePath: string) => Promise<Buffer>;
+  transcribeAudio?: (base64Audio: string, mimeType: string) => Promise<{
+    summary?: any;
+    actionItems?: any;
+    segments?: any;
+  }>;
+}): Promise<{ processed: boolean; reason?: string; transcriptionId?: string }> {
+  const firestoreDb = params.dbInstance ?? db;
+  const bucketName = params.storageBucket ?? STORAGE_BUCKET;
+  const object = params.object;
+
+  if (!object) {
+    console.error("[Storage Event Security]: Event data payload is missing. Rejecting event.");
+    return { processed: false, reason: 'MISSING_EVENT_DATA' };
+  }
+
+  // Validate event bucket before ANY storage access or status mutation
+  validateEventBucket(object.bucket, bucketName);
+
+  const filePath = object.name; // e.g., recordings/{uid}/{recordingId}/{fileName}
+  if (!filePath?.startsWith('recordings/')) {
+    return { processed: false, reason: 'IGNORED_PATH' };
+  }
+
+  const parts = filePath.split('/');
+  const uid = parts[1];
+  const recordingId = parts[2];
+  if (!uid || !recordingId) {
+    return { processed: false, reason: 'INVALID_STORAGE_PATH' };
+  }
+
+  const recordingRef = firestoreDb.collection('recordings').doc(recordingId);
+  const guardRef = firestoreDb.collection(RECORDING_PURGE_GUARDS_COLLECTION).doc(recordingId);
+  const usageRef = firestoreDb.collection('usage').doc(uid);
+
+  let capturedLifecycleId: string | undefined;
+
+  try {
+    // 0. Check Usage
+    const usageDoc = await usageRef.get();
+    const usageData = usageDoc?.data?.();
+    if (usageData && usageData.minutesUsed >= usageData.monthlyLimit) {
+      throw new Error("Monthly usage limit exceeded");
+    }
+
+    // 1. Transactionally verify recording exists, has valid lifecycleId, is not frozen, and mark status = 'processing'
+    await firestoreDb.runTransaction(async (tx: any) => {
+      const [recSnap, guardSnap] = await Promise.all([tx.get(recordingRef), tx.get(guardRef)]);
+      const guardData = guardSnap?.exists ? guardSnap.data() : null;
+      const recData = recSnap?.exists ? recSnap.data() : null;
+
+      assertPurgeGuardAllowsWrite(guardData, recordingId, recData?.lifecycleId);
+      if (!recSnap?.exists || !recData) {
+        throw new RecordingLifecycleError(
+          'RECORDING_NOT_FOUND',
+          `Recording "${recordingId}" does not exist; aborting onAudioUpload.`
+        );
+      }
+      if (recData.lifecycleId === undefined || recData.lifecycleId === null || recData.lifecycleId === '') {
+        throw new RecordingLifecycleError(
+          'MISSING_LIFECYCLE_ID',
+          `Recording "${recordingId}" is missing authoritative lifecycleId; failing closed.`
+        );
+      }
+      const authoritativeLifecycleId = assertValidLifecycleId(
+        recData.lifecycleId,
+        `recording "${recordingId}"`
+      );
+      if (isRecordingPurgeFrozenState(recData.purgeState)) {
+        throw new RecordingLifecycleError(
+          'RECORDING_FROZEN',
+          `Recording "${recordingId}" is frozen for deletion (purgeState="${recData.purgeState}").`
+        );
+      }
+      capturedLifecycleId = authoritativeLifecycleId;
+      if (typeof tx.update === 'function') {
+        tx.update(recordingRef, { status: 'processing' });
+      } else {
+        tx.set(recordingRef, { status: 'processing' }, { merge: true });
+      }
+    });
+
+    // 2. Fetch file from Storage using verified authoritative bucket
+    const buffer = params.downloadAudioBytes
+      ? await params.downloadAudioBytes(bucketName, filePath)
+      : (await admin.storage().bucket(bucketName).file(filePath).download())[0];
+    const base64Audio = buffer.toString('base64');
+
+    // 3. Call Gemini AI
+    let aiOutput: { summary?: any; actionItems?: any; segments?: any };
+    if (params.transcribeAudio) {
+      aiOutput = await params.transcribeAudio(base64Audio, object.contentType || 'audio/mpeg');
+    } else {
+      const ai = getAiClient();
+      const prompt = `Analyze this audio. Provide a speaker-wise transcript, summary, and action items in JSON format.`;
+      const result = await ai.models.generateContent({
+        model: "gemini-2.5-flash-native-audio-preview-12-2025",
+        contents: [
+          { inlineData: { data: base64Audio, mimeType: object.contentType || 'audio/mpeg' } },
+          { text: prompt }
+        ]
+      });
+      aiOutput = JSON.parse(result.text);
+    }
+
+    // 4-6. Atomically re-verify deletion guard & lifecycle before publishing transcription + completion
+    const transcriptionId = firestoreDb.collection('transcriptions').doc().id;
+    const transcriptionRef = firestoreDb.collection('transcriptions').doc(transcriptionId);
+
+    await firestoreDb.runTransaction(async (tx: any) => {
+      const { lifecycleId: verifiedLifecycleId } = await assertRecordingLifecycleWritable(
+        tx,
+        firestoreDb,
+        recordingId,
+        capturedLifecycleId
+      );
+
+      tx.set(transcriptionRef, {
+        transcriptionId,
+        recordingId,
+        recordingLifecycleId: verifiedLifecycleId,
+        userId: uid,
+        summary: aiOutput.summary,
+        actionItems: aiOutput.actionItems,
+        segments: aiOutput.segments,
+        createdAt: admin.firestore.FieldValue.serverTimestamp()
+      });
+
+      const recPatch = {
+        status: 'completed',
+        duration: object.size
+      };
+      if (typeof tx.update === 'function') {
+        tx.update(recordingRef, recPatch);
+      } else {
+        tx.set(recordingRef, recPatch, { merge: true });
+      }
+
+      tx.set(usageRef, {
+        minutesUsed: admin.firestore.FieldValue.increment(1)
+      }, { merge: true });
+    });
+
+    return { processed: true, transcriptionId };
+  } catch (error) {
+    if (error instanceof RecordingLifecycleError) {
+      console.warn(`[onAudioUpload] Rejected due to lifecycle/freeze guard (${error.code}):`, error.message);
+      return { processed: false, reason: error.code };
+    }
+    console.error("Cloud Function Error:", error);
+    // Only record error status if recording still exists and is NOT frozen
+    try {
+      await firestoreDb.runTransaction(async (tx: any) => {
+        const [recSnap, guardSnap] = await Promise.all([tx.get(recordingRef), tx.get(guardRef)]);
+        const guardData = guardSnap?.exists ? guardSnap.data() : null;
+        const recData = recSnap?.exists ? recSnap.data() : null;
+        if (
+          guardData ||
+          !recSnap?.exists ||
+          isRecordingPurgeFrozenState(recData?.purgeState) ||
+          !isValidLifecycleId(recData?.lifecycleId) ||
+          !capturedLifecycleId ||
+          recData.lifecycleId !== capturedLifecycleId
+        ) {
+          return;
+        }
+        const errPatch = {
+          status: 'error',
+          errorMessage: error instanceof Error ? error.message : "Internal processing error"
+        };
+        if (typeof tx.update === 'function') {
+          tx.update(recordingRef, errPatch);
+        } else {
+          tx.set(recordingRef, errPatch, { merge: true });
+        }
+      });
+    } catch {
+      // Never throw from error-status recording
+    }
+    return { processed: false, reason: error instanceof Error ? error.message : 'INTERNAL_ERROR' };
+  }
+}
 
 /**
  * Triggered when a new audio file is uploaded to Storage.
  * This is the primary entry point for AI processing.
  */
 export const onAudioUpload = onObjectFinalized({ bucket: STORAGE_BUCKET }, async (event) => {
-  const object = event.data;
-  const filePath = object.name; // e.g., recordings/{uid}/{recordingId}/{fileName}
-  if (!filePath?.startsWith('recordings/')) return;
-
-  const [_, uid, recordingId, fileName] = filePath.split('/');
-  const recordingRef = db.collection('recordings').doc(recordingId);
-  const usageRef = db.collection('usage').doc(uid);
-
-  try {
-    // 0. Check Usage
-    const usageDoc = await usageRef.get();
-    const usageData = usageDoc.data();
-    if (usageData && usageData.minutesUsed >= usageData.monthlyLimit) {
-      throw new Error("Monthly usage limit exceeded");
-    }
-
-    // 1. Update status to processing
-    await recordingRef.update({ status: 'processing' });
-
-    // 2. Fetch file from Storage
-    const bucket = admin.storage().bucket(object.bucket);
-    const file = bucket.file(filePath);
-    const [buffer] = await file.download();
-    const base64Audio = buffer.toString('base64');
-
-    // 3. Call Gemini AI
-    const ai = getAiClient();
-    const model = ai.models.get({ model: "gemini-2.5-flash-native-audio-preview-12-2025" });
-    const prompt = `Analyze this audio. Provide a speaker-wise transcript, summary, and action items in JSON format.`;
-    
-    const result = await ai.models.generateContent({
-      model: "gemini-2.5-flash-native-audio-preview-12-2025",
-      contents: [
-        { inlineData: { data: base64Audio, mimeType: object.contentType || 'audio/mpeg' } },
-        { text: prompt }
-      ]
-    });
-
-    const aiOutput = JSON.parse(result.text);
-
-    // 4. Store Transcription
-    const transcriptionId = db.collection('transcriptions').doc().id;
-    const transcriptionRef = db.collection('transcriptions').doc(transcriptionId);
-    await transcriptionRef.set({
-      transcriptionId,
-      recordingId,
-      userId: uid,
-      summary: aiOutput.summary,
-      actionItems: aiOutput.actionItems,
-      segments: aiOutput.segments,
-      createdAt: admin.firestore.FieldValue.serverTimestamp()
-    });
-
-    // 5. Update Recording Status
-    await recordingRef.update({ 
-      status: 'completed',
-      duration: object.size // Simplified duration tracking
-    });
-
-    // 6. Update User Usage
-    await usageRef.set({
-      minutesUsed: admin.firestore.FieldValue.increment(1) // Simplified increment
-    }, { merge: true });
-
-  } catch (error) {
-    console.error("Cloud Function Error:", error);
-    await recordingRef.update({ 
-      status: 'error',
-      errorMessage: error instanceof Error ? error.message : "Internal processing error"
-    });
-  }
+  await processAudioUploadEvent({ object: event.data });
 });
 
 // NOTE: All Razorpay payment operations (Subscriptions, Orders, Payment Verification,

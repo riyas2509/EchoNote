@@ -563,7 +563,11 @@ function completeFollowUpMeeting(meetingId: string, user: { uid: string; email: 
   return meeting;
 }
 
-function getFollowUpRecommendations(projectId: string, user: { uid: string; email: string }) {
+function getFollowUpRecommendations(
+  projectId: string,
+  user: { uid: string; email: string },
+  referenceNowMs: number = Date.now()
+) {
   checkProjectAuth(projectId, user, 'viewer');
   const recommendations: any[] = [];
 
@@ -584,7 +588,7 @@ function getFollowUpRecommendations(projectId: string, user: { uid: string; emai
   }
 
   // 2. Overdue tasks
-  const nowMs = Date.now();
+  const nowMs = referenceNowMs;
   for (const t of tasksDB.values()) {
     if (t.projectId === projectId && t.status !== 'completed' && t.dueDate) {
       if (new Date(t.dueDate).getTime() < nowMs) {
@@ -914,7 +918,9 @@ console.log('--- RUNNING PHASE 1B STEP 3.6 TEST SUITE ---');
 {
   resetDB();
   const user = { uid: 'user_lead', email: 'lead@apollo.io' };
-  const recs = getFollowUpRecommendations('proj_a', user);
+  // Use controlled reference clock between task_overdue (2026-10-01) and task_blocked (2026-10-20)
+  const fixedRefMs = Date.parse('2026-10-15T12:00:00.000Z');
+  const recs = getFollowUpRecommendations('proj_a', user, fixedRefMs);
 
   assert(recs.length >= 2);
   const exceptionRec = recs.find(r => r.type === 'exception_resolution');
