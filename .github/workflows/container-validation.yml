@@ -18,7 +18,7 @@ jobs:
   validate-container:
     name: Build & Validate Linux Container Runtime
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
 
     steps:
       - name: Checkout Source Code
@@ -47,6 +47,9 @@ jobs:
           bunx tsx tests/test_ah193_container_ci_readiness.ts
           bunx tsx tests/test_dockerfile_and_tag_safety.ts
           bunx tsx tests/test_audio_utils_executable_resolution.ts
+
+      - name: Run Full Hermetic Regression Suite
+        run: bun run test
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
