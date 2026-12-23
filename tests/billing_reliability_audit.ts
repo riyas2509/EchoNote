@@ -1785,6 +1785,41 @@ async function runTests() {
       payDupIdempotent.planId === "pro",
       "29.6 Already-processed duplicate paymentId preserves idempotent success regardless of ordering guard"
     );
+
+    // 29.7 Halted subscriptions suspend entitlements but accept a strictly newer successful payment.
+    await db.collection("users").doc("u_halt_recovery").set({ plan: "pro", subscriptionId: "sub_halt_recovery" });
+    await db.collection("subscriptions").doc("sub_halt_recovery").set({
+      billingOwnerType: "personal", organizationId: null, userId: "u_halt_recovery",
+      planId: "pro", billingCycle: "monthly", status: "active",
+      currentPeriodEnd: new Date((baseSec + 86400) * 1000).toISOString()
+    });
+    const haltEvent = await handleTerminalSubscriptionEvent(db as any, {
+      subscriptionId: "sub_halt_recovery", event: "subscription.halted",
+      currentEndTimestamp: baseSec + 86400, eventTimestampSec: baseSec + 400, nowMs
+    });
+    const haltedEntitlement = await resolveAuthoritativeUserEntitlement(db as any, "u_halt_recovery", nowMs + 1000);
+    const staleRecovery = await fulfillSubscriptionPayment(db as any, {
+      subscriptionId: "sub_halt_recovery", paymentId: "pay_halt_stale", source: "webhook",
+      planIdHint: "pro", billingCycleHint: "monthly", currentEndTimestamp: baseSec + 86400,
+      eventTimestampSec: baseSec + 400
+    });
+    const recoveredPayment = await fulfillSubscriptionPayment(db as any, {
+      subscriptionId: "sub_halt_recovery", paymentId: "pay_halt_recovered", source: "webhook",
+      planIdHint: "pro", billingCycleHint: "monthly", currentEndTimestamp: baseSec + 86400,
+      eventTimestampSec: baseSec + 401
+    });
+    const recoveredSub = (await db.collection("subscriptions").doc("sub_halt_recovery").get()).data();
+    const recoveredUser = (await db.collection("users").doc("u_halt_recovery").get()).data();
+    const recoveredEntitlement = await resolveAuthoritativeUserEntitlement(db as any, "u_halt_recovery", nowMs + 2000);
+    assert(
+      haltEvent.success === true && haltEvent.downgradedUser === false &&
+      haltedEntitlement.ok === true && haltedEntitlement.entitlement.effectivePlan === "free" &&
+      staleRecovery.success === false && staleRecovery.errorCode === "STALE_PAYMENT_ORDERING" &&
+      recoveredPayment.success === true && recoveredSub.status === "active" &&
+      recoveredUser.plan === "pro" && recoveredUser.subscriptionId === "sub_halt_recovery" &&
+      recoveredEntitlement.ok === true && recoveredEntitlement.entitlement.effectivePlan === "pro",
+      "29.7 Halt suspends paid entitlements without deleting paid linkage; stale payment is rejected and newer successful payment restores access"
+    );
   }
 
   // =========================================================================
