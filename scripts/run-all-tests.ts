@@ -279,6 +279,13 @@ export const TEST_SUITES: TestSuiteDefinition[] = [
     filePath: 'tests/test_phase3_step3_1_task_notifications.ts',
   },
   // ========================================================================
+  // Workstream 4: Organization Security & Billing Boundaries
+  // ========================================================================
+  {
+    name: 'Organization Security Routes, Billing Ownership & API-Key Boundaries (WS4)',
+    filePath: 'tests/test_ws4_org_security.ts',
+  },
+  // ========================================================================
   // Workstream 2: Meetings, Search, Audio & Integration Safeguards
   // ========================================================================
   {
