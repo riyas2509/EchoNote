@@ -25696,7 +25696,7 @@ export function createDowngradePlanHandler(options: {
   nowProvider?: () => number;
   logger?: (msg: string, meta?: any) => void;
 }) {
-  const { db, getRazorpayClient, nowProvider, logger = console.error } = options;
+  const { db, getRazorpayClient, logger = console.error } = options;
   return async (req: AuthenticatedRequest, res: express.Response) => {
     const userId = req.user?.uid;
     if (!userId) {
@@ -25708,43 +25708,58 @@ export function createDowngradePlanHandler(options: {
     }
 
     const targetPlanId = req.body?.targetPlanId;
-    if (!targetPlanId || typeof targetPlanId !== "string") {
+    if (typeof targetPlanId !== "string" || targetPlanId.trim().toLowerCase() !== "free") {
       return res.status(400).json({
         success: false,
-        error: "Missing targetPlanId",
-        code: "MISSING_TARGET_PLAN"
+        error: "Only downgrade to the Free plan is supported.",
+        code: "INVALID_DOWNGRADE_TARGET"
       });
     }
 
     try {
-      const result = await downgradeUserPlanToFree(db, getRazorpayClient, {
+      // Downgrades are scheduled at the end of the paid billing cycle.
+      // Never revoke paid entitlements or clear the subscription link here.
+      const result = await cancelUserSubscription(db, getRazorpayClient(), {
         userId,
-        targetPlanId,
-        nowProvider,
         logger
       });
 
       if (!result.success) {
         return res.status(result.statusCode).json({
           success: false,
-          error: result.message || "Failed to downgrade plan.",
-          code: result.errorCode || "DOWNGRADE_FAILED"
+          error: result.message || "Failed to schedule downgrade.",
+          code: result.errorCode || "DOWNGRADE_SCHEDULING_FAILED"
         });
       }
 
+      if (result.alreadyTerminal) {
+        return res.status(409).json({
+          success: false,
+          error: "The subscription is already in a terminal state and cannot be scheduled for cycle-end downgrade.",
+          code: "SUBSCRIPTION_ALREADY_TERMINAL",
+          subscriptionId: result.subscriptionId,
+          status: result.status
+        });
+      }
+
+      const userSnap = await db.collection("users").doc(userId).get();
+      const currentPlan = String(userSnap.data()?.plan || "free").toLowerCase();
+
       return res.status(200).json({
         success: true,
-        plan: result.plan,
-        previousPlan: result.previousPlan,
-        subscriptionId: result.subscriptionId ?? null,
-        alreadyDowngraded: Boolean(result.alreadyDowngraded),
-        message: result.message
+        plan: currentPlan,
+        pendingPlan: "free",
+        previousPlan: currentPlan,
+        subscriptionId: result.subscriptionId,
+        cancelAtCycleEnd: true,
+        alreadyRequested: Boolean(result.alreadyRequested),
+        message: result.message || "Your paid plan remains active until the current billing cycle ends. The Free plan will apply afterward."
       });
     } catch (err: any) {
       logger("🔥 DOWNGRADE PLAN ERROR:", err?.message || err);
       return res.status(500).json({
         success: false,
-        error: "Failed to downgrade plan",
+        error: "Failed to schedule downgrade",
         code: "INTERNAL_ERROR"
       });
     }
