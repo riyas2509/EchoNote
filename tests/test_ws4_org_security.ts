@@ -675,6 +675,10 @@ async function main() {
       assert.equal(memberResolve.status, 403);
       const adminResolve = await reqJson(baseUrl, 'POST', '/api/organizations/org_1/security-events/ev_1/resolve', 'tok_admin');
       assert.equal(adminResolve.status, 200);
+      assert.equal(adminResolve.json.status, 'resolved');
+      const missingResolve = await reqJson(baseUrl, 'POST', '/api/organizations/org_1/security-events/does_not_exist/resolve', 'tok_admin');
+      assert.equal(missingResolve.status, 404);
+      assert.equal(missingResolve.json.code, 'SECURITY_EVENT_NOT_FOUND');
     });
 
     await check('9. API-key auth: valid new key, invalid key, revoked key, role enforcement, org isolation, legacy key', async () => {
