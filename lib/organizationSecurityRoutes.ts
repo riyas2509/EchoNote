@@ -76,7 +76,7 @@ const ADMIN_ONLY_AUDIT_ACTIONS = new Set([
 
 // Client-originated audit events are deliberately allowlisted. Server-owned billing,
 // identity, API-key, and security events must be emitted by their authoritative handlers.
-const CLIENT_ALLOWED_AUDIT_ACTIONS = new Set([
+export const CLIENT_ALLOWED_AUDIT_ACTIONS = new Set([
   "Transcript Generated",
   "Project Created",
   "Decision Intelligence Generated",
