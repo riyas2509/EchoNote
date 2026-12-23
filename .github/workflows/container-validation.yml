@@ -32,8 +32,8 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Install Dependencies from Committed Bun Lockfile
-        run: bun install --no-save
+      - name: Install Dependencies from Committed npm Lockfile
+        run: npm ci
 
       - name: TypeScript Type Checking
         run: bunx tsc --noEmit
