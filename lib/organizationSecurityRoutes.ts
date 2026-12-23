@@ -74,6 +74,15 @@ const ADMIN_ONLY_AUDIT_ACTIONS = new Set([
   "OAuth Client Revoked"
 ]);
 
+// Client-originated audit events are deliberately allowlisted. Server-owned billing,
+// identity, API-key, and security events must be emitted by their authoritative handlers.
+const CLIENT_ALLOWED_AUDIT_ACTIONS = new Set([
+  "Transcript Generated",
+  "Project Created",
+  "Decision Intelligence Generated",
+  ...ADMIN_ONLY_AUDIT_ACTIONS
+]);
+
 const ALLOWED_API_KEY_ROLES = new Set(["Admin", "Contributor", "Viewer"]);
 
 export interface OrgSecurityRouteDeps {
@@ -1439,6 +1448,13 @@ export function registerOrganizationSecurityRoutes(
         return res.status(403).json({
           error: "Forbidden",
           message: "Privileged security and billing audit events cannot be submitted by clients."
+        });
+      }
+      if (!CLIENT_ALLOWED_AUDIT_ACTIONS.has(cleanAction)) {
+        return res.status(400).json({
+          error: "Bad Request",
+          code: "UNSUPPORTED_CLIENT_AUDIT_ACTION",
+          message: "This audit action is not permitted for client submission."
         });
       }
 
