@@ -180,6 +180,10 @@ export const TEST_SUITES: TestSuiteDefinition[] = [
     name: 'Transcription Quota Accounting & Locks (WS2/WS3)',
     filePath: 'tests/test_transcription_quota_service.ts',
   },
+  {
+    name: 'Personal Paid-to-Free Downgrade Cycle-End Preservation',
+    filePath: 'tests/test_personal_downgrade_cycle_end.ts',
+  },
   // ========================================================================
   // Workstream 4: WS3-to-UI Closure & API Consolidation
   // ========================================================================
