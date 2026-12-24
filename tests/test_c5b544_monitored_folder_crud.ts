@@ -569,6 +569,7 @@ describe('Phase 2, Step C.5B.5.4.4: Monitored Folder CRUD & Authorization Routes
     } as any;
 
     registerGoogleDriveOAuthRoutes({
+      assertPaidIntegration: async () => ({ allowed: true }),
       app,
       connectionService,
       credentialStore,
