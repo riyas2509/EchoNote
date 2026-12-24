@@ -455,6 +455,7 @@ async function run() {
   };
 
   registerGoogleDriveOAuthRoutes({
+      assertPaidIntegration: async () => ({ allowed: true }),
     app: apiApp,
     db: db as any,
     connectionService: null,
