@@ -118,9 +118,11 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
   audioHistory = [],
   onBusyStateChange
 }) => {
-  const isGuest = usageStats.plan === 'guest';
-  const isFree = usageStats.plan === 'free';
-  const isPro = usageStats.plan === 'pro';
+  const effectivePlan = String(usageStats.plan || userProfile?.plan || 'free').toLowerCase();
+  const isGuest = authStatus === AuthStatus.GUEST || effectivePlan === 'guest';
+  const isFree = effectivePlan === 'free';
+  const canUseMicrophoneRecording = ['pro', 'team', 'enterprise'].includes(effectivePlan);
+  const isPro = effectivePlan === 'pro';
 
   const checkPermission = (record: AudioToTextRecord, action: 'edit' | 'delete') => {
     if (userOrgRole === 'owner' || userOrgRole === 'org_admin') return true;
@@ -156,6 +158,13 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
   const [recordedQueue, setRecordedQueue] = useState<AudioToTextRecord[]>([]);
   const [liveQueue, setLiveQueue] = useState<AudioToTextRecord[]>([]);
   const [activeTab, setActiveTab] = useState<'recorded' | 'live'>('recorded');
+  useEffect(() => {
+    if (!canUseMicrophoneRecording) {
+      setActiveTab('recorded');
+      setSubWorkflow((current) => current === 'live' ? 'recorded' : current);
+    }
+  }, [canUseMicrophoneRecording]);
+
   const [expandedSummaryIds, setExpandedSummaryIds] = useState<Set<string>>(new Set());
   const [expandedStrategicAnalysisIds, setExpandedStrategicAnalysisIds] = useState<Set<string>>(new Set());
   const [expandedIntelligenceIds, setExpandedIntelligenceIds] = useState<Set<string>>(new Set());
@@ -591,6 +600,10 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
   const minutesUsage = getMinutesUsage(usageStats);
 
   const startRecording = async () => {
+    if (!canUseMicrophoneRecording) {
+      setUsageError('Local microphone recording is available on Pro, Team, and Enterprise plans. Free accounts can upload audio files manually.');
+      return;
+    }
     if (minutesUsage.isExceeded) {
       setShowUsageModal(true);
       return;
@@ -2212,12 +2225,14 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
             >
               Batch Queue Manager
             </button>
-            <button
-              onClick={() => authStatus === AuthStatus.GUEST ? setUsageError("Live transcription is not available in Guest Mode. Please create an account to unlock.") : setSubWorkflow('live')}
-              className="px-3.5 py-1.5 bg-white border border-slate-200 text-slate-700 hover:text-slate-900 hover:bg-slate-50 font-semibold rounded-lg transition-all cursor-pointer"
-            >
-              Live Recording Studio
-            </button>
+            {canUseMicrophoneRecording && (
+              <button
+                onClick={() => authStatus === AuthStatus.GUEST ? setUsageError("Live transcription is not available in Guest Mode. Please create an account to unlock.") : setSubWorkflow('live')}
+                className="px-3.5 py-1.5 bg-white border border-slate-200 text-slate-700 hover:text-slate-900 hover:bg-slate-50 font-semibold rounded-lg transition-all cursor-pointer"
+              >
+                Live Recording Studio
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -2383,7 +2398,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
           </button>
           <div className="flex bg-brand-divider/10 p-1 rounded-lg shadow-inner">
             <button onClick={() => setActiveTab('recorded')} className={`px-4 py-2 rounded-md text-[11px] font-medium uppercase tracking-widest transition-all ${activeTab === 'recorded' ? 'bg-white text-brand-primary shadow-sm' : 'text-slate-400'}`}>Recorded</button>
-            <button onClick={() => setActiveTab('live')} className={`px-4 py-2 rounded-md text-[11px] font-medium uppercase tracking-widest transition-all ${activeTab === 'live' ? 'bg-white text-brand-primary shadow-sm' : 'text-slate-400'}`}>Live</button>
+            {canUseMicrophoneRecording && (<button onClick={() => setActiveTab('live')} className={`px-4 py-2 rounded-md text-[11px] font-medium uppercase tracking-widest transition-all ${activeTab === 'live' ? 'bg-white text-brand-primary shadow-sm' : 'text-slate-400'}`}>Live</button>)}
           </div>
         </div>
         <div className="flex items-center gap-3">
