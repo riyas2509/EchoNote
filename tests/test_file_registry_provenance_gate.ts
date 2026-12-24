@@ -443,6 +443,7 @@ describe('Milestone 1 — File Registry Transcript Publication & Provenance Gate
     };
 
     registerGoogleDriveOAuthRoutes({
+      assertPaidIntegration: async () => ({ allowed: true }),
       app,
       connectionService: mockConnService,
       credentialStore: mockCredStore,
