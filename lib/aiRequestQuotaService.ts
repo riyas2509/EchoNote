@@ -333,7 +333,7 @@ export async function resolveAuthoritativeUserEntitlement(
   const effectivePlan = evalRes.effectivePlan;
   // Free accounts may upload audio manually. Automated provider ingestion is paid-only.
   // Unknown/guest raw plan labels do not inherit the Free manual-upload entitlement.
-  const manualTranscriptionAllowed = evalRes.rawPlan === 'free' || PAID_PLANS.has(effectivePlan);
+  const manualTranscriptionAllowed = effectivePlan === 'free' || PAID_PLANS.has(effectivePlan);
   const automatedIngestionAllowed = PAID_PLANS.has(effectivePlan);
   const thinkingLimit = PLAN_FEATURES[effectivePlan].thinkingLimit;
 
