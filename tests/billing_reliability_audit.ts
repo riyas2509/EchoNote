@@ -1456,11 +1456,11 @@ async function runTests() {
 
     assert(
       entBefore.ok === true && entBefore.entitlement.effectivePlan === "pro" && entBefore.entitlement.manualTranscriptionAllowed === true &&
-      entAfter.ok === true && entAfter.entitlement.effectivePlan === "free" && entAfter.entitlement.manualTranscriptionAllowed === false &&
-      manualAfterHalt.allowed === false && manualAfterHalt.code === "MANUAL_TRANSCRIPTION_NOT_ALLOWED" &&
+      entAfter.ok === true && entAfter.entitlement.effectivePlan === "free" && entAfter.entitlement.manualTranscriptionAllowed === true &&
+      manualAfterHalt.allowed === true &&
       userAfterHalt.plan === "pro" && userAfterHalt.subscriptionId === "sub_imm" &&
       subAfterHalt.status === "halted",
-      "Real quota authorization preserves paid access before paid-through boundary, expires at boundary, and suspends entitlements on halt without erasing paid-plan linkage"
+      "Real quota authorization preserves paid access before paid-through boundary and returns halted/expired users to Free manual-upload entitlement without erasing paid-plan linkage"
     );
   }
 
