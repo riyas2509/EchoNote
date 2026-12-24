@@ -54,6 +54,7 @@ interface IntegrationsViewProps {
   userProfile?: {
     email: string;
     uid: string;
+    plan?: string;
   } | null;
 }
 
@@ -70,6 +71,7 @@ interface IntegrationItem {
 }
 
 export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization, userProfile }) => {
+  const isPaidPlan = ['pro', 'team', 'enterprise'].includes(String(userProfile?.plan || 'free').toLowerCase());
   const [activeSubTab, setActiveSubTab] = useState<'all' | 'productivity' | 'collaboration' | 'video' | 'developer'>('all');
   const [integrationStates, setIntegrationStates] = useState<Record<string, { enabled: boolean; status: 'connected' | 'disconnected'; config: any }>>({});
   const [loading, setLoading] = useState(true);
@@ -170,6 +172,10 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
   }, [organization?.id, fetchGoogleDriveStatus]);
 
   const handleConnectGoogleDrive = async () => {
+    if (!isPaidPlan) {
+      toast.error('Google Drive automated ingestion requires a Pro, Team, or Enterprise plan. Free accounts can upload audio files manually.');
+      return;
+    }
     const targetOrgId = latestOrgIdRef.current;
     if (!targetOrgId) {
       toast.error('No organization selected.');
@@ -499,6 +505,10 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
   };
 
   const handleToggleIntegration = async (id: string, currentEnabled: boolean) => {
+    if (id === 'zoom' && !isPaidPlan) {
+      toast.error('Zoom automated recording imports require a Pro, Team, or Enterprise plan.');
+      return;
+    }
     try {
       if (id === 'google-drive') {
         return; // Google Drive uses dedicated OAuth authorization flow
@@ -569,6 +579,10 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
   };
 
   const handleOpenConfig = (id: string) => {
+    if (id === 'zoom' && !isPaidPlan) {
+      toast.error('Zoom automated recording imports require a Pro, Team, or Enterprise plan.');
+      return;
+    }
     if (id === 'google-drive') {
       return; // Google Drive uses direct OAuth flow, not drawer configuration
     }
@@ -1238,7 +1252,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
                         </span>
                         <button
                           type="button"
-                          disabled={connectLoading}
+                          disabled={connectLoading || !isPaidPlan}
                           onClick={handleConnectGoogleDrive}
                           className="text-[9px] font-bold uppercase tracking-wider text-emerald-700 hover:text-emerald-800 hover:underline flex items-center gap-1 disabled:opacity-50"
                           title="Connect another Google Drive account"
@@ -1294,7 +1308,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
                       </p>
                       <button
                         type="button"
-                        disabled={connectLoading}
+                        disabled={connectLoading || !isPaidPlan}
                         onClick={handleConnectGoogleDrive}
                         className="w-full py-2 px-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl text-[10px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all shadow-sm"
                       >
@@ -1306,7 +1320,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
                         ) : (
                           <>
                             <HardDrive size={12} />
-                            Connect Google Drive
+                            {isPaidPlan ? 'Connect Google Drive' : 'Upgrade to Connect'}
                           </>
                         )}
                       </button>
@@ -1396,6 +1410,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
                     ) : (
                       <button
                         type="button"
+                        disabled={item.id === 'zoom' && !isPaidPlan}
                         onClick={() => handleToggleIntegration(item.id, isEnabled)}
                         className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
                           isEnabled ? 'bg-indigo-600' : 'bg-slate-200'
@@ -1424,6 +1439,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
               <div className="flex items-center gap-2 pt-4 border-t border-slate-100 mt-4">
                 <button
                   type="button"
+                  disabled={item.id === 'zoom' && !isPaidPlan}
                   onClick={() => handleOpenConfig(item.id)}
                   className="flex-1 py-1.5 px-3 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg text-[10px] font-bold text-slate-700 uppercase tracking-wider flex items-center justify-center gap-1 transition-all"
                 >
