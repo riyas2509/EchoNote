@@ -92,6 +92,10 @@ export interface RegisterGoogleDriveOAuthRoutesDeps {
   persistence?: MonitoredSourceOutboxPersistenceAdapter | null;
   syncRunner?: GoogleDriveSyncWorkerRunner | MonitoredSourceSyncWorkerRunner | null;
   getSyncRunner?: () => GoogleDriveSyncWorkerRunner | MonitoredSourceSyncWorkerRunner | null;
+  assertPaidIntegration?: (userId: string) => Promise<
+    | { allowed: true }
+    | { allowed: false; status: number; code: string; message: string }
+  >;
 }
 
 export async function revalidateOrgMembership(params: {
@@ -178,6 +182,7 @@ export function registerGoogleDriveOAuthRoutes(
     persistence: persistenceDep,
     syncRunner: syncRunnerDep,
     getSyncRunner,
+    assertPaidIntegration,
   } = deps;
 
   const checkOrgFn = checkOrgAccessDep || checkOrgAccess;
@@ -197,7 +202,9 @@ export function registerGoogleDriveOAuthRoutes(
       });
     }
     try {
-      const entitlement = await assertAutomatedIngestionAllowed(db, userId);
+      const entitlement = assertPaidIntegration
+        ? await assertPaidIntegration(userId)
+        : await assertAutomatedIngestionAllowed(db, userId);
       if (!entitlement.allowed) {
         return res.status(entitlement.status).json({
           error: entitlement.code,
@@ -1159,6 +1166,7 @@ export function registerGoogleDriveOAuthRoutes(
   app.get(
     '/api/integrations/google-drive/folders',
     requireAuth,
+    requirePaidIntegration,
     async (req: AuthenticatedRequest, res: Response) => {
       if (!persistence) {
         return res.status(503).json({
