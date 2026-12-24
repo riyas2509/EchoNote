@@ -93,6 +93,7 @@ import { registerQuotaReaperRoutes } from "./lib/quotaReaperRoutes.js";
 import { registerGuestTranscriptionRoutes } from "./lib/guestTranscriptionRoutes.js";
 import {
   assertManualTranscriptionAllowed,
+  assertAutomatedIngestionAllowed,
   createExecuteMeteredAiEndpoint,
   getAiRequestQuotaService,
   resolveAuthoritativeUserEntitlement,
@@ -1437,6 +1438,15 @@ async function startServer() {
    */
   app.post("/api/auth/sso/validate-entra", requireAuth, async (req: AuthenticatedRequest, res) => {
     const callerUid = req.user!.uid;
+
+    const integrationEntitlement = await assertAutomatedIngestionAllowed(db, callerUid);
+    if (!integrationEntitlement.allowed) {
+      return res.status(integrationEntitlement.status).json({
+        error: integrationEntitlement.code,
+        code: integrationEntitlement.code,
+        message: integrationEntitlement.message,
+      });
+    }
     const callerEmail = (req.user!.email || "").toLowerCase().trim();
     const tokenSignInProvider = req.user!.firebase?.sign_in_provider || "microsoft.com";
     const {
