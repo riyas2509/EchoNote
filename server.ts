@@ -8015,6 +8015,33 @@ If you did not expect this invitation, you can safely ignore this email.
         return res.status(422).json({ error: processResult.message, eventId: processResult.eventId, code: processResult.errorCode });
       }
 
+      // Zoom recording ingestion is paid-only. Resolve the mapped host from the
+      // authoritative meeting session created by processZoomWebhookEvent; never trust webhook claims.
+      if (meetingData.event === "recording.completed" && meetingData.recordingFiles && meetingData.recordingFiles.length > 0) {
+        const sessionSnap = processResult.sessionId
+          ? await db.collection("meetingSessions").doc(processResult.sessionId).get()
+          : null;
+        const sessionOwnerId = sessionSnap?.exists
+          ? String(sessionSnap.data()?.userId || "")
+          : "";
+        if (!sessionOwnerId || sessionOwnerId.startsWith("zoom-unmapped-host:")) {
+          return res.status(200).json({
+            status: "pending_association",
+            eventId: processResult.eventId,
+            message: "Zoom host could not be authoritatively mapped to a user; automated import was not started."
+          });
+        }
+        const integrationEntitlement = await assertAutomatedIngestionAllowed(db, sessionOwnerId);
+        if (!integrationEntitlement.allowed) {
+          return res.status(200).json({
+            status: "paid_plan_required",
+            eventId: processResult.eventId,
+            code: integrationEntitlement.code,
+            message: integrationEntitlement.message
+          });
+        }
+      }
+
       // Enqueue durable import job in Firestore before acknowledging webhook
       let enqueuedJobId: string | undefined;
       if (meetingData.event === "recording.completed" && meetingData.recordingFiles && meetingData.recordingFiles.length > 0) {
