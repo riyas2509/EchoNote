@@ -118,7 +118,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
   audioHistory = [],
   onBusyStateChange
 }) => {
-  const effectivePlan = String(usageStats.plan || userProfile?.plan || 'free').toLowerCase();
+  const effectivePlan = String(userProfile?.plan || usageStats.plan || 'free').trim().toLowerCase();
   const isGuest = authStatus === AuthStatus.GUEST || effectivePlan === 'guest';
   const isFree = effectivePlan === 'free';
   const canUseMicrophoneRecording = ['pro', 'team', 'enterprise'].includes(effectivePlan);
@@ -600,8 +600,11 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
   const minutesUsage = getMinutesUsage(usageStats);
 
   const startRecording = async () => {
+    // Defense in depth: Free accounts must never reach getUserMedia().
+    // Manual file uploads remain available through the recorded workflow.
     if (!canUseMicrophoneRecording) {
-      setUsageError('Local microphone recording is available on Pro, Team, and Enterprise plans. Free accounts can upload audio files manually.');
+      setSubWorkflow('recorded');
+      setActiveTab('recorded');
       return;
     }
     if (minutesUsage.isExceeded) {
@@ -2420,7 +2423,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
             />
           )}
 
-          {activeTab === 'live' && (
+          {canUseMicrophoneRecording && activeTab === 'live' && (
             <div className="flex items-center bg-brand-divider/10 p-1 rounded-lg mr-2">
               <button
                 onClick={() => authStatus !== AuthStatus.GUEST && setLiveLanguage('original')}
@@ -2439,7 +2442,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
             </div>
           )}
 
-          {activeTab === 'live' && (currentQueue.length > 0 || isRecording) && (
+          {canUseMicrophoneRecording && activeTab === 'live' && (currentQueue.length > 0 || isRecording) && (
             <button
               onClick={isRecording ? stopRecording : startRecording}
               className={`text-[11px] font-medium uppercase tracking-widest px-6 py-3 rounded-lg transition-all active:scale-95 flex items-center gap-2 shadow-lg ${isRecording ? 'bg-red-600 text-white animate-pulse' : 'bg-brand-primary text-white hover:bg-brand-secondary shadow-brand-primary/20'}`}
@@ -2467,7 +2470,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
         </div>
       </div>
 
-      {subWorkflow === 'live' && !isFinalizingLive && currentQueue.length === 0 && (
+      {canUseMicrophoneRecording && subWorkflow === 'live' && !isFinalizingLive && currentQueue.length === 0 && (
         <div className="bg-white p-16 rounded-2xl border border-brand-divider/20 text-center space-y-12 animate-in zoom-in-95 duration-500 shadow-xl relative overflow-hidden">
           {/* Hardware Surround Effect */}
           <div className="absolute inset-0 border-[16px] border-brand-background pointer-events-none opacity-50"></div>
