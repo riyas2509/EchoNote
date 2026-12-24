@@ -2,7 +2,7 @@
  * lib/aiRequestQuotaService.ts
  *
  * Server-authoritative AI Request Quota (`thinkingLimit` / `aiRequestLimit`) and
- * Manual Transcription Entitlement enforcement (`Free` = auto-only, `Paid` = auto + manual).
+ * Manual audio entitlement enforcement (`Free` = manual uploads only, `Paid` = manual uploads + automated integrations).
  *
  * Security & Accounting Invariants:
  * 1. Never trusts client-supplied plan names, usage totals, limits, or entitlement flags.
@@ -81,6 +81,7 @@ export interface AuthoritativeEntitlement {
   rawPlan: string;
   effectivePlan: SubscriptionTier;
   manualTranscriptionAllowed: boolean;
+  automatedIngestionAllowed: boolean;
   thinkingLimit: number | 'unlimited';
   subscriptionStatus?: string;
   downgradedDueToSubscription?: boolean;
@@ -330,7 +331,10 @@ export async function resolveAuthoritativeUserEntitlement(
   }
 
   const effectivePlan = evalRes.effectivePlan;
-  const manualTranscriptionAllowed = PAID_PLANS.has(effectivePlan);
+  // Free accounts may upload audio manually. Automated provider ingestion is paid-only.
+  // Unknown/guest raw plan labels do not inherit the Free manual-upload entitlement.
+  const manualTranscriptionAllowed = evalRes.rawPlan === 'free' || PAID_PLANS.has(effectivePlan);
+  const automatedIngestionAllowed = PAID_PLANS.has(effectivePlan);
   const thinkingLimit = PLAN_FEATURES[effectivePlan].thinkingLimit;
 
   return {
@@ -340,10 +344,42 @@ export async function resolveAuthoritativeUserEntitlement(
       rawPlan: evalRes.rawPlan,
       effectivePlan,
       manualTranscriptionAllowed,
+      automatedIngestionAllowed,
       thinkingLimit,
       subscriptionStatus: evalRes.subscriptionStatus,
       downgradedDueToSubscription: evalRes.downgradedDueToSubscription,
     },
+  };
+}
+
+
+export async function assertAutomatedIngestionAllowed(
+  db: any,
+  userId: string
+): Promise<ManualEntitlementCheckResult> {
+  const entRes = await resolveAuthoritativeUserEntitlement(db, userId);
+  if (entRes.ok === false) {
+    const failure = entRes as Extract<typeof entRes, { ok: false }>;
+    return {
+      allowed: false,
+      status: failure.status,
+      code: failure.code,
+      message: failure.message,
+    };
+  }
+
+  if (!entRes.entitlement.automatedIngestionAllowed) {
+    return {
+      allowed: false,
+      status: 403,
+      code: 'PAID_INTEGRATION_REQUIRED',
+      message: 'Google Drive and Zoom automated ingestion require an active paid plan (Pro, Team, or Enterprise). Free plan supports manual audio-file uploads.',
+    };
+  }
+
+  return {
+    allowed: true,
+    entitlement: entRes.entitlement,
   };
 }
 
@@ -368,7 +404,7 @@ export async function assertManualTranscriptionAllowed(
       status: 403,
       code: 'MANUAL_TRANSCRIPTION_NOT_ALLOWED',
       message:
-        'Manual transcription requires a paid plan (Pro, Team, or Enterprise). Free plan supports automated Drive and Zoom transcription only.',
+        'Manual audio uploads are available on the Free, Pro, Team, and Enterprise plans. Guest sessions do not include persistent manual uploads.',
     };
   }
 
