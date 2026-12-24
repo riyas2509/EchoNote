@@ -737,6 +737,7 @@ describe('Milestone 2C.4.5a: Remote Folder Browsing HTTP Routes', () => {
     };
 
     registerGoogleDriveOAuthRoutes({
+      assertPaidIntegration: async () => ({ allowed: true }),
       app,
       connectionService: {} as any,
       credentialStore: mockCredentialStore,
