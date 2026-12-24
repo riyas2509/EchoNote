@@ -47,6 +47,7 @@ import {
   getMonitoredSourceSpeakerAnalytics,
 } from './folderIntelligenceService.js';
 import { getIntegrationKeyring } from './integrationSecurity.js';
+import { assertAutomatedIngestionAllowed } from './aiRequestQuotaService.js';
 import type {
   GoogleDriveOAuthStatePayload,
   MonitoredSourceDiscoveryRecord,
@@ -184,13 +185,43 @@ export function registerGoogleDriveOAuthRoutes(
     persistenceDep || (db ? createFirestoreMonitoredSourcePersistenceAdapter(db) : null);
   const resolveActiveSyncRunner = () => syncRunnerDep || getSyncRunner?.() || null;
 
+  // Provider-backed ingestion is a paid-plan capability. Resolve entitlement from the
+  // authoritative user + subscription documents on every request; never trust client plan data.
+  const requirePaidIntegration: express.RequestHandler = async (req, res, next) => {
+    const userId = (req as AuthenticatedRequest).user?.uid;
+    if (!userId) {
+      return res.status(401).json({
+        error: 'UNAUTHENTICATED',
+        code: 'UNAUTHENTICATED',
+        message: 'Authentication required.',
+      });
+    }
+    try {
+      const entitlement = await assertAutomatedIngestionAllowed(db, userId);
+      if (!entitlement.allowed) {
+        return res.status(entitlement.status).json({
+          error: entitlement.code,
+          code: entitlement.code,
+          message: entitlement.message,
+        });
+      }
+      return next();
+    } catch {
+      return res.status(503).json({
+        error: 'ENTITLEMENT_VERIFICATION_FAILED',
+        code: 'ENTITLEMENT_VERIFICATION_FAILED',
+        message: 'Unable to verify paid integration entitlement.',
+      });
+    }
+  };
+
   /**
    * GET /api/integrations/google-drive/auth-url
    * Generates a signed, single-use OAuth authorization URL with bound user and tenant.
    */
   app.get(
     '/api/integrations/google-drive/auth-url',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     async (req: AuthenticatedRequest, res: Response) => {
       if (!connectionService) {
         return res.status(503).json({
@@ -261,7 +292,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.get(
     '/api/integrations/google-drive/callback',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     async (req: AuthenticatedRequest, res: Response) => {
       if (!connectionService) {
         return res.status(503).json({
@@ -428,7 +459,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.get(
     '/api/integrations/google-drive/credentials/:credentialId',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     async (req: AuthenticatedRequest, res: Response) => {
       if (!credentialStore) {
         return res.status(503).json({
@@ -629,7 +660,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.post(
     '/api/integrations/google-drive/credentials/:credentialId/refresh',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     async (req: AuthenticatedRequest, res: Response) => {
       if (!tokenProvider || !credentialStore) {
         return res.status(503).json({
@@ -735,7 +766,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.post(
     '/api/integrations/google-drive/folders',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     async (req: AuthenticatedRequest, res: Response) => {
       if (!persistence || !credentialStore) {
         return res.status(503).json({
@@ -1222,7 +1253,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.get(
     '/api/integrations/google-drive/folders/:id',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     async (req: AuthenticatedRequest, res: Response) => {
       if (!persistence) {
         return res.status(503).json({
@@ -2416,7 +2447,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.get(
     '/api/monitored-sources/:id/files',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     handleMonitoredSourceFiles
   );
 
@@ -2426,7 +2457,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.get(
     '/api/integrations/google-drive/folders/:id/files',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     handleMonitoredSourceFiles
   );
 
@@ -2436,7 +2467,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.get(
     '/api/monitored-sources/:id/analytics',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     handleMonitoredSourceAnalytics
   );
 
@@ -2446,7 +2477,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.get(
     '/api/integrations/google-drive/folders/:id/analytics',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     handleMonitoredSourceAnalytics
   );
 
@@ -2456,7 +2487,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.get(
     '/api/monitored-sources/:id/keywords',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     handleMonitoredSourceKeywords
   );
 
@@ -2466,7 +2497,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.get(
     '/api/integrations/google-drive/folders/:id/keywords',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     handleMonitoredSourceKeywords
   );
 
@@ -2476,7 +2507,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.get(
     '/api/monitored-sources/:id/speakers',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     handleMonitoredSourceSpeakers
   );
 
@@ -2486,7 +2517,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.get(
     '/api/integrations/google-drive/folders/:id/speakers',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     handleMonitoredSourceSpeakers
   );
 
@@ -2698,7 +2729,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.post(
     '/api/integrations/google-drive/folders/:id/resume',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     async (req: AuthenticatedRequest, res: Response) => {
       if (!persistence || !credentialStore) {
         return res.status(503).json({
@@ -3336,7 +3367,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.get(
     '/api/integrations/google-drive/remote/folders',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const authResult = await authorizeRemoteBrowseRequest(req, res);
@@ -3421,7 +3452,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.get(
     '/api/integrations/google-drive/remote/drives',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const authResult = await authorizeRemoteBrowseRequest(req, res);
@@ -3455,7 +3486,7 @@ export function registerGoogleDriveOAuthRoutes(
    */
   app.get(
     '/api/integrations/google-drive/remote/folders/:folderId',
-    requireAuth,
+    requireAuth,\n    requirePaidIntegration,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const authResult = await authorizeRemoteBrowseRequest(req, res);
@@ -3496,7 +3527,7 @@ export function registerGoogleDriveOAuthRoutes(
   if (process.env.LOCAL_EMULATOR_MODE === 'true' && process.env.NODE_ENV !== 'production') {
     app.post(
       '/api/integrations/google-drive/folders/:id/sync',
-      requireAuth,
+      requireAuth,\n    requirePaidIntegration,
       async (req: AuthenticatedRequest, res: Response) => {
         const activeSyncRunner = resolveActiveSyncRunner();
         if (!persistence || !activeSyncRunner) {
