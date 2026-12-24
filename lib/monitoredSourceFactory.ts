@@ -774,10 +774,20 @@ export function createProductionMonitoredSourceBridge(
     maxUploadBytes: options?.maxUploadBytes,
     allowedMimeTypes: options?.allowedMimeTypes,
     nowProvider: options?.nowProvider,
+    assertSourceEntitlement: async (userId) => {
+      const entitlement = await assertAutomatedIngestionAllowed(db, userId);
+      if (!entitlement.allowed) {
+        const error: any = new Error(entitlement.message);
+        error.code = entitlement.code;
+        error.statusCode = entitlement.status;
+        throw error;
+      }
+    },
   });
 }
 
 import { MonitoredSourceRegistry } from './monitoredSourceConsumer.js';
+import { assertAutomatedIngestionAllowed } from './aiRequestQuotaService.js';
 
 // ============================================================================
 // Runtime Activation & Retention Container
