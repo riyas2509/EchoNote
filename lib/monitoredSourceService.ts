@@ -245,6 +245,7 @@ export interface MonitoredSourceIngestionBridgeDeps {
   allowedMimeTypes?: Set<string>;
   nowProvider?: () => number;
   leaseDurationMs?: number;
+  assertSourceEntitlement?: (userId: string) => Promise<void>;
 }
 
 export interface ImportDiscoveredAudioParams {
@@ -825,6 +826,7 @@ export function createMonitoredSourceIngestionBridge(
     allowedMimeTypes = DEFAULT_ALLOWED_AUDIO_MIME_TYPES,
     nowProvider = () => Date.now(),
     leaseDurationMs = 5 * 60 * 1000,
+    assertSourceEntitlement,
   } = deps;
 
   const inFlightAttempts = new Map<string, Promise<ImportDiscoveredAudioResult>>();
@@ -834,6 +836,12 @@ export function createMonitoredSourceIngestionBridge(
       params: ImportDiscoveredAudioParams
     ): Promise<ImportDiscoveredAudioResult> {
       const { actor, source, payload, projectId, workerId } = params;
+
+      // Re-check the source owner's current subscription at ingestion time. Existing
+      // monitored sources must not continue importing after the owner downgrades to Free.
+      if (assertSourceEntitlement) {
+        await assertSourceEntitlement(source.userId);
+      }
       // Generate an authoritative invocation-unique worker identity if none supplied
       const effectiveWorkerId =
         typeof workerId === 'string' && workerId.trim()
