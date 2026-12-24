@@ -24,6 +24,7 @@ import {
 import { computeZoomProvenanceManifestId } from "./zoomWebhookSecurity.ts";
 import { importZoomRecording as defaultImportZoomRecording } from "./zoomRecordingImportService.ts";
 import { getAdminBucket } from "./firebaseAdmin.ts";
+import { assertAutomatedIngestionAllowed } from "./aiRequestQuotaService.ts";
 
 export interface ZoomImportHandlerDeps {
   db: admin.firestore.Firestore | any;
@@ -53,6 +54,16 @@ export function createZoomImportHandler(
     if (!callerUid) {
       return res.status(401).json({ error: "Unauthorized", message: "Authentication required" });
     }
+
+    const integrationEntitlement = await assertAutomatedIngestionAllowed(deps.db, callerUid);
+    if (!integrationEntitlement.allowed) {
+      return res.status(integrationEntitlement.status).json({
+        error: integrationEntitlement.code,
+        code: integrationEntitlement.code,
+        message: integrationEntitlement.message,
+      });
+    }
+
 
     if (!externalMeetingId || typeof externalMeetingId !== "string" || !externalMeetingId.trim()) {
       return res.status(400).json({ error: "Missing or invalid externalMeetingId" });
