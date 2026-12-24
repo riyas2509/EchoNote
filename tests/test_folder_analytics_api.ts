@@ -208,6 +208,7 @@ describe('Folder Intelligence — HTTP APIs Integration', () => {
     });
 
     registerGoogleDriveOAuthRoutes({
+      assertPaidIntegration: async () => ({ allowed: true }),
       app,
       connectionService,
       credentialStore,
