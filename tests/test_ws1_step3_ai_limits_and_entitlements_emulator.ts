@@ -19,6 +19,7 @@ import {
   AiQuotaIntegrityError,
   AiRequestQuotaService,
   assertManualTranscriptionAllowed,
+  assertAutomatedIngestionAllowed,
   buildScopedAiReservationId,
   createExecuteMeteredAiEndpoint,
   resolveAuthoritativeUserEntitlement,
@@ -556,9 +557,13 @@ async function main() {
     // =========================================================================
     console.log('\n--- 4. Subscription Entitlement Resolution ---');
     assert((await assertManualTranscriptionAllowed(db, proUid)).allowed === true, 'Valid active Pro subscription allowed');
-    assert((await assertManualTranscriptionAllowed(db, freeUid)).allowed === false, 'Free plan denied manual transcription');
-    assert((await assertManualTranscriptionAllowed(db, expiredUid)).allowed === false, 'Expired subscription denied manual transcription');
-    assert((await assertManualTranscriptionAllowed(db, cancelledPaidThruUid)).allowed === false, 'Cancelled subscription (even future periodEnd) downgraded to free per webhook policy');
+    assert((await assertManualTranscriptionAllowed(db, freeUid)).allowed === true, 'Free plan may upload audio manually');
+    assert((await assertManualTranscriptionAllowed(db, expiredUid)).allowed === true, 'Expired paid subscription resolves to Free and retains manual uploads');
+    assert((await assertManualTranscriptionAllowed(db, cancelledPaidThruUid)).allowed === true, 'Cancelled subscription resolves to Free and retains manual uploads');
+    assert((await assertAutomatedIngestionAllowed(db, freeUid)).allowed === false, 'Free plan cannot use automated Drive/Zoom ingestion');
+    assert((await assertAutomatedIngestionAllowed(db, proUid)).allowed === true, 'Valid active Pro subscription may use automated integrations');
+    assert((await assertAutomatedIngestionAllowed(db, expiredUid)).allowed === false, 'Expired paid subscription cannot use automated integrations');
+    assert((await assertAutomatedIngestionAllowed(db, cancelledPaidThruUid)).allowed === false, 'Cancelled paid subscription cannot use automated integrations');
 
     const noSubRes = await resolveAuthoritativeUserEntitlement(db, noSubIdUid);
     assert(!noSubRes.ok && (noSubRes as any).code === 'SUBSCRIPTION_ENTITLEMENT_INVALID', 'Paid plan missing subscriptionId fails closed');
@@ -805,13 +810,13 @@ async function main() {
       }
       assert(aiGenCalls === callsBeforeAtLimit, 'Gemini provider was NOT invoked on any at-limit AI endpoint');
 
-      // Durable upload /initiate and /finalize reject Free user
+      // Free manual upload reaches the durable upload handler; its entitlement gate must not reject it.
       const initFree = await fetch(`${base}/api/uploads/resumable/initiate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-test-uid': freeUid },
         body: JSON.stringify({ fileName: 'manual.mp3', mimeType: 'audio/mpeg', sizeBytes: 1024 }),
       });
-      assert(initFree.status === 403, 'Durable upload /initiate rejects Free user with 403');
+      assert(initFree.status !== 403, 'Durable upload /initiate does not reject Free user for plan entitlement');
 
       // Sequential & concurrent idempotency keys via production executeMeteredAiEndpoint:
       // settled key must NEVER invoke Gemini again!
