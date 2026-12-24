@@ -78,6 +78,7 @@ async function testB1LazySyncRunner() {
       failDispatchRetryable: async () => {},
     };
     registerGoogleDriveOAuthRoutes({
+      assertPaidIntegration: async () => ({ allowed: true }),
       app,
       persistence: stubPersistence,
       requireAuth: (req: any, _res, next) => {
