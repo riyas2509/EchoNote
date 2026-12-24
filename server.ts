@@ -21917,7 +21917,7 @@ If you did not expect this invitation, you can safely ignore this email.
     const email = userCtx.email;
     const plan = userCtx.plan;
 
-    // Enforce server-authoritative manual transcription entitlement (Free = auto-only, Paid = auto + manual)
+    // Enforce server-authoritative manual audio upload entitlement (Free and paid plans allowed; guest sessions excluded)
     const manualEntCheck = await assertManualTranscriptionAllowed(db, userId);
     if (!manualEntCheck.allowed) {
       const failure = manualEntCheck as Extract<typeof manualEntCheck, { allowed: false }>;
