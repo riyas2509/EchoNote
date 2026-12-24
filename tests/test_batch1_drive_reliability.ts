@@ -287,6 +287,7 @@ describe('Batch 1 · Defect #3: Remote Folder Validation on Registration & React
     const app = express();
     app.use(express.json());
     registerGoogleDriveOAuthRoutes({
+      assertPaidIntegration: async () => ({ allowed: true }),
       app: app as any,
       db: db as any,
       requireAuth: ((req: any, res: any, next: any) => {
@@ -382,6 +383,7 @@ describe('Batch 1 · Defect #3: Remote Folder Validation on Registration & React
     const appNoClient = express();
     appNoClient.use(express.json());
     registerGoogleDriveOAuthRoutes({
+      assertPaidIntegration: async () => ({ allowed: true }),
       app: appNoClient as any,
       db: db as any,
       requireAuth: ((req: any, res: any, next: any) => {
