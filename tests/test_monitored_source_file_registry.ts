@@ -389,6 +389,7 @@ describe('Milestone 1B: Monitored Source File Registry API', () => {
     app.use(express.json());
 
     registerGoogleDriveOAuthRoutes({
+      assertPaidIntegration: async () => ({ allowed: true }),
       app,
       connectionService,
       credentialStore,
