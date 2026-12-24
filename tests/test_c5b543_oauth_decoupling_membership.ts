@@ -434,6 +434,7 @@ describe('Phase 2, Step C.5B.5.4.3: OAuth Route Activation Decoupling & Active-M
 
     // Register routes with canonical dependencies
     registerGoogleDriveOAuthRoutes({
+      assertPaidIntegration: async () => ({ allowed: true }),
       app,
       connectionService,
       credentialStore,
@@ -474,6 +475,7 @@ describe('Phase 2, Step C.5B.5.4.3: OAuth Route Activation Decoupling & Active-M
 
       // 1. Google Drive OAuth routes registered independently
       registerGoogleDriveOAuthRoutes({
+      assertPaidIntegration: async () => ({ allowed: true }),
         app: testApp,
         connectionService,
         credentialStore,
@@ -523,6 +525,7 @@ describe('Phase 2, Step C.5B.5.4.3: OAuth Route Activation Decoupling & Active-M
 
       // Decoupled registration: OAuth routes MUST still be registered
       registerGoogleDriveOAuthRoutes({
+      assertPaidIntegration: async () => ({ allowed: true }),
         app: testApp,
         connectionService,
         credentialStore,
@@ -1721,7 +1724,8 @@ describe('Phase 2, Step C.5B.5.4.3: OAuth Route Activation Decoupling & Active-M
     const serverContent = fs.readFileSync(serverPath, 'utf8');
 
     it('server.ts calls registerGoogleDriveOAuthRoutes independently of monitoredSourceActivation.enabled', () => {
-      const oauthCallIndex = serverContent.indexOf('registerGoogleDriveOAuthRoutes({');
+      const oauthCallIndex = serverContent.indexOf('registerGoogleDriveOAuthRoutes({
+      assertPaidIntegration: async () => ({ allowed: true }),');
       assert.ok(oauthCallIndex !== -1, 'registerGoogleDriveOAuthRoutes must be called in server.ts');
 
       const monitoredActivationIfIndex = serverContent.indexOf('if (monitoredSourceActivation.enabled) {');
