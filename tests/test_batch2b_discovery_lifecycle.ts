@@ -665,6 +665,7 @@ describe('Batch 2B: Google Drive Discovery Lifecycle & Recovery', () => {
     const app = express();
     app.use(express.json());
     registerGoogleDriveOAuthRoutes({
+      assertPaidIntegration: async () => ({ allowed: true }),
       app,
       connectionService: {
         getCredentialStatus: async () => null,
