@@ -266,6 +266,7 @@ describe('Local-Only Direct Google Drive Synchronization', () => {
     };
 
     registerGoogleDriveOAuthRoutes({
+      assertPaidIntegration: async () => ({ allowed: true }),
       app,
       connectionService: {} as any,
       credentialStore: {} as any,
@@ -513,6 +514,7 @@ describe('Local-Only Direct Google Drive Synchronization', () => {
     process.env.NODE_ENV = 'production';
 
     registerGoogleDriveOAuthRoutes({
+      assertPaidIntegration: async () => ({ allowed: true }),
       app: prodApp,
       connectionService: {} as any,
       credentialStore: {} as any,
