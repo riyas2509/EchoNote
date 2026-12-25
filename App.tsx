@@ -35,6 +35,7 @@ import JoinPage from './pages/JoinPage';
 import OrgInviteAcceptPage from './pages/OrgInviteAcceptPage';
 import { GoogleDriveCallbackView } from './components/GoogleDriveCallbackView';
 import { GoogleDriveIntelligenceDashboard } from './components/GoogleDriveIntelligenceDashboard';
+import { KeywordIntelligenceDashboard } from './components/KeywordIntelligenceDashboard';
 import PricingPage from './pages/PricingPage';
 import EchoNoteAssistant from './components/EchoNoteAssistant';
 import Home from './pages/Home';
@@ -2354,7 +2355,7 @@ const App: React.FC = () => {
         </div>
       );
     }
-    if ((currentTab === AppWorkflow.HISTORY || currentTab === AppWorkflow.DECISION_HISTORY || currentTab === AppWorkflow.DECISION_INTELLIGENCE || currentTab === AppWorkflow.COLLABORATION_DASHBOARD || currentTab === AppWorkflow.ORGANIZATION_DASHBOARD || currentTab === AppWorkflow.GOOGLE_DRIVE_INTELLIGENCE) && authStatus === AuthStatus.GUEST) {
+    if ((currentTab === AppWorkflow.HISTORY || currentTab === AppWorkflow.DECISION_HISTORY || currentTab === AppWorkflow.DECISION_INTELLIGENCE || currentTab === AppWorkflow.COLLABORATION_DASHBOARD || currentTab === AppWorkflow.ORGANIZATION_DASHBOARD || currentTab === AppWorkflow.GOOGLE_DRIVE_INTELLIGENCE || currentTab === AppWorkflow.KEYWORD_INTELLIGENCE) && authStatus === AuthStatus.GUEST) {
       return (
         <div className="flex flex-col items-center justify-center h-full text-center space-y-8 animate-in fade-in duration-700">
           <div className="w-24 h-24 bg-brand-background rounded-lg flex items-center justify-center text-brand-primary text-4xl shadow-inner border border-brand-divider/20">
@@ -2643,6 +2644,17 @@ const App: React.FC = () => {
             userProfile={userProfile}
             addNotification={addNotification}
             userOrgRole={userOrgRole}
+          />
+        );
+      case AppWorkflow.KEYWORD_INTELLIGENCE:
+        return (
+          <KeywordIntelligenceDashboard
+            onNavigateToTranscript={(recordingId) => {
+              setSelectedRecordId(recordingId);
+              setSelectedRecordType('audio');
+              setSearchQuery('');
+              handleNavigateTab(AppWorkflow.HISTORY, null, null, { recordId: recordingId });
+            }}
           />
         );
       case AppWorkflow.GOOGLE_DRIVE_INTELLIGENCE:
