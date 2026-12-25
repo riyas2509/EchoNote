@@ -8,6 +8,7 @@ type IntelligenceRecording = {
   fileName: string;
   date: string | null;
   sourceType: string | null;
+  provider: string | null;
   duration: number | null;
   projectId: string | null;
   keywordIntelligence: MeetingKeywordIntelligence;
@@ -171,7 +172,7 @@ export const KeywordIntelligenceDashboard: React.FC<KeywordIntelligenceDashboard
   const totalOccurrences = recordings.reduce((sum, recording) =>
     sum + (recording.keywordIntelligence?.totalKeywordOccurrences ?? 0), 0);
   const sourceCounts = recordings.reduce<Record<string, number>>((counts, recording) => {
-    const source = recording.sourceType || 'unknown';
+    const source = recording.provider || recording.sourceType || 'unknown';
     counts[source] = (counts[source] ?? 0) + 1;
     return counts;
   }, {});
