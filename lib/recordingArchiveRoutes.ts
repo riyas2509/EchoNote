@@ -197,6 +197,7 @@ export function registerRecordingArchiveRoutes(
           fileName: typeof record.fileName === 'string' ? record.fileName : 'Untitled recording',
           date: record.date ?? record.createdAt ?? null,
           sourceType: record.sourceType ?? null,
+          provider: record.provider ?? null,
           duration: record.duration ?? null,
           projectId: record.projectId ?? null,
           keywordIntelligence: record.keywordIntelligence,
