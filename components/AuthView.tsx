@@ -979,15 +979,19 @@ const AuthView: React.FC<AuthViewProps> = ({
 
     try {
       await sendPasswordResetEmail(auth, trimmedEmail);
-      const successMsg = 'Password reset link sent! Please check your inbox and spam folder.';
+      // Use the same public response whether or not the address belongs to an account.
+      const successMsg = 'If an account can receive password-reset instructions at this address, an email will be sent.';
       setSuccess(successMsg);
       toast.success(successMsg);
       setCooldownRemaining(60);
     } catch (err: any) {
       console.error("Password reset error:", err);
       if (err.code === 'auth/user-not-found') {
-        // Keep password-reset responses neutral to prevent account enumeration.
-        setSuccess('If an account can receive password-reset instructions at this address, an email will be sent.');
+        // Keep the same neutral response and cooldown used by successful requests.
+        const successMsg = 'If an account can receive password-reset instructions at this address, an email will be sent.';
+        setSuccess(successMsg);
+        toast.success(successMsg);
+        setCooldownRemaining(60);
       } else if (err.code === 'auth/invalid-email') {
         setError('Invalid email address format.');
       } else if (err.code === 'auth/too-many-requests') {
