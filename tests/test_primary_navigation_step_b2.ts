@@ -164,7 +164,7 @@ async function runStepB2NavigationTests() {
   assert.equal(guestHubs.organizationTabs.length, 0, 'Guest does not see Organization tab');
   assert.equal(guestHubs.dashboardTabs.length, 1, 'Guest sees Dashboard');
   assert.equal(guestHubs.captureStudioTabs.length, 2, 'Guest sees Capture Studio');
-  assert.equal(guestHubs.knowledgeArchiveTabs.length, 4, 'Guest sees Knowledge Archive (with locks)');
+  assert.equal(guestHubs.knowledgeArchiveTabs.length, 5, 'Guest sees Knowledge Archive (with locks)');
   console.log('  PASS: Guest sees Dashboard, Capture Studio, & Archive without Org or Admin');
   passed++;
 
