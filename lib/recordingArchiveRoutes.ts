@@ -11,6 +11,7 @@ import {
 import { computeAuthoritativeRetentionMetadata } from './retentionPolicyService.js';
 import { stripUndefinedFields } from './transcriptStagingFirestoreAdapter.js';
 import { resolveProjectAccess } from '../middleware/auth.js';
+import { hasValidRecordingKeywordProvenance } from './keywordProvenance.js';
 
 export interface RecordingArchiveRouteDeps {
   db: any;
@@ -86,6 +87,141 @@ export function registerRecordingArchiveRoutes(
   deps: RecordingArchiveRouteDeps
 ): void {
   const { db, requireAuth, verifyAiResourceAccess } = deps;
+
+  /**
+   * Read-only canonical keyword feed for the workspace intelligence surfaces.
+   * The query is scoped to either the caller's own recordings or one project
+   * the caller can view. Each returned recording is independently authorized
+   * and checked against its active transcript provenance and purge lifecycle.
+   */
+  app.get('/api/keyword-intelligence/recordings', requireAuth, async (req: any, res: express.Response) => {
+    try {
+      const projectId =
+        typeof req.query?.projectId === 'string' ? req.query.projectId.trim() : '';
+      if (projectId.length > 128 || (projectId && !/^[a-zA-Z0-9_\\-]+$/.test(projectId))) {
+        return res.status(400).json({
+          error: 'INVALID_PROJECT_ID',
+          message: 'A valid projectId is required when project scope is selected.',
+        });
+      }
+
+      const rawLimit = req.query?.limit;
+      const requestedLimit = rawLimit === undefined ? 25 : Number(rawLimit);
+      if (!Number.isInteger(requestedLimit) || requestedLimit < 1 || requestedLimit > 100) {
+        return res.status(400).json({
+          error: 'INVALID_LIMIT',
+          message: 'limit must be an integer between 1 and 100.',
+        });
+      }
+
+      const cursor =
+        typeof req.query?.cursor === 'string' ? req.query.cursor.trim() : '';
+      if (cursor && (cursor.length > 128 || !/^[a-zA-Z0-9_\\-]+$/.test(cursor))) {
+        return res.status(400).json({
+          error: 'INVALID_CURSOR',
+          message: 'A valid pagination cursor is required.',
+        });
+      }
+
+      if (projectId) {
+        const projectAccess = await verifyAiResourceAccess(req.user, {
+          projectId,
+          operationType: 'read',
+        });
+        if (!projectAccess.allowed) {
+          return res.status(projectAccess.status).json({
+            error: 'FORBIDDEN',
+            message: projectAccess.message,
+          });
+        }
+      }
+
+      let query = db.collection('recordings');
+      query = projectId
+        ? query.where('projectId', '==', projectId)
+        : query.where('userId', '==', req.user.uid);
+      query = query.orderBy('date', 'desc');
+
+      if (cursor) {
+        const cursorSnap = await db.collection('recordings').doc(cursor).get();
+        if (!cursorSnap.exists) {
+          return res.status(400).json({
+            error: 'INVALID_CURSOR',
+            message: 'The pagination cursor no longer exists.',
+          });
+        }
+        const cursorData = cursorSnap.data() || {};
+        const cursorInScope = projectId
+          ? cursorData.projectId === projectId
+          : cursorData.userId === req.user.uid;
+        if (!cursorInScope) {
+          return res.status(400).json({
+            error: 'INVALID_CURSOR',
+            message: 'The pagination cursor is outside the requested scope.',
+          });
+        }
+        query = query.startAfter(cursorSnap);
+      }
+
+      const pageSnap = await query.limit(requestedLimit + 1).get();
+      const pageDocs = pageSnap.docs.slice(0, requestedLimit);
+      const hasMore = pageSnap.docs.length > requestedLimit;
+      const recordings: Array<Record<string, any>> = [];
+
+      for (const doc of pageDocs) {
+        const raw = doc.data() || {};
+        if (raw.deletedAt || isRecordingPurgeFrozenState(raw.purgeState)) continue;
+
+        const access = await verifyAiResourceAccess(req.user, {
+          recordingId: doc.id,
+          operationType: 'read',
+        });
+        if (!access.allowed || !access.record) continue;
+
+        const record = access.record;
+        if (projectId && record.projectId !== projectId) continue;
+        if (!projectId && record.userId !== req.user.uid) continue;
+
+        const guardSnap = await db.collection(RECORDING_PURGE_GUARDS_COLLECTION).doc(doc.id).get();
+        if (guardSnap.exists) continue;
+
+        if (!hasValidRecordingKeywordProvenance({
+          keywordIntelligence: record.keywordIntelligence,
+          keywordAnalysisStatus: record.keywordAnalysisStatus,
+          activeTranscriptVersion: record.activeTranscriptVersion,
+          contentHash: record.contentHash,
+        })) continue;
+
+        recordings.push({
+          id: doc.id,
+          fileName: typeof record.fileName === 'string' ? record.fileName : 'Untitled recording',
+          date: record.date ?? record.createdAt ?? null,
+          sourceType: record.sourceType ?? null,
+          duration: record.duration ?? null,
+          projectId: record.projectId ?? null,
+          keywordIntelligence: record.keywordIntelligence,
+          activeTranscriptVersion: record.activeTranscriptVersion ?? null,
+          contentHash: record.contentHash ?? null,
+        });
+      }
+
+      return res.status(200).json({
+        recordings,
+        pagination: {
+          limit: requestedLimit,
+          hasMore,
+          nextCursor: hasMore && pageDocs.length > 0 ? pageDocs[pageDocs.length - 1].id : null,
+        },
+        scope: projectId ? { type: 'project', projectId } : { type: 'personal' },
+      });
+    } catch (err: any) {
+      console.error('[Keyword Intelligence Recordings Error]:', err?.message || err);
+      return res.status(500).json({
+        error: 'INTERNAL_ERROR',
+        message: 'Failed to load keyword intelligence recordings.',
+      });
+    }
+  });
 
   app.put('/api/recordings/:id/archive', requireAuth, async (req: any, res: express.Response) => {
     try {
