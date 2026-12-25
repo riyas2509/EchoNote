@@ -154,7 +154,7 @@ export function registerRecordingArchiveRoutes(
         const cursorInScope = projectId
           ? cursorData.projectId === projectId
           : cursorData.userId === req.user.uid;
-        if (!cursorInScope) {
+        if (!cursorInScope || cursorData.date === undefined || cursorData.date === null) {
           return res.status(400).json({
             error: 'INVALID_CURSOR',
             message: 'The pagination cursor is outside the requested scope.',
