@@ -933,8 +933,8 @@ const AuthView: React.FC<AuthViewProps> = ({
       toast.success('Welcome to EchoNote!');
     } catch (err: any) {
       if (err.code === 'auth/email-already-in-use') {
-        setError('An account with this email address already exists. Please sign in instead.');
-        toast.info('An account with this email address already exists. Please sign in.');
+        // Avoid confirming whether an email address is registered.
+        setError('Unable to create an account with these details. If you already have an account, try signing in.');
       } else if (err.code === 'auth/unauthorized-domain') {
         setError(formatAuthError(err));
       } else if (err.code === 'auth/invalid-email') {
@@ -986,8 +986,8 @@ const AuthView: React.FC<AuthViewProps> = ({
     } catch (err: any) {
       console.error("Password reset error:", err);
       if (err.code === 'auth/user-not-found') {
-        // Provide consistent user feedback for privacy & security
-        setError('No active account found with this email address.');
+        // Keep password-reset responses neutral to prevent account enumeration.
+        setSuccess('If an account can receive password-reset instructions at this address, an email will be sent.');
       } else if (err.code === 'auth/invalid-email') {
         setError('Invalid email address format.');
       } else if (err.code === 'auth/too-many-requests') {
