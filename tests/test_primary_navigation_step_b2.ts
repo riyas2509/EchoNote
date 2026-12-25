@@ -2,7 +2,7 @@
  * EchoNote — Phase 2, Step B.2: Primary Navigation Simplification & Functional Grouping Test Suite
  *
  * Validates:
- * 1. All 10 existing workflow destinations remain reachable.
+ * 1. All existing workflow destinations remain reachable.
  * 2. Every primary hub maps to the correct existing workflow:
  *    - Hub 1: Dashboard -> HOME
  *    - Hub 2: Capture Studio -> AUDIO_TO_TEXT, TEXT_TO_AUDIO
@@ -181,6 +181,7 @@ async function runStepB2NavigationTests() {
   assert.equal(isNavigationTabLocked(AppWorkflow.COLLABORATION_DASHBOARD, AuthStatus.GUEST), true);
   assert.equal(isNavigationTabLocked(AppWorkflow.ORGANIZATION_DASHBOARD, AuthStatus.GUEST), true);
   assert.equal(isNavigationTabLocked(AppWorkflow.GOOGLE_DRIVE_INTELLIGENCE, AuthStatus.GUEST), true);
+  assert.equal(isNavigationTabLocked(AppWorkflow.KEYWORD_INTELLIGENCE, AuthStatus.GUEST), true);
 
   // Authenticated user has no locks
   for (const wf of allWorkflows) {
