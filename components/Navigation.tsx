@@ -28,7 +28,8 @@ export function isNavigationTabLocked(tabId: AppWorkflow, authStatus: AuthStatus
       AppWorkflow.DECISION_INTELLIGENCE,
       AppWorkflow.COLLABORATION_DASHBOARD,
       AppWorkflow.ORGANIZATION_DASHBOARD,
-      AppWorkflow.GOOGLE_DRIVE_INTELLIGENCE
+      AppWorkflow.GOOGLE_DRIVE_INTELLIGENCE,
+      AppWorkflow.KEYWORD_INTELLIGENCE
     ];
     return restricted.includes(tabId);
   }
@@ -109,6 +110,12 @@ export function getNavigationHubs(
       label: 'Drive Ingestion',
       icon: 'fa-cloud-arrow-up',
       ariaLabel: 'View Google Drive Ingestion Dashboard',
+    },
+    {
+      id: AppWorkflow.KEYWORD_INTELLIGENCE,
+      label: 'Keyword Intelligence',
+      icon: 'fa-hashtag',
+      ariaLabel: 'Open Universal Keyword Intelligence',
     },
   ];
 
