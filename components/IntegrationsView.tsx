@@ -555,11 +555,16 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
         }
       }));
 
+      // The API persists the integration and writes the authoritative audit event.
+      // Keep this richer client-side activity entry best-effort so a secondary
+      // audit endpoint failure cannot turn a successful integration update into a UI failure.
       await logAction(organization.id, {
         action: nextEnabled ? 'Integration Enabled' : 'Integration Disabled',
         actor: userProfile?.email || 'Admin',
         details: `${nextEnabled ? 'Enabled' : 'Disabled'} integration "${item?.name || id}".`,
         organizationName: organization.name
+      }).catch((auditError) => {
+        console.warn('Integration updated, but the supplementary activity entry could not be recorded:', auditError);
       });
 
       toast.success(`"${item?.name}" integration ${nextEnabled ? 'enabled successfully' : 'disabled successfully'}.`);
@@ -637,11 +642,15 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
         }
       }));
 
+      // The API persists the integration and writes the authoritative audit event.
+      // Supplementary client activity logging must not invalidate a successful save.
       await logAction(organization.id, {
         action: 'Integration Configured',
         actor: userProfile?.email || 'Admin',
         details: `Saved new configuration parameters for "${item?.name || configuringId}".`,
         organizationName: organization.name
+      }).catch((auditError) => {
+        console.warn('Integration configuration saved, but the supplementary activity entry could not be recorded:', auditError);
       });
 
       toast.success(`Successfully saved "${item?.name}" configuration!`);
