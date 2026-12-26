@@ -11,6 +11,7 @@ import {
 } from '../lib/enterpriseAuth';
 import { 
   auth, 
+  ensureFirebaseRecaptchaConfig,
   db, 
   createUserWithEmailAndPassword, 
   signInWithEmailAndPassword, 
@@ -661,6 +662,14 @@ const AuthView: React.FC<AuthViewProps> = ({
       return;
     }
 
+    try {
+      await ensureFirebaseRecaptchaConfig();
+    } catch (recaptchaConfigError) {
+      console.error('[Firebase reCAPTCHA] Configuration initialization failed:', recaptchaConfigError);
+      setError('Firebase security verification could not initialize. Please refresh and try again.');
+      return;
+    }
+
     if (!(await verifyCaptchaBeforeAuth())) return;
 
     setLoading(true);
@@ -942,6 +951,14 @@ const AuthView: React.FC<AuthViewProps> = ({
     // SSO Enforcement Check for registration
     if (authDiscovery?.authMode === 'enterprise' && authDiscovery.ssoEnforced) {
       setError(`${authDiscovery.organizationName || 'Your organization'} enforces Single Sign-On (SSO). Please continue with Organization SSO to activate your account.`);
+      return;
+    }
+
+    try {
+      await ensureFirebaseRecaptchaConfig();
+    } catch (recaptchaConfigError) {
+      console.error('[Firebase reCAPTCHA] Configuration initialization failed:', recaptchaConfigError);
+      setError('Firebase security verification could not initialize. Please refresh and try again.');
       return;
     }
 
