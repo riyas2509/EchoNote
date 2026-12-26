@@ -36,20 +36,50 @@ function loadEnterpriseScript(): Promise<void> {
 
   scriptPromise = new Promise((resolve, reject) => {
     let script = document.getElementById(SCRIPT_ID) as HTMLScriptElement | null;
+    const created = !script;
+
     if (!script) {
       script = document.createElement("script");
       script.id = SCRIPT_ID;
       script.src = "https://www.google.com/recaptcha/enterprise.js?render=explicit";
       script.async = true;
       script.defer = true;
-      document.head.appendChild(script);
     }
-    script.addEventListener("load", () => resolve(), { once: true });
-    script.addEventListener("error", () => {
+
+    const activeScript = script;
+    const cleanup = () => {
+      activeScript.removeEventListener("load", handleLoad);
+      activeScript.removeEventListener("error", handleError);
+    };
+    const handleLoad = () => {
+      cleanup();
+      if (window.grecaptcha?.enterprise) {
+        activeScript.dataset.loaded = "true";
+        resolve();
+      } else {
+        scriptPromise = null;
+        reject(new Error("Google reCAPTCHA loaded without exposing the Enterprise API."));
+      }
+    };
+    const handleError = () => {
+      cleanup();
       scriptPromise = null;
+      activeScript.remove();
       reject(new Error("Google reCAPTCHA could not be loaded."));
-    }, { once: true });
-    if (window.grecaptcha?.enterprise) resolve();
+    };
+
+    // Register listeners BEFORE insertion. Appending first can race a cached,
+    // fast-loading script and leave the initial Sign In widget waiting forever.
+    activeScript.addEventListener("load", handleLoad, { once: true });
+    activeScript.addEventListener("error", handleError, { once: true });
+
+    if (created) {
+      document.head.appendChild(activeScript);
+    } else if (activeScript.dataset.loaded === "true") {
+      cleanup();
+      scriptPromise = null;
+      reject(new Error("Google reCAPTCHA script is present but its Enterprise API is unavailable."));
+    }
   });
 
   return scriptPromise;
