@@ -59,7 +59,7 @@ export const RecaptchaCheckbox: React.FC<RecaptchaCheckboxProps> = ({ onTokenCha
   const containerRef = useRef<HTMLDivElement>(null);
   const widgetIdRef = useRef<number | null>(null);
   const callbackRef = useRef(onTokenChange);
-  const [status, setStatus] = useState<"loading" | "loaded" | "error">("loading");
+  const [status, setStatus] = useState<"loading" | "loaded" | "verified" | "error">("loading");
 
   useEffect(() => {
     callbackRef.current = onTokenChange;
@@ -76,7 +76,7 @@ export const RecaptchaCheckbox: React.FC<RecaptchaCheckboxProps> = ({ onTokenCha
           size: "normal",
           callback: (token) => {
             callbackRef.current(token);
-            setStatus("loaded");
+            setStatus("verified");
           },
           "expired-callback": () => {
             callbackRef.current("");
@@ -111,6 +111,7 @@ export const RecaptchaCheckbox: React.FC<RecaptchaCheckboxProps> = ({ onTokenCha
       <p className={`text-[11px] ${status === "error" ? "text-red-600" : "text-slate-500"}`} role="status" aria-live="polite">
         {status === "loading" && "Loading Google reCAPTCHA…"}
         {status === "loaded" && "Select the checkbox to verify you are human."}
+        {status === "verified" && "CAPTCHA verified. You can continue."}
         {status === "error" && "CAPTCHA could not load. Check your connection and refresh the page."}
       </p>
     </div>
