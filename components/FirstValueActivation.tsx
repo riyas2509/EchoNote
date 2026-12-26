@@ -67,7 +67,7 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
   addNotification,
   onRecordSavedCallback
 }) => {
-  const canManuallyTranscribe = ['pro', 'team', 'enterprise'].includes(userProfile?.plan || usageStats.plan);
+  const canManuallyTranscribe = ['pro', 'team', 'enterprise'].includes(usageStats.plan);
   const [stage, setStage] = useState<ActivationStage>('ready');
   const [isRecording, setIsRecording] = useState(false);
   const [recordingDuration, setRecordingDuration] = useState(0);
