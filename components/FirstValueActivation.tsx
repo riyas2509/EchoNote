@@ -3,7 +3,7 @@ import {
   Mic, Upload, Sparkles, CheckCircle2, ArrowRight, Brain, 
   Search, ShieldCheck, Clock, User, AlertTriangle, HelpCircle,
   FileAudio, Play, Pause, RotateCcw, Database, ExternalLink,
-  ChevronRight, RefreshCw, Layers
+  ChevronRight, RefreshCw, Layers, Lock
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
