@@ -1073,6 +1073,27 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
               </div>
             </div>
             )}
+            {!canUseMicrophoneCapture && (
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-8 text-left flex flex-col justify-between">
+                <div className="space-y-4">
+                  <div className="w-12 h-12 bg-slate-200 rounded-xl flex items-center justify-center text-slate-500">
+                    <Mic size={24} />
+                  </div>
+                  <div>
+                    <h3 className="text-xl font-bold text-slate-900">Local Microphone Recording</h3>
+                    <p className="text-slate-600 text-sm mt-1 leading-relaxed">
+                      Live microphone recording and Live Recording Studio are available on Pro, Team, and Enterprise.
+                    </p>
+                  </div>
+                </div>
+                <div className="pt-6">
+                  <div className="w-full py-4 bg-slate-200 text-slate-500 font-bold rounded-xl flex items-center justify-center gap-2 cursor-not-allowed" aria-disabled="true">
+                    <Lock size={18} />
+                    <span>Locked on Free plan</span>
+                  </div>
+                </div>
+              </div>
+            )}
             {/* OPTION B: Manual audio upload — available on all plans */}
             <div 
               onDragOver={(e) => e.preventDefault()}
