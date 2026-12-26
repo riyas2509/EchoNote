@@ -67,6 +67,7 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
   addNotification,
   onRecordSavedCallback
 }) => {
+  const canManuallyTranscribe = ['pro', 'team', 'enterprise'].includes(usageStats.plan);
   const [stage, setStage] = useState<ActivationStage>('ready');
   const [isRecording, setIsRecording] = useState(false);
   const [recordingDuration, setRecordingDuration] = useState(0);
@@ -185,6 +186,10 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
 
   // Start Live Mic Recording
   const startLiveCapture = async () => {
+    if (!canManuallyTranscribe) {
+      setErrorMessage('Manual transcription requires a paid plan (Pro, Team, or Enterprise). Free plan supports automated Drive and Zoom transcription only.');
+      return;
+    }
     setErrorMessage(null);
     trackActivationEvent({
       eventName: 'CAPTURE_STARTED',
@@ -237,6 +242,11 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
 
   // Handle File Upload
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement> | React.DragEvent) => {
+    if (!canManuallyTranscribe) {
+      if ('preventDefault' in e) e.preventDefault();
+      setErrorMessage('Manual transcription requires a paid plan (Pro, Team, or Enterprise). Free plan supports automated Drive and Zoom transcription only.');
+      return;
+    }
     let files: File[] = [];
     if ('files' in e.target && e.target.files) {
       files = Array.from(e.target.files);
@@ -1012,6 +1022,7 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
       {/* STAGE 1: READY / CAPTURE VIEW */}
       {stage === 'ready' && (
         <div className="space-y-6">
+{canManuallyTranscribe ? (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             {/* OPTION A: Live Recording */}
             <div className={`bg-white border rounded-2xl p-8 text-left transition-all duration-300 flex flex-col justify-between ${isRecording ? 'border-red-400 ring-4 ring-red-50 shadow-lg' : 'border-slate-200 hover:border-slate-300 shadow-sm'}`}>
@@ -1101,6 +1112,24 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
               </div>
             </div>
           </div>
+          ) : (
+            <div className="bg-white border border-amber-200 rounded-2xl p-6 md:p-8 text-left shadow-sm">
+              <div className="flex items-start gap-4">
+                <div className="w-11 h-11 shrink-0 rounded-xl bg-amber-50 text-amber-700 flex items-center justify-center">
+                  <ShieldCheck size={22} />
+                </div>
+                <div className="space-y-2">
+                  <h3 className="text-lg font-bold text-slate-900">Manual transcription is a paid-plan feature</h3>
+                  <p className="text-sm leading-relaxed text-slate-600">
+                    Your {usageStats.plan === 'guest' ? 'guest' : 'Free'} plan does not include live microphone recording or manual audio uploads. Upgrade to Pro, Team, or Enterprise to unlock both workflows.
+                  </p>
+                  <p className="text-sm leading-relaxed text-slate-500">
+                    You can still use automated Drive and Zoom transcription where those integrations are available, or try the sample meeting below to explore EchoNote’s decision and execution memory experience.
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* OPTION C: Instant Sample Test (Zero Friction First Value) */}
           <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-slate-900 text-white rounded-2xl p-6 md:p-8 flex flex-col md:flex-row items-center justify-between gap-6 shadow-md text-left">
