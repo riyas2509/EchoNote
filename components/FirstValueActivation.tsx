@@ -1071,7 +1071,7 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
                   </button>
                 )}
               </div>
-            </d
+            </div>
             )}
             {/* OPTION B: Manual audio upload — available on all plans */}
             <div 
