@@ -80,14 +80,14 @@ export const RecaptchaCheckbox: React.FC<RecaptchaCheckboxProps> = ({ onTokenCha
           },
           "expired-callback": () => {
             callbackRef.current("");
-            setStatus("ready");
+            setStatus("loaded");
           },
           "error-callback": () => {
             callbackRef.current("");
             setStatus("error");
           }
         });
-        setStatus("ready");
+        setStatus("loaded");
       } catch {
         setStatus("error");
       }
