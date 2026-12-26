@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 
-const SITE_KEY = "6LdCKIEuAAAAAAF0dkxY6wu30zk-hHXrX7u24y3n";
+const SITE_KEY = "6LdCKlEuAAAAAAF0dkxY6wu30zk-hHXrX7u24y3n";
 const SCRIPT_ID = "google-recaptcha-enterprise-checkbox";
 
 type RecaptchaApi = {
