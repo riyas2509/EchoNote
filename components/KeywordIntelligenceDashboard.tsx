@@ -137,7 +137,8 @@ export const KeywordIntelligenceDashboard: React.FC<KeywordIntelligenceDashboard
         current.occurrences += getOccurrenceTotal(keyword);
         current.recordingIds.add(recording.id);
         for (const [speaker, count] of Object.entries(keyword.speakerDistribution ?? {})) {
-          current.speakers.set(speaker, (current.speakers.get(speaker) ?? 0) + count);
+          const numericCount = typeof count === 'number' && Number.isFinite(count) ? count : 0;
+          current.speakers.set(speaker, (current.speakers.get(speaker) ?? 0) + numericCount);
         }
         for (const occurrence of keyword.occurrences ?? []) {
           if (current.examples.length < 5) current.examples.push({
