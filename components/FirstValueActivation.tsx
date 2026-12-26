@@ -1073,7 +1073,7 @@ export const FirstValueActivation: React.FC<FirstValueActivationProps> = ({
               </div>
             </div>
             )}
-pload Audio File */}
+{/* OPTION B: Upload Audio File */}}
             <div 
               onDragOver={(e) => e.preventDefault()}
               onDrop={(e) => {
@@ -1112,7 +1112,8 @@ pload Audio File */}
               </div>
             </div>
           </div>
-          </div>          {/* OPTION C: Instant Sample Test (Zero Friction First Value) */}
+
+          {/* OPTION C: Instant Sample Test (Zero Friction First Value) */}
           <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-slate-900 text-white rounded-2xl p-6 md:p-8 flex flex-col md:flex-row items-center justify-between gap-6 shadow-md text-left">
             <div className="space-y-2 max-w-xl">
               <div className="inline-flex items-center space-x-2 px-2.5 py-0.5 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-full text-[11px] font-semibold">
