@@ -50,7 +50,7 @@ function loadEnterpriseScript(): Promise<void> {
       script.async = true;
       script.defer = true;
     }
-    script.addEventListener("load", () => finish(), { once: true });
+    script.addEventListener("load", () => { script!.dataset.loaded = "true"; finish(); }, { once: true });
     script.addEventListener("error", () => finish(new Error("Browser could not download Google reCAPTCHA Enterprise.")), { once: true });
     if (window.grecaptcha?.enterprise?.render) { finish(); return; }
     if (!script.isConnected) document.head.appendChild(script);
