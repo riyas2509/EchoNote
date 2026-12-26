@@ -1,6 +1,6 @@
 
 import { initializeApp } from 'firebase/app';
-import { getAuth, onAuthStateChanged, User } from 'firebase/auth';
+import { getAuth, initializeRecaptchaConfig, onAuthStateChanged, User } from 'firebase/auth';
 import { 
   getFirestore, 
   connectFirestoreEmulator,
@@ -211,6 +211,24 @@ const app = initializeApp(firebaseConfig);
 
 // Real Auth project identity echonote-2509 (Auth emulator must NOT be used)
 export const auth = getAuth(app);
+
+/**
+ * Loads Identity Platform's server-managed reCAPTCHA Enterprise configuration
+ * before email/password auth operations. This is separate from EchoNote's
+ * visible checkbox, whose token is verified by our own API.
+ */
+let firebaseRecaptchaConfigPromise: Promise<void> | null = null;
+
+export function ensureFirebaseRecaptchaConfig(): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve();
+  if (!firebaseRecaptchaConfigPromise) {
+    firebaseRecaptchaConfigPromise = initializeRecaptchaConfig(auth).catch((error) => {
+      firebaseRecaptchaConfigPromise = null;
+      throw error;
+    });
+  }
+  return firebaseRecaptchaConfigPromise;
+}
 
 // Authoritative configuration resolution
 export const frontendConfig = resolveFrontendFirebaseConfig();
