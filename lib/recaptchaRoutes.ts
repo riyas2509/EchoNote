@@ -3,7 +3,7 @@ import { GoogleAuth } from "google-auth-library";
 import { createHash } from "node:crypto";
 
 const PROJECT_ID = "echonote-2509";
-const SITE_KEY = "6LdCKIEuAAAAAAF0dkxY6wu30zk-hHXrX7u24y3n";
+const SITE_KEY = "6LdCKlEuAAAAAAF0dkxY6wu30zk-hHXrX7u24y3n";
 const EXPECTED_HOSTNAME = "echonote-25.vercel.app";
 const ASSESSMENT_ENDPOINT = `https://recaptchaenterprise.googleapis.com/v1/projects/${PROJECT_ID}/assessments`;
 
