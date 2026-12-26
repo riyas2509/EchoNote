@@ -1522,7 +1522,8 @@ export enum AppWorkflow {
   PRODUCT_ANALYTICS = 'product-analytics',
   COLLABORATION_DASHBOARD = 'collaboration-dashboard',
   ORGANIZATION_DASHBOARD = 'organization-dashboard',
-  GOOGLE_DRIVE_INTELLIGENCE = 'google-drive-intelligence'
+  GOOGLE_DRIVE_INTELLIGENCE = 'google-drive-intelligence',
+  KEYWORD_INTELLIGENCE = 'keyword-intelligence'
 }
 
 export enum ProductEventName {

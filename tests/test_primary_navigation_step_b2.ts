@@ -2,7 +2,7 @@
  * EchoNote — Phase 2, Step B.2: Primary Navigation Simplification & Functional Grouping Test Suite
  *
  * Validates:
- * 1. All 10 existing workflow destinations remain reachable.
+ * 1. All existing workflow destinations remain reachable.
  * 2. Every primary hub maps to the correct existing workflow:
  *    - Hub 1: Dashboard -> HOME
  *    - Hub 2: Capture Studio -> AUDIO_TO_TEXT, TEXT_TO_AUDIO
@@ -41,7 +41,7 @@ async function runStepB2NavigationTests() {
   // --------------------------------------------------------------------------
   console.log('--- 1. AppWorkflow Enum Coverage & Reachability ---');
   const allWorkflows = Object.values(AppWorkflow);
-  assert.equal(allWorkflows.length, 11, 'Expected exactly 11 AppWorkflow enum values');
+  assert.equal(allWorkflows.length, 12, 'Expected exactly 12 AppWorkflow enum values');
 
   const adminProfile = {
     uid: 'u-admin',
@@ -66,8 +66,8 @@ async function runStepB2NavigationTests() {
       `Workflow ${workflow} must be reachable in primary navigation`
     );
   }
-  assert.equal(reachableTabIds.size, 11, 'All 11 workflows must be reachable with no duplicates');
-  console.log('  PASS: All 11 AppWorkflow destinations are reachable with 0 duplicates');
+  assert.equal(reachableTabIds.size, 12, 'All 12 workflows must be reachable with no duplicates');
+  console.log('  PASS: All 12 AppWorkflow destinations are reachable with 0 duplicates');
   passed++;
 
   // --------------------------------------------------------------------------
@@ -103,7 +103,7 @@ async function runStepB2NavigationTests() {
   passed++;
 
   // Hub 4: Knowledge Archive
-  assert.equal(fullHubs.knowledgeArchiveTabs.length, 4);
+  assert.equal(fullHubs.knowledgeArchiveTabs.length, 5);
   assert.equal(fullHubs.knowledgeArchiveTabs[0].id, AppWorkflow.HISTORY);
   assert.equal(fullHubs.knowledgeArchiveTabs[0].label, 'Intelligence Archive');
   assert.equal(fullHubs.knowledgeArchiveTabs[0].icon, 'fa-box-archive');
@@ -114,6 +114,8 @@ async function runStepB2NavigationTests() {
   assert.equal(fullHubs.knowledgeArchiveTabs[2].label, 'Strategic Analysis');
   assert.equal(fullHubs.knowledgeArchiveTabs[2].icon, 'fa-brain');
   assert.equal(fullHubs.knowledgeArchiveTabs[3].id, AppWorkflow.GOOGLE_DRIVE_INTELLIGENCE);
+  assert.equal(fullHubs.knowledgeArchiveTabs[4].id, AppWorkflow.KEYWORD_INTELLIGENCE);
+  assert.equal(fullHubs.knowledgeArchiveTabs[4].label, 'Keyword Intelligence');
   assert.equal(fullHubs.knowledgeArchiveTabs[3].label, 'Drive Ingestion');
   assert.equal(fullHubs.knowledgeArchiveTabs[3].icon, 'fa-cloud-arrow-up');
   console.log('  PASS: Hub 4 (Knowledge Archive) correctly maps to Archive, Decision History, Strategic Analysis, & Drive Ingestion');
@@ -162,7 +164,7 @@ async function runStepB2NavigationTests() {
   assert.equal(guestHubs.organizationTabs.length, 0, 'Guest does not see Organization tab');
   assert.equal(guestHubs.dashboardTabs.length, 1, 'Guest sees Dashboard');
   assert.equal(guestHubs.captureStudioTabs.length, 2, 'Guest sees Capture Studio');
-  assert.equal(guestHubs.knowledgeArchiveTabs.length, 4, 'Guest sees Knowledge Archive (with locks)');
+  assert.equal(guestHubs.knowledgeArchiveTabs.length, 5, 'Guest sees Knowledge Archive (with locks)');
   console.log('  PASS: Guest sees Dashboard, Capture Studio, & Archive without Org or Admin');
   passed++;
 
@@ -179,6 +181,7 @@ async function runStepB2NavigationTests() {
   assert.equal(isNavigationTabLocked(AppWorkflow.COLLABORATION_DASHBOARD, AuthStatus.GUEST), true);
   assert.equal(isNavigationTabLocked(AppWorkflow.ORGANIZATION_DASHBOARD, AuthStatus.GUEST), true);
   assert.equal(isNavigationTabLocked(AppWorkflow.GOOGLE_DRIVE_INTELLIGENCE, AuthStatus.GUEST), true);
+  assert.equal(isNavigationTabLocked(AppWorkflow.KEYWORD_INTELLIGENCE, AuthStatus.GUEST), true);
 
   // Authenticated user has no locks
   for (const wf of allWorkflows) {

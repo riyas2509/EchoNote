@@ -73,6 +73,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
   const [activeSubTab, setActiveSubTab] = useState<'all' | 'productivity' | 'collaboration' | 'video' | 'developer'>('all');
   const [integrationStates, setIntegrationStates] = useState<Record<string, { enabled: boolean; status: 'connected' | 'disconnected'; config: any }>>({});
   const [loading, setLoading] = useState(true);
+  const [integrationLoadError, setIntegrationLoadError] = useState<string | null>(null);
   const [configuringId, setConfiguringId] = useState<string | null>(null);
 
   // Google Drive connection status state (Milestone 2C.2 & 2C.2.2)
@@ -425,6 +426,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
 
     let isMounted = true;
     setLoading(true);
+    setIntegrationLoadError(null);
 
     if (!auth?.currentUser) {
       // Unauthenticated / Guest Mode: clean empty integrations state
@@ -472,15 +474,14 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
           const oauthClientsConfig = states['oauth-clients']?.config?.clients || [];
           setOauthClients(oauthClientsConfig);
         } else {
-          // If server returns error, populate defaults cleanly
           if (!isMounted) return;
-          const states: Record<string, any> = {};
-          availableIntegrations.forEach(item => {
-            states[item.id] = { enabled: false, status: 'disconnected', config: {} };
-          });
-          setIntegrationStates(states);
+          // Do not turn an authorization or server failure into a false "disconnected" state.
+          setIntegrationLoadError(parsed.error || 'Unable to load integration settings.');
         }
       } catch (err: any) {
+        if (isMounted) {
+          setIntegrationLoadError(err?.message || 'Unable to load integration settings.');
+        }
         console.error("Error reading sanitized integrations from server:", err);
       } finally {
         if (isMounted) setLoading(false);
@@ -555,11 +556,16 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
         }
       }));
 
+      // The API persists the integration and writes the authoritative audit event.
+      // Keep this richer client-side activity entry best-effort so a secondary
+      // audit endpoint failure cannot turn a successful integration update into a UI failure.
       await logAction(organization.id, {
         action: nextEnabled ? 'Integration Enabled' : 'Integration Disabled',
         actor: userProfile?.email || 'Admin',
         details: `${nextEnabled ? 'Enabled' : 'Disabled'} integration "${item?.name || id}".`,
         organizationName: organization.name
+      }).catch((auditError) => {
+        console.warn('Integration updated, but the supplementary activity entry could not be recorded:', auditError);
       });
 
       toast.success(`"${item?.name}" integration ${nextEnabled ? 'enabled successfully' : 'disabled successfully'}.`);
@@ -637,11 +643,15 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
         }
       }));
 
+      // The API persists the integration and writes the authoritative audit event.
+      // Supplementary client activity logging must not invalidate a successful save.
       await logAction(organization.id, {
         action: 'Integration Configured',
         actor: userProfile?.email || 'Admin',
         details: `Saved new configuration parameters for "${item?.name || configuringId}".`,
         organizationName: organization.name
+      }).catch((auditError) => {
+        console.warn('Integration configuration saved, but the supplementary activity entry could not be recorded:', auditError);
       });
 
       toast.success(`Successfully saved "${item?.name}" configuration!`);
@@ -1149,6 +1159,18 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ organization
           </button>
         ))}
       </div>
+
+      {integrationLoadError && (
+        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+          <div className="flex items-start gap-2">
+            <AlertCircle size={16} className="mt-0.5 shrink-0" />
+            <div>
+              <p className="font-bold">Integration settings could not be verified.</p>
+              <p className="mt-1 text-xs">{integrationLoadError}. Connection states are not being reported as disconnected because the server response was unsuccessful.</p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Active Bento Integration Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">

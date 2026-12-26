@@ -75,6 +75,7 @@ import {
   RecoveryCodesStatus 
 } from '../lib/apiClient';
 import { motion, AnimatePresence } from 'motion/react';
+import { RecaptchaCheckbox } from './RecaptchaCheckbox';
 
 function formatAuthError(err: any, fallbackMessage: string = 'Authentication failed.'): string {
   if (!err) return fallbackMessage;
@@ -121,6 +122,9 @@ const AuthView: React.FC<AuthViewProps> = ({
   // Feedback states
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [captchaToken, setCaptchaToken] = useState('');
+  const [captchaInstance, setCaptchaInstance] = useState(0);
+  const [captchaVerifying, setCaptchaVerifying] = useState(false);
 
   // Primary view mode: 'signin' | 'signup' | 'forgot' | 'sso'
   const [mode, setMode] = useState<'signin' | 'signup' | 'forgot' | 'sso'>('signin');
@@ -309,6 +313,35 @@ const AuthView: React.FC<AuthViewProps> = ({
     }, 1000);
     return () => clearInterval(timer);
   }, [cooldownRemaining]);
+
+  const verifyCaptchaBeforeAuth = async (): Promise<boolean> => {
+    if (!captchaToken) {
+      setError('Please complete the reCAPTCHA checkbox before continuing.');
+      return false;
+    }
+    setCaptchaVerifying(true);
+    try {
+      const response = await apiFetch('/api/security/recaptcha/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: captchaToken })
+      });
+      const result = await response.json();
+      if (!response.ok || result?.success !== true || result?.verified !== true) {
+        setError(result?.message || 'CAPTCHA verification failed. Please try again.');
+        return false;
+      }
+      return true;
+    } catch (verificationError) {
+      console.warn('[reCAPTCHA] Verification request failed:', verificationError);
+      setError('Security verification is unavailable. Please try again shortly.');
+      return false;
+    } finally {
+      setCaptchaToken('');
+      setCaptchaInstance((current) => current + 1);
+      setCaptchaVerifying(false);
+    }
+  };
 
   // Email format validation
   const validateEmail = (val: string) => {
@@ -628,6 +661,8 @@ const AuthView: React.FC<AuthViewProps> = ({
       return;
     }
 
+    if (!(await verifyCaptchaBeforeAuth())) return;
+
     setLoading(true);
     try {
       await signInWithEmailAndPassword(auth, trimmedEmail, password);
@@ -910,6 +945,8 @@ const AuthView: React.FC<AuthViewProps> = ({
       return;
     }
 
+    if (!(await verifyCaptchaBeforeAuth())) return;
+
     setLoading(true);
     try {
       const result = await createUserWithEmailAndPassword(auth, trimmedEmail, password);
@@ -933,8 +970,8 @@ const AuthView: React.FC<AuthViewProps> = ({
       toast.success('Welcome to EchoNote!');
     } catch (err: any) {
       if (err.code === 'auth/email-already-in-use') {
-        setError('An account with this email address already exists. Please sign in instead.');
-        toast.info('An account with this email address already exists. Please sign in.');
+        // Avoid confirming whether an email address is registered.
+        setError('Unable to create an account with these details. If you already have an account, try signing in.');
       } else if (err.code === 'auth/unauthorized-domain') {
         setError(formatAuthError(err));
       } else if (err.code === 'auth/invalid-email') {
@@ -973,21 +1010,27 @@ const AuthView: React.FC<AuthViewProps> = ({
       return;
     }
 
+    if (!(await verifyCaptchaBeforeAuth())) return;
+
     setResetLoading(true);
     setError('');
     setSuccess('');
 
     try {
       await sendPasswordResetEmail(auth, trimmedEmail);
-      const successMsg = 'Password reset link sent! Please check your inbox and spam folder.';
+      // Use the same public response whether or not the address belongs to an account.
+      const successMsg = 'If an account can receive password-reset instructions at this address, an email will be sent.';
       setSuccess(successMsg);
       toast.success(successMsg);
       setCooldownRemaining(60);
     } catch (err: any) {
       console.error("Password reset error:", err);
       if (err.code === 'auth/user-not-found') {
-        // Provide consistent user feedback for privacy & security
-        setError('No active account found with this email address.');
+        // Keep the same neutral response and cooldown used by successful requests.
+        const successMsg = 'If an account can receive password-reset instructions at this address, an email will be sent.';
+        setSuccess(successMsg);
+        toast.success(successMsg);
+        setCooldownRemaining(60);
       } else if (err.code === 'auth/invalid-email') {
         setError('Invalid email address format.');
       } else if (err.code === 'auth/too-many-requests') {
@@ -2329,9 +2372,10 @@ const AuthView: React.FC<AuthViewProps> = ({
                       </div>
                     </div>
 
+                    <RecaptchaCheckbox key={captchaInstance} onTokenChange={setCaptchaToken} />
                     <button 
                       type="submit"
-                      disabled={loading || !email || !password || !validateEmail(email)}
+                      disabled={loading || captchaVerifying || !captchaToken || !email || !password || !validateEmail(email)}
                       className="w-full py-3 bg-brand-primary hover:bg-brand-secondary text-white rounded-xl font-bold tracking-wider text-[12px] uppercase transition-all shadow-md active:scale-95 disabled:opacity-50 flex items-center justify-center gap-1.5 cursor-pointer"
                     >
                       {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <span>Sign In</span>}
@@ -2563,9 +2607,10 @@ const AuthView: React.FC<AuthViewProps> = ({
                     </div>
                   </div>
 
+                  <RecaptchaCheckbox key={captchaInstance} onTokenChange={setCaptchaToken} />
                   <button 
                     type="submit"
-                    disabled={loading || !name.trim() || !email || password.length < 8 || password !== confirmPassword}
+                    disabled={loading || captchaVerifying || !captchaToken || !name.trim() || !email || password.length < 8 || password !== confirmPassword}
                     className="w-full py-3 bg-brand-primary hover:bg-brand-secondary text-white rounded-xl font-bold tracking-wider text-[12px] uppercase transition-all shadow-md active:scale-95 disabled:opacity-50 flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <span>Create Account</span>}
@@ -2662,9 +2707,10 @@ const AuthView: React.FC<AuthViewProps> = ({
                   </div>
                 </div>
 
+                <RecaptchaCheckbox key={captchaInstance} onTokenChange={setCaptchaToken} />
                 <button 
                   type="submit"
-                  disabled={resetLoading || !email || !validateEmail(email) || cooldownRemaining > 0}
+                  disabled={resetLoading || captchaVerifying || !captchaToken || !email || !validateEmail(email) || cooldownRemaining > 0}
                   className="w-full py-3 bg-brand-primary hover:bg-brand-secondary text-white rounded-xl font-bold tracking-wider text-[12px] uppercase transition-all shadow-md active:scale-95 disabled:opacity-50 flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   {resetLoading ? (

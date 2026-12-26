@@ -33,6 +33,7 @@ import {
 } from "./lib/recordingLifecycleService.ts";
 import { createRecordingCommentTransactionally } from "./lib/recordingCommentService.ts";
 import { registerRecordingArchiveRoutes } from "./lib/recordingArchiveRoutes.ts";
+import { registerRecaptchaRoutes } from "./lib/recaptchaRoutes.ts";
 import {
   resolveMeetingTranscriptForReport,
   collectMeetingLinkedTasks,
@@ -952,6 +953,9 @@ async function startServer() {
   void approvedVercelOrigins;
 
   app.use(createCorsMiddleware(process.env.NODE_ENV || '', customOrigins));
+
+  // Visible reCAPTCHA Enterprise checkbox assessment endpoint.
+  registerRecaptchaRoutes(app);
 
   // Logging middleware for debugging (sanitizes query parameters to prevent token/secret leakage in logs)
   app.use((req, res, next) => {
