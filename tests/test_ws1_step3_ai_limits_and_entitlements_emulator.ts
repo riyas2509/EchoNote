@@ -556,7 +556,7 @@ async function main() {
     // =========================================================================
     console.log('\n--- 4. Subscription Entitlement Resolution ---');
     assert((await assertManualTranscriptionAllowed(db, proUid)).allowed === true, 'Valid active Pro subscription allowed');
-    assert((await assertManualTranscriptionAllowed(db, freeUid)).allowed === false, 'Free plan denied manual transcription');
+    assert((await assertManualTranscriptionAllowed(db, freeUid)).allowed === true, 'Free plan allowed manual audio upload');
     assert((await assertManualTranscriptionAllowed(db, expiredUid)).allowed === false, 'Expired subscription denied manual transcription');
     assert((await assertManualTranscriptionAllowed(db, cancelledPaidThruUid)).allowed === false, 'Cancelled subscription (even future periodEnd) downgraded to free per webhook policy');
 

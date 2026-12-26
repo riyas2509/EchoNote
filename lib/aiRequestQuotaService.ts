@@ -2,7 +2,7 @@
  * lib/aiRequestQuotaService.ts
  *
  * Server-authoritative AI Request Quota (`thinkingLimit` / `aiRequestLimit`) and
- * Manual Transcription Entitlement enforcement (`Free` = auto-only, `Paid` = auto + manual).
+ * Manual transcription entitlement enforcement (manual uploads are available on all plans; microphone capture is separately gated in the client).
  *
  * Security & Accounting Invariants:
  * 1. Never trusts client-supplied plan names, usage totals, limits, or entitlement flags.
@@ -330,7 +330,9 @@ export async function resolveAuthoritativeUserEntitlement(
   }
 
   const effectivePlan = evalRes.effectivePlan;
-  const manualTranscriptionAllowed = PAID_PLANS.has(effectivePlan);
+  // Manual file uploads are allowed on every active plan. Microphone capture is a
+  // separate capability and is gated by the UI before requesting browser media.
+  const manualTranscriptionAllowed = true;
   const thinkingLimit = PLAN_FEATURES[effectivePlan].thinkingLimit;
 
   return {
@@ -359,16 +361,6 @@ export async function assertManualTranscriptionAllowed(
       status: failure.status,
       code: failure.code,
       message: failure.message,
-    };
-  }
-
-  if (!entRes.entitlement.manualTranscriptionAllowed) {
-    return {
-      allowed: false,
-      status: 403,
-      code: 'MANUAL_TRANSCRIPTION_NOT_ALLOWED',
-      message:
-        'Manual transcription requires a paid plan (Pro, Team, or Enterprise). Free plan supports automated Drive and Zoom transcription only.',
     };
   }
 
