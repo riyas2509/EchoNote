@@ -534,6 +534,10 @@ export const TEST_SUITES: TestSuiteDefinition[] = [
     name: 'Organization Usage Aggregation Tenant Isolation',
     filePath: 'tests/test_organization_usage_aggregation.ts',
   },
+  {
+    name: 'Production Speaker Route Registration',
+    filePath: 'tests/test_speaker_route_server_registration.ts',
+  },
 ];
 
 /**
