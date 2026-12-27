@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, BarChart3, CalendarDays, FileAudio, Hash, RefreshCw, Search, Users } from 'lucide-react';
 import { auth } from '../firebase';
+import { apiFetch } from '../lib/apiClient';
 import type { MeetingKeywordIntelligence, MeetingKeywordRecord } from '../types';
 
 type IntelligenceRecording = {
@@ -71,13 +72,11 @@ export const KeywordIntelligenceDashboard: React.FC<KeywordIntelligenceDashboard
     try {
       const user = auth.currentUser;
       if (!user) throw new Error('Sign in to view persistent keyword intelligence.');
-      const token = await user.getIdToken();
       const params = new URLSearchParams({ limit: '100' });
       if (cursor) params.set('cursor', cursor);
       if (scopeProjectId.trim()) params.set('projectId', scopeProjectId.trim());
-      const response = await fetch(`/api/keyword-intelligence/recordings?${params.toString()}`, {
+      const response = await apiFetch(`/api/keyword-intelligence/recordings?${params.toString()}`, {
         method: 'GET',
-        headers: { Authorization: `Bearer ${token}` },
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) {
