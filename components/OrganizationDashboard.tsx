@@ -571,11 +571,8 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
     let missingProjectCount = 0;
     let organizationMismatchCount = 0;
     let ambiguousProjectCount = 0;
-    let recordingCount = 0;
-    let completedRecordingCount = 0;
-    let validDurationCount = 0;
-    let listenerErrorCount = 0;
     const projectMinutes: Record<string, number> = {};
+    const projectStats: Record<string, { recordingCount: number; completedRecordingCount: number; validDurationCount: number; listenerError: boolean }> = {};
     const loadedProjectIds = new Set<string>();
 
     departments.forEach(department => {
@@ -613,10 +610,10 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
         organizationMismatchCount,
         ambiguousProjectCount,
         queriedProjectCount: eligibleProjectIds.length,
-        recordingCount,
-        completedRecordingCount,
-        validDurationCount,
-        listenerErrorCount,
+        recordingCount: Object.values(projectStats).reduce((total, stats) => total + stats.recordingCount, 0),
+        completedRecordingCount: Object.values(projectStats).reduce((total, stats) => total + stats.completedRecordingCount, 0),
+        validDurationCount: Object.values(projectStats).reduce((total, stats) => total + stats.validDurationCount, 0),
+        listenerErrorCount: Object.values(projectStats).filter(stats => stats.listenerError).length,
       });
     };
 
@@ -656,19 +653,22 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
             isTrimmedVersion?: boolean;
             deletedAt?: string | null;
           });
-          recordingCount = eligibleProjectIds.reduce((total, id) => total + (id === projectId ? docs.length : 0), recordingCount);
           const canonicalCompleted = docs.filter(recording =>
             recording.status === 'completed' &&
             recording.isTrimmedVersion !== true &&
             !recording.deletedAt
           );
-          completedRecordingCount = eligibleProjectIds.reduce((total, id) => total + (id === projectId ? canonicalCompleted.length : 0), completedRecordingCount);
           const validDurations = canonicalCompleted.filter(recording =>
             typeof recording.duration === 'number' &&
             Number.isFinite(recording.duration) &&
             recording.duration >= 0
           );
-          validDurationCount = eligibleProjectIds.reduce((total, id) => total + (id === projectId ? validDurations.length : 0), validDurationCount);
+          projectStats[projectId] = {
+            recordingCount: docs.length,
+            completedRecordingCount: canonicalCompleted.length,
+            validDurationCount: validDurations.length,
+            listenerError: false,
+          };
           const completedSeconds = validDurations.reduce((total, recording) => total + recording.duration!, 0);
           projectMinutes[projectId] = completedSeconds / 60;
           loadedProjectIds.add(projectId);
@@ -676,7 +676,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
         },
         error => {
           if (disposed) return;
-          listenerErrorCount++;
+          projectStats[projectId] = { recordingCount: 0, completedRecordingCount: 0, validDurationCount: 0, listenerError: true };
           console.error('[OrganizationDashboard] Unable to load project recording metrics:', {
             projectId,
             code: error?.code || 'unknown'
