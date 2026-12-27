@@ -1282,9 +1282,11 @@ async function startServer() {
       const providerAuth: any = tenantId
         ? baseAuth.tenantManager().authForTenant(tenantId)
         : baseAuth;
-      const method = protocol === 'SAML'
-        ? providerAuth.getSAMLProviderConfig
-        : providerAuth.getOIDCProviderConfig;
+      const method = providerId === 'microsoft.com' || providerId === 'google.com'
+        ? providerAuth.getProviderConfig
+        : protocol === 'SAML'
+          ? providerAuth.getSAMLProviderConfig
+          : providerAuth.getOIDCProviderConfig;
       if (typeof method !== 'function') {
         identityProviderReadinessCache.set(cacheKey, { expiresAt: Date.now() + 30_000, configured: null });
         return null;
@@ -1453,10 +1455,10 @@ async function startServer() {
       );
       const ssoProviderReady = providerReadiness === true;
       const providerReadinessError = providerReadiness === null;
-      const effectiveSsoConfigurationError = ssoConfigurationError || (ssoEnforced && !ssoProviderReady);
+      let effectiveSsoConfigurationError = ssoConfigurationError || (ssoEnforced && !ssoProviderReady);
       if (!ssoEnforced && !effectiveSsoConfigurationError && !ssoProviderReady) {
         allowedMethods = allowedMethods.filter(method => method !== 'sso');
-        if (allowedMethods.length === 0) allowedMethods = ['password'];
+        if (allowedMethods.length === 0) effectiveSsoConfigurationError = true;
       }
 
       return res.json({
