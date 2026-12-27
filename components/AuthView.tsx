@@ -598,6 +598,11 @@ const AuthView: React.FC<AuthViewProps> = ({
       return;
     }
 
+    if (!authDiscovery.ssoProviderReady) {
+      setError(authDiscovery.ssoErrorMessage || "Your organization's identity provider is not configured in Google Identity Platform.");
+      return;
+    }
+
     setError('');
     setSuccess('');
     setSsoLoading(authDiscovery.ssoProtocol?.toLowerCase() || 'enterprise');
@@ -936,8 +941,8 @@ const AuthView: React.FC<AuthViewProps> = ({
     e.preventDefault();
     if (!auth || loading) return;
 
-    if (authDiscovery?.authMode === 'enterprise' && authDiscovery.ssoEnforced && !authDiscovery.ssoProviderReady) {
-      setError(authDiscovery.ssoErrorMessage || "Your organization requires SSO, but its identity provider is not ready. Contact your administrator.");
+    if (authDiscovery?.authMode === 'enterprise' && !authDiscovery.allowedAuthMethods.includes('password')) {
+      setError("Password-based registration is not enabled for your organization's verified domain. Use an enabled authentication method or contact your administrator.");
       return;
     }
 
