@@ -78,6 +78,21 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { RecaptchaCheckbox } from './RecaptchaCheckbox';
 
+
+const AUTH_STEP_TIMEOUT_MS = 20000;
+
+function withAuthTimeout<T>(operation: Promise<T>, step: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timeout = window.setTimeout(() => {
+      reject(new Error(`${step} timed out. Please retry. If this continues, contact support.`));
+    }, AUTH_STEP_TIMEOUT_MS);
+    operation.then(
+      (value) => { window.clearTimeout(timeout); resolve(value); },
+      (error) => { window.clearTimeout(timeout); reject(error); }
+    );
+  });
+}
+
 function formatAuthError(err: any, fallbackMessage: string = 'Authentication failed.'): string {
   if (!err) return fallbackMessage;
   const code = err.code || '';
@@ -640,7 +655,7 @@ const AuthView: React.FC<AuthViewProps> = ({
   // Sign In Flow (Email & Password)
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!auth) return;
+    if (!auth || loading) return;
 
     setError('');
     setSuccess('');
@@ -650,43 +665,35 @@ const AuthView: React.FC<AuthViewProps> = ({
       setError('Please enter a valid work email address.');
       return;
     }
-
     if (!password) {
       setError('Please enter your password.');
       return;
     }
-
-    // SSO Enforcement Check
     if (authDiscovery?.authMode === 'enterprise' && authDiscovery.ssoEnforced) {
       setError(`Single Sign-On (SSO) is enforced for ${authDiscovery.organizationName || 'your organization'}. Please sign in using Organization SSO.`);
       return;
     }
 
-    try {
-      await ensureFirebaseRecaptchaConfig();
-    } catch (recaptchaConfigError) {
-      console.error('[Firebase reCAPTCHA] Configuration initialization failed:', recaptchaConfigError);
-      setError('Firebase security verification could not initialize. Please refresh and try again.');
-      return;
-    }
-
-    if (!(await verifyCaptchaBeforeAuth())) return;
-
+    // Start the visible loading state before any asynchronous security initialization.
     setLoading(true);
     try {
-      await signInWithEmailAndPassword(auth, trimmedEmail, password);
+      await withAuthTimeout(ensureFirebaseRecaptchaConfig(), 'Firebase security initialization');
+      if (!(await verifyCaptchaBeforeAuth())) return;
+
+      await withAuthTimeout(
+        signInWithEmailAndPassword(auth, trimmedEmail, password),
+        'Firebase sign-in'
+      );
       toast.success('Signed in successfully!');
     } catch (err: any) {
-      console.error("Sign In Error:", err);
+      console.error('[Auth] Sign-in flow failed:', err);
       if (err.code === 'auth/multi-factor-auth-required') {
         const resolver = getMultiFactorResolver(auth, err);
         setMfaResolver(resolver);
         setMfaChallengeCode('');
         setError('');
         toast.info('Two-Factor Authentication required. Enter the code from your authenticator app.');
-        return;
-      }
-      if (err.code === 'auth/unauthorized-domain') {
+      } else if (err.code === 'auth/unauthorized-domain') {
         setError(formatAuthError(err));
       } else if (err.code === 'auth/user-not-found' || err.code === 'auth/wrong-password' || err.code === 'auth/invalid-credential') {
         setError('Incorrect email or password.');
@@ -698,6 +705,8 @@ const AuthView: React.FC<AuthViewProps> = ({
         setError('This user account has been disabled by an administrator.');
       } else if (err.code === 'auth/network-request-failed') {
         setError('Network error. Please verify your connection.');
+      } else if (/reCAPTCHA|recaptcha|site key/i.test(err.message || '')) {
+        setError('Firebase reCAPTCHA could not initialize. The visible checkbox passed, but Firebase Authentication rejected its own security configuration. Please retry; if it persists, the Firebase Identity Platform reCAPTCHA site-key configuration needs correction.');
       } else {
         setError(formatAuthError(err, 'Failed to sign in. Please try again.'));
       }
@@ -920,74 +929,42 @@ const AuthView: React.FC<AuthViewProps> = ({
   // Sign Up Flow (Registration with Name, Email, Password, Verification)
   const handleSignUp = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!auth) return;
+    if (!auth || loading) return;
 
     setError('');
     setSuccess('');
-
     const trimmedName = name.trim();
     const trimmedEmail = email.trim();
-
-    if (!trimmedName) {
-      setError('Please enter your full name.');
-      return;
-    }
-
-    if (!trimmedEmail || !validateEmail(trimmedEmail)) {
-      setError('Please enter a valid work email address.');
-      return;
-    }
-
-    if (password.length < 8) {
-      setError('Password must be at least 8 characters long.');
-      return;
-    }
-
-    if (password !== confirmPassword) {
-      setError('Passwords do not match. Please re-enter your password.');
-      return;
-    }
-
-    // SSO Enforcement Check for registration
+    if (!trimmedName) { setError('Please enter your full name.'); return; }
+    if (!trimmedEmail || !validateEmail(trimmedEmail)) { setError('Please enter a valid work email address.'); return; }
+    if (password.length < 8) { setError('Password must be at least 8 characters long.'); return; }
+    if (password !== confirmPassword) { setError('Passwords do not match. Please re-enter your password.'); return; }
     if (authDiscovery?.authMode === 'enterprise' && authDiscovery.ssoEnforced) {
       setError(`${authDiscovery.organizationName || 'Your organization'} enforces Single Sign-On (SSO). Please continue with Organization SSO to activate your account.`);
       return;
     }
 
-    try {
-      await ensureFirebaseRecaptchaConfig();
-    } catch (recaptchaConfigError) {
-      console.error('[Firebase reCAPTCHA] Configuration initialization failed:', recaptchaConfigError);
-      setError('Firebase security verification could not initialize. Please refresh and try again.');
-      return;
-    }
-
-    if (!(await verifyCaptchaBeforeAuth())) return;
-
     setLoading(true);
     try {
-      const result = await createUserWithEmailAndPassword(auth, trimmedEmail, password);
-      const user = result.user;
+      await withAuthTimeout(ensureFirebaseRecaptchaConfig(), 'Firebase security initialization');
+      if (!(await verifyCaptchaBeforeAuth())) return;
 
-      // Update Auth Profile Display Name
-      await updateProfile(user, {
-        displayName: trimmedName
-      });
-
-      // Send Email Verification
+      const result = await withAuthTimeout(
+        createUserWithEmailAndPassword(auth, trimmedEmail, password),
+        'Firebase account creation'
+      );
+      await withAuthTimeout(updateProfile(result.user, { displayName: trimmedName }), 'Profile setup');
       try {
-        await sendEmailVerification(user);
+        await withAuthTimeout(sendEmailVerification(result.user), 'Verification email delivery');
         toast.info('Verification email sent! Please check your inbox.');
       } catch (verErr) {
-        console.warn("⚠️ Email verification sending notice:", verErr);
+        console.warn('Email verification sending notice:', verErr);
       }
-
-      // Server-side bootstrap-profile in FirebaseProvider is the single provisioning authority.
       setSuccess('Account created successfully! Logging you in...');
       toast.success('Welcome to EchoNote!');
     } catch (err: any) {
+      console.error('[Auth] Sign-up flow failed:', err);
       if (err.code === 'auth/email-already-in-use') {
-        // Avoid confirming whether an email address is registered.
         setError('Unable to create an account with these details. If you already have an account, try signing in.');
       } else if (err.code === 'auth/unauthorized-domain') {
         setError(formatAuthError(err));
@@ -999,11 +976,12 @@ const AuthView: React.FC<AuthViewProps> = ({
         setError('Email/password registration is not enabled.');
       } else if (err.code === 'auth/network-request-failed') {
         setError('Network error. Please check your internet connection.');
+      } else if (/reCAPTCHA|recaptcha|site key/i.test(err.message || '')) {
+        setError('Firebase reCAPTCHA could not initialize. The visible checkbox passed, but Firebase Authentication rejected its own security configuration. Please retry; if it persists, the Firebase Identity Platform reCAPTCHA site-key configuration needs correction.');
       } else if (err.code === 'permission-denied') {
-        console.warn("⚠️ Firestore profile setup permission notice (relying on server provisioning):", err);
+        console.warn('Firestore profile setup permission notice (relying on server provisioning):', err);
         setSuccess('Account created! Initializing workspace...');
       } else {
-        console.warn("⚠️ Sign Up error:", err?.message || err);
         setError(formatAuthError(err, 'Failed to create account. Please try again.'));
       }
     } finally {
