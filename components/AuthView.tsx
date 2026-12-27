@@ -2482,15 +2482,21 @@ const AuthView: React.FC<AuthViewProps> = ({
                         : (authDiscovery.ssoProviderReady ? "Your organization offers Single Sign-On." : "Your domain is verified; SSO is not configured yet.")}
                     </p>
 
-                    <button
-                      type="button"
-                      disabled={ssoLoading !== null}
-                      onClick={handleEnterpriseSsoAction}
-                      className="w-full mt-2 py-2.5 bg-brand-primary hover:bg-brand-secondary text-white rounded-xl font-bold tracking-wider text-[11px] uppercase transition-all flex items-center justify-center gap-2 cursor-pointer"
-                    >
-                      {ssoLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Key className="w-3.5 h-3.5 text-amber-300" />}
-                      <span>Join with Organization SSO</span>
-                    </button>
+                    {authDiscovery.ssoProviderReady ? (
+                      <button
+                        type="button"
+                        disabled={ssoLoading !== null}
+                        onClick={handleEnterpriseSsoAction}
+                        className="w-full mt-2 py-2.5 bg-brand-primary hover:bg-brand-secondary text-white rounded-xl font-bold tracking-wider text-[11px] uppercase transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                      >
+                        {ssoLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Key className="w-3.5 h-3.5 text-amber-300" />}
+                        <span>Join with Organization SSO</span>
+                      </button>
+                    ) : authDiscovery.ssoEnforced ? (
+                      <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-3">
+                        SSO is required but its provider is not configured in Google Identity Platform. An administrator must complete the configuration before sign-in or registration can continue.
+                      </p>
+                    ) : null}
                   </div>
                 )}
 
