@@ -33,6 +33,7 @@ import {
 } from "./lib/recordingLifecycleService.ts";
 import { createRecordingCommentTransactionally } from "./lib/recordingCommentService.ts";
 import { registerRecordingArchiveRoutes } from "./lib/recordingArchiveRoutes.ts";
+import { registerSpeakerRoutes } from "./lib/speakerRoutes.ts";
 import { registerRecaptchaRoutes } from "./lib/recaptchaRoutes.ts";
 import {
   resolveMeetingTranscriptForReport,
@@ -9234,6 +9235,15 @@ If you did not expect this invitation, you can safely ignore this email.
     }
     return result;
   };
+
+  // Mount meeting-local speaker identity updates on the production API application.
+  registerSpeakerRoutes({
+    app,
+    db,
+    requireAuth,
+    authorizeRecordingAccess,
+    recordAuthAuditEvent,
+  });
 
   // Batch 3A: Mount published chunked transcript pagination consumer (preserving requireAuth & authorizeRecordingAccess)
   registerTranscriptPaginationRoutes({
