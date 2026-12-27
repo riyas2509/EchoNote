@@ -1451,6 +1451,10 @@ async function startServer() {
         allowedMethods = allowedMethods.filter(method => method !== 'sso');
         if (allowedMethods.length === 0) effectiveSsoConfigurationError = true;
       }
+      const fallbackAuthMethods = allowedMethods.filter(method => method !== 'sso');
+      const fallbackAuthLabel = fallbackAuthMethods.length
+        ? fallbackAuthMethods.map(method => method === 'password' ? 'password' : method === 'google' ? 'Google' : 'Microsoft').join(', ')
+        : '';
 
       return res.json({
         authMode: "enterprise",
@@ -1468,11 +1472,13 @@ async function startServer() {
         ssoProviderReady,
         ssoConfigurationError: effectiveSsoConfigurationError,
         ssoErrorMessage: effectiveSsoConfigurationError
-          ? "Your organization requires Single Sign-On, but its identity provider is not configured or could not be verified in Google Identity Platform. Contact your organization administrator."
+          ? ssoEnforced
+            ? "Your organization requires Single Sign-On, but its identity provider is not configured or could not be verified in Google Identity Platform. Contact your organization administrator."
+            : "Your organization's permitted authentication methods are not currently available. Contact your organization administrator."
           : providerReadinessError
-            ? "Your organization's SSO provider could not be verified. Password sign-in remains available while an administrator checks the configuration."
+            ? `Your organization's SSO provider could not be verified. Use the permitted sign-in method(s): ${fallbackAuthLabel}.`
             : !ssoProviderReady
-              ? "Your domain is verified, but Single Sign-On is not configured in Google Identity Platform. Password sign-in remains available."
+              ? `Your domain is verified, but Single Sign-On is not configured in Google Identity Platform. You can use: ${fallbackAuthLabel}.`
               : undefined,
         allowedAuthMethods: allowedMethods,
         rawAllowedAuthMethods: sec.allowedAuthMethods || undefined,
