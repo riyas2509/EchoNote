@@ -1,6 +1,5 @@
 export interface IdentityPlatformAuthLike {
   getProviderConfig?: (providerId: string) => Promise<{ enabled?: boolean }>;
-  getProviderConfig?: (providerId: string) => Promise<{ enabled?: boolean }>;
 }
 
 /**
