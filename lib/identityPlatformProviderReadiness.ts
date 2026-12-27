@@ -2,8 +2,7 @@ export type IdentityProviderProtocol = "OIDC" | "SAML";
 
 export interface IdentityPlatformAuthLike {
   getProviderConfig?: (providerId: string) => Promise<{ enabled?: boolean }>;
-  getOIDCProviderConfig?: (providerId: string) => Promise<{ enabled?: boolean }>;
-  getSAMLProviderConfig?: (providerId: string) => Promise<{ enabled?: boolean }>;
+  getProviderConfig?: (providerId: string) => Promise<{ enabled?: boolean }>;
 }
 
 /**
@@ -19,11 +18,7 @@ export async function verifyIdentityPlatformProvider(
   const cleanProviderId = String(providerId || "").trim();
   if (!cleanProviderId) return false;
 
-  const method = cleanProviderId === "microsoft.com" || cleanProviderId === "google.com"
-    ? auth.getProviderConfig
-    : protocol === "SAML"
-      ? auth.getSAMLProviderConfig
-      : auth.getOIDCProviderConfig;
+  const method = auth.getProviderConfig;
 
   if (typeof method !== "function") return null;
 
