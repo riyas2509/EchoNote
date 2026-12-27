@@ -66,7 +66,7 @@ export async function aggregateOrganizationUsage(
       continue;
     }
     const user = userDoc.data() || {};
-    const value = finiteNonNegative(user.monthlyMinutesUsed ?? user.minutesUsed);
+    const value = finiteNonNegative(user.monthlyMinutesUsed ?? user.minutesUsed ?? 0);
     if (value === null) memberCountComplete = false;
     else monthlyMinutesUsed += value;
   }
