@@ -3955,7 +3955,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                         <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${
                           ssoStatus === 'enabled' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'
                         }`}>
-                          {ssoStatus === 'enabled' ? 'Active' : 'Disabled'}
+                          {(ssoProtocol === 'OIDC' ? oidcProviderMeta?.identityPlatformStatus === 'synced' && oidcProviderMeta?.enabled : samlProviderMeta?.identityPlatformStatus === 'synced' && samlProviderMeta?.enabled) ? 'Provider Ready' : ssoStatus === 'disabled' ? 'Disabled' : 'Not Configured'}
                         </span>
                       </div>
                       <div className="flex items-center justify-between text-[11px]">
