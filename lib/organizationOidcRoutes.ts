@@ -90,7 +90,8 @@ export function registerOrganizationOidcRoutes(app: express.Express, db: admin.f
 
         try {
           await providerAuth.getProviderConfig(providerId);
-          await providerAuth.updateProviderConfig(providerId, providerOptions);
+          const { providerId: _providerId, ...updateOptions } = providerOptions;
+          await providerAuth.updateProviderConfig(providerId, updateOptions);
         } catch (lookupError: any) {
           if (!isMissingProviderError(lookupError)) throw lookupError;
           await providerAuth.createProviderConfig(providerOptions);
