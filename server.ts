@@ -36,6 +36,7 @@ import { registerRecordingArchiveRoutes } from "./lib/recordingArchiveRoutes.ts"
 import { registerSpeakerRoutes } from "./lib/speakerRoutes.ts";
 import { registerOrganizationUsageRoutes } from "./lib/organizationUsageRoutes.ts";
 import { registerOrganizationSamlRoutes } from "./lib/organizationSamlRoutes.ts";
+import { registerOrganizationOidcRoutes } from "./lib/organizationOidcRoutes.ts";
 import { verifyIdentityPlatformProvider } from "./lib/identityPlatformProviderReadiness.ts";
 import { registerRecaptchaRoutes } from "./lib/recaptchaRoutes.ts";
 import {
@@ -9323,6 +9324,8 @@ If you did not expect this invitation, you can safely ignore this email.
   });
 
   registerOrganizationSamlRoutes(app, db);
+
+  registerOrganizationOidcRoutes(app, db);
 
   // Batch 3A: Mount published chunked transcript pagination consumer (preserving requireAuth & authorizeRecordingAccess)
   registerTranscriptPaginationRoutes({
