@@ -1813,7 +1813,7 @@ export function registerOrganizationSecurityRoutes(
           "securitySettings.entraClientId": typeof body.entraClientId === "string" ? body.entraClientId.trim() : "",
           "securitySettings.enforceSso": Boolean(body.enforceSso),
           "securitySettings.ssoStatus": body.ssoStatus === "enabled" ? "enabled" : "disabled",
-          "securitySettings.ssoProtocol": body.ssoProtocol === "oidc" ? "oidc" : "saml",
+          "securitySettings.ssoProtocol": String(body.ssoProtocol || "OIDC").toUpperCase() === "OIDC" ? "OIDC" : "SAML",
           "securitySettings.ssoIdpUrl": typeof body.ssoIdpUrl === "string" ? body.ssoIdpUrl.trim() : "",
           "securitySettings.samlStatus": body.samlStatus === "enabled" ? "enabled" : "disabled",
           "securitySettings.samlEntityId": typeof body.samlEntityId === "string" ? body.samlEntityId.trim() : "",
