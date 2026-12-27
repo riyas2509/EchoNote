@@ -2364,7 +2364,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     <div className="flex h-full items-center justify-center text-slate-400 text-sm italic">
                       No departments created yet. Go to the Departments tab to create one.
                     </div>
-                  ) : Object.values(departmentRecordingMinutes).some(minutes => minutes > 0) ? (
+                  ) : Object.keys(departmentRecordingMinutes).some(departmentId => departmentRecordingMinutes[departmentId] > 0) ? (
                     <ResponsiveContainer width="100%" height="100%">
                       <BarChart data={departments.map(department => ({
                         name: department.name,
