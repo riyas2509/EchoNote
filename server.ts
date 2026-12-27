@@ -34,6 +34,7 @@ import {
 import { createRecordingCommentTransactionally } from "./lib/recordingCommentService.ts";
 import { registerRecordingArchiveRoutes } from "./lib/recordingArchiveRoutes.ts";
 import { registerSpeakerRoutes } from "./lib/speakerRoutes.ts";
+import { registerOrganizationUsageRoutes } from "./lib/organizationUsageRoutes.ts";
 import { registerRecaptchaRoutes } from "./lib/recaptchaRoutes.ts";
 import {
   resolveMeetingTranscriptForReport,
@@ -9243,6 +9244,13 @@ If you did not expect this invitation, you can safely ignore this email.
     requireAuth,
     authorizeRecordingAccess,
     recordAuthAuditEvent,
+  });
+
+  registerOrganizationUsageRoutes({
+    app,
+    db,
+    requireAuth,
+    requireOrgAdmin: requireOrgRole(db, "org_admin"),
   });
 
   // Batch 3A: Mount published chunked transcript pagination consumer (preserving requireAuth & authorizeRecordingAccess)
