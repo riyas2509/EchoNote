@@ -516,6 +516,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
     monthlyMinutesUsed: number | null;
     aiRequestsProcessed: number;
     aiTokensProcessed: number;
+    monthlyAiCost: number;
     recordedAudioBytes: number | null;
     recordedAudioInventoryComplete: boolean;
     memberCountComplete: boolean;
@@ -1038,6 +1039,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
             monthlyMinutesUsed: number | null;
             aiRequestsProcessed: number;
             aiTokensProcessed: number;
+            monthlyAiCost: number;
             recordedAudioBytes: number | null;
             recordedAudioInventoryComplete: boolean;
             memberCountComplete: boolean;
@@ -2497,12 +2499,13 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
           {activeTab === 'analytics' && (() => {
             // Analytics Calculations
             const totalMembers = orgMembers.length;
-            const monthlyAiCost = typeof organization?.monthlyAiCost === 'number' ? organization.monthlyAiCost : null;
-            const monthlyRevenue = typeof organization?.monthlyRevenue === 'number' ? organization.monthlyRevenue : null;
-            const apiCost = typeof organization?.apiCost === 'number' ? organization.apiCost : null;
-            const minutesUsed = typeof organization?.monthlyMinutesUsed === 'number' ? organization.monthlyMinutesUsed : null;
-            const thinkingRequests = typeof organization?.thinkingEngineUsage === 'number' ? organization.thinkingEngineUsage : null;
-            const storageUsedBytes = typeof organization?.storageUsed === 'number' ? organization.storageUsed : null;
+            const monthlyAiCost = organizationUsage?.monthlyAiCost ?? null;
+            // Revenue and API infrastructure cost have no verified organization-level source yet.
+            const monthlyRevenue: number | null = null;
+            const apiCost: number | null = null;
+            const minutesUsed = organizationUsage?.monthlyMinutesUsed ?? null;
+            const thinkingRequests = organizationUsage?.aiRequestsProcessed ?? null;
+            const storageUsedBytes = organizationUsage?.recordedAudioBytes ?? null;
             const storageUsedGB = storageUsedBytes === null ? null : (storageUsedBytes / (1024 * 1024 * 1024)).toFixed(2);
 
             const aiCostPerUser = monthlyAiCost === null ? null : (totalMembers > 0 ? (monthlyAiCost / totalMembers) : 0).toFixed(2);
