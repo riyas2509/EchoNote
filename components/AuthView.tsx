@@ -419,6 +419,10 @@ const AuthView: React.FC<AuthViewProps> = ({
   // SSO Execution Handlers
   const handleGoogleSso = async () => {
     if (!auth) return;
+    if (authDiscovery?.authMode === 'enterprise' && !authDiscovery.allowedAuthMethods.includes('google')) {
+      setError("Google sign-in is not enabled by your organization's authentication policy.");
+      return;
+    }
     setError('');
     setSuccess('');
     setSsoLoading('google');
@@ -440,6 +444,10 @@ const AuthView: React.FC<AuthViewProps> = ({
 
   const handleMicrosoftSso = async () => {
     if (!auth) return;
+    if (authDiscovery?.authMode === 'enterprise' && !authDiscovery.allowedAuthMethods.includes('microsoft')) {
+      setError("Microsoft sign-in is not enabled by your organization's authentication policy.");
+      return;
+    }
     setError('');
     setSuccess('');
     setSsoLoading('microsoft');
