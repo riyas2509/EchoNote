@@ -1969,9 +1969,10 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       setDecisionHistoryList(docs);
       setDecisionCount(snapshot.size);
     }, (err) => {
-      console.warn("Could not listen to decisionHistory, fallback count:", err);
-      // Fallback for demo or offline state
-      setDecisionCount(activeProject.name.toLowerCase() === 'general' ? 2 : 0);
+      console.warn("Could not listen to decisionHistory for the selected project:", err);
+      // A failed read is unknown, not an empty collection and never a fabricated count.
+      setDecisionHistoryList([]);
+      setDecisionCount(0);
     });
 
     return () => unsubscribe();
