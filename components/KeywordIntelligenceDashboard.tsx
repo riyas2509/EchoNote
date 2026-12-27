@@ -20,6 +20,21 @@ type IntelligenceRecording = {
 type FeedResponse = {
   recordings: IntelligenceRecording[];
   pagination: { limit: number; hasMore: boolean; nextCursor: string | null };
+  diagnostics?: {
+    scanned: number;
+    deleted: number;
+    frozen: number;
+    inaccessible: number;
+    scopeMismatch: number;
+    purgeGuarded: number;
+    missing_intelligence: number;
+    pending: number;
+    failed: number;
+    status_incomplete: number;
+    transcript_version_mismatch: number;
+    invalid_content_hash: number;
+    content_hash_mismatch: number;
+  };
   scope: { type: 'personal' | 'project'; projectId?: string };
 };
 
@@ -55,6 +70,7 @@ export const KeywordIntelligenceDashboard: React.FC<KeywordIntelligenceDashboard
   const [recordings, setRecordings] = useState<IntelligenceRecording[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
+  const [feedDiagnostics, setFeedDiagnostics] = useState<FeedResponse['diagnostics']>();
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -90,6 +106,7 @@ export const KeywordIntelligenceDashboard: React.FC<KeywordIntelligenceDashboard
       setRecordings((current) => append ? [...current, ...data.recordings] : data.recordings);
       setNextCursor(data.pagination.nextCursor);
       setHasMore(data.pagination.hasMore);
+      setFeedDiagnostics(data.diagnostics);
     } catch (loadError: any) {
       if (generation === requestGeneration.current) {
         setError(loadError?.message || 'Unable to load keyword intelligence.');
@@ -107,6 +124,7 @@ export const KeywordIntelligenceDashboard: React.FC<KeywordIntelligenceDashboard
     setRecordings([]);
     setNextCursor(null);
     setHasMore(false);
+    setFeedDiagnostics(undefined);
     void loadPage();
     return () => { requestGeneration.current++; };
   }, [loadPage]);
@@ -217,6 +235,14 @@ export const KeywordIntelligenceDashboard: React.FC<KeywordIntelligenceDashboard
             <AlertCircle size={18} className="mt-0.5 shrink-0" />
             <div><p className="font-semibold">Keyword intelligence could not be loaded</p><p className="mt-1">{error}</p></div>
           </div>
+        )}
+
+        {!loading && !error && feedDiagnostics && recordings.length === 0 && (
+          <section role="status" className="rounded-xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-950">
+            <h2 className="font-semibold">No verified keyword records in this page</h2>
+            <p className="mt-1 text-amber-900">Scanned {feedDiagnostics.scanned} recordings. {feedDiagnostics.pending} are awaiting keyword analysis, {feedDiagnostics.failed} have failed analysis, {feedDiagnostics.missing_intelligence} have no saved keyword intelligence, and {feedDiagnostics.transcript_version_mismatch + feedDiagnostics.invalid_content_hash + feedDiagnostics.content_hash_mismatch + feedDiagnostics.status_incomplete} have provenance that needs investigation.</p>
+            <p className="mt-2 text-xs text-amber-900">Deleted, frozen, inaccessible and purge-guarded recordings are excluded for safety. No unverified keyword data is displayed.</p>
+          </section>
         )}
 
         {loading ? (
