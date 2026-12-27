@@ -528,6 +528,8 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   } | null>(null);
 
   const [departments, setDepartments] = useState<Department[]>([]);
+  const [departmentRecordingMinutes, setDepartmentRecordingMinutes] = useState<Record<string, number>>({});
+  const [departmentRecordingDataReady, setDepartmentRecordingDataReady] = useState(false);
   const [orgMembers, setOrgMembers] = useState<OrgMember[]>([]);
   const [monthlyTrends, setMonthlyTrends] = useState<any[]>([]);
   const [invitations, setInvitations] = useState<OrgInvitation[]>([]);
@@ -543,6 +545,95 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   const [deptDesc, setDeptDesc] = useState('');
   const [deptProjects, setDeptProjects] = useState<string[]>([]);
   const [deptBudgetLimit, setDeptBudgetLimit] = useState('');
+
+  // Derive department transcription volume from completed, canonical recording records.
+  // Department documents are already scoped to the active organization; project ownership
+  // is checked again before any recording listener is attached.
+  useEffect(() => {
+    let disposed = false;
+    const unsubscribers: Array<() => void> = [];
+    setDepartmentRecordingDataReady(false);
+    setDepartmentRecordingMinutes({});
+
+    const projectDepartmentAssignments = new Map<string, string[]>();
+    const departmentById = new Map(departments.map(department => [department.id, department]));
+
+    departments.forEach(department => {
+      (Array.isArray(department.projectIds) ? department.projectIds : []).forEach(projectId => {
+        const project = projects.find(candidate => candidate.id === projectId);
+        const belongsToDepartmentOrganization =
+          Boolean(project) &&
+          (project!.organizationId === department.orgId || project!.orgId === department.orgId);
+        if (!belongsToDepartmentOrganization) return;
+        const assignedDepartments = projectDepartmentAssignments.get(projectId) || [];
+        assignedDepartments.push(department.id);
+        projectDepartmentAssignments.set(projectId, assignedDepartments);
+      });
+    });
+
+    const eligibleProjectIds = Array.from(projectDepartmentAssignments.entries())
+      .filter(([, departmentIds]) => departmentIds.length === 1)
+      .map(([projectId]) => projectId);
+
+    if (eligibleProjectIds.length === 0) {
+      setDepartmentRecordingDataReady(true);
+      return () => { disposed = true; };
+    }
+
+    const projectMinutes: Record<string, number> = {};
+    const publishDepartmentTotals = () => {
+      if (disposed) return;
+      const totals: Record<string, number> = {};
+      for (const [projectId, departmentIds] of projectDepartmentAssignments.entries()) {
+        if (departmentIds.length !== 1) continue;
+        const departmentId = departmentIds[0];
+        totals[departmentId] = (totals[departmentId] || 0) + (projectMinutes[projectId] || 0);
+      }
+      setDepartmentRecordingMinutes(totals);
+      setDepartmentRecordingDataReady(true);
+    };
+
+    eligibleProjectIds.forEach(projectId => {
+      const recordingsQuery = query(
+        collection(db, 'recordings'),
+        where('projectId', '==', projectId)
+      );
+      const unsubscribe = onSnapshot(
+        recordingsQuery,
+        snapshot => {
+          if (disposed) return;
+          const completedSeconds = snapshot.docs.reduce((total, recordingDoc) => {
+            const recording = recordingDoc.data() as {
+              status?: string;
+              duration?: number;
+              isTrimmedVersion?: boolean;
+              parentRecordingId?: string;
+            };
+            if (recording.status !== 'completed' || recording.isTrimmedVersion === true) return total;
+            if (typeof recording.duration !== 'number' || !Number.isFinite(recording.duration) || recording.duration < 0) return total;
+            return total + recording.duration;
+          }, 0);
+          projectMinutes[projectId] = completedSeconds / 60;
+          publishDepartmentTotals();
+        },
+        error => {
+          if (disposed) return;
+          console.error('[OrganizationDashboard] Unable to load project recording metrics:', {
+            projectId,
+            code: error?.code || 'unknown'
+          });
+          delete projectMinutes[projectId];
+          publishDepartmentTotals();
+        }
+      );
+      unsubscribers.push(unsubscribe);
+    });
+
+    return () => {
+      disposed = true;
+      unsubscribers.forEach(unsubscribe => unsubscribe());
+    };
+  }, [departments, projects]);
 
   // 2. Member Lists Search/Filter/Pagination
   const [memberSearch, setMemberSearch] = useState('');
@@ -2261,15 +2352,23 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
               <div className="bg-white border border-slate-200 p-6 rounded-3xl shadow-sm space-y-6">
                 <div>
                   <h3 className="text-sm font-black uppercase tracking-wider text-slate-900">Transcription Volume per Department</h3>
-                  <p className="text-xs text-slate-500 mt-0.5">Estimated storage and transcript allocation segmentations in Firestore</p>
+                  <p className="text-xs text-slate-500 mt-0.5">Completed recording duration aggregated from this organization's assigned projects</p>
                 </div>
                 
                 <div className="h-64 w-full">
-                  {departments.length > 0 ? (
+                  {!departmentRecordingDataReady ? (
+                    <div className="flex h-full items-center justify-center text-slate-400 text-sm italic">
+                      Loading verified recording activity…
+                    </div>
+                  ) : departments.length === 0 ? (
+                    <div className="flex h-full items-center justify-center text-slate-400 text-sm italic">
+                      No departments created yet. Go to the Departments tab to create one.
+                    </div>
+                  ) : Object.keys(departmentRecordingMinutes).some(departmentId => departmentRecordingMinutes[departmentId] > 0) ? (
                     <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={departments.map((d, i) => ({
-                        name: d.name,
-                        'Minutes Transcribed': (d.projectIds?.length || 0) * 120 + (i * 35) + 30
+                      <BarChart data={departments.map(department => ({
+                        name: department.name,
+                        'Minutes Transcribed': departmentRecordingMinutes[department.id] || 0
                       }))}>
                         <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
                         <XAxis dataKey="name" fontSize={11} stroke="#94a3b8" />
@@ -2280,7 +2379,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     </ResponsiveContainer>
                   ) : (
                     <div className="flex h-full items-center justify-center text-slate-400 text-sm italic">
-                      No departments created yet. Go to the Departments tab to create one.
+                      No completed recording durations are available for the organization's assigned projects yet.
                     </div>
                   )}
                 </div>
