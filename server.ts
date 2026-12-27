@@ -1285,7 +1285,7 @@ async function startServer() {
       const providerAuth: any = tenantId
         ? baseAuth.tenantManager().authForTenant(tenantId)
         : baseAuth;
-      const configured = await verifyIdentityPlatformProvider(providerAuth, protocol, cleanProviderId);
+      const configured = await verifyIdentityPlatformProvider(providerAuth, cleanProviderId);
       identityProviderReadinessCache.set(cacheKey, {
         expiresAt: Date.now() + (configured === null ? 10_000 : 30_000),
         configured,
