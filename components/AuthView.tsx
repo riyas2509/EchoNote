@@ -1079,10 +1079,12 @@ const AuthView: React.FC<AuthViewProps> = ({
       if (data.authMode === 'enterprise') {
         if (query.includes('@')) setEmail(query);
         // Automatically prompt or launch SSO
-        if (data.ssoConfigurationError) {
+        if (data.ssoConfigurationError || (data.ssoEnforced && !data.ssoProviderReady)) {
           setError(data.ssoErrorMessage || "Your organization's SSO configuration requires administrator attention.");
+        } else if (data.ssoProviderReady) {
+          setSuccess(`Verified enterprise SSO readiness for ${data.organizationName || 'your organization'}.`);
         } else {
-          setSuccess(`Discovered enterprise SSO for ${data.organizationName || 'your organization'}.`);
+          setError(data.ssoErrorMessage || "Your domain is verified, but enterprise SSO is not configured. Use standard sign-in if your organization allows it.");
         }
       } else {
         setError(`No enterprise Single Sign-On configured for "${data.domain}". You can sign in using standard email and password.`);
@@ -2801,7 +2803,7 @@ const AuthView: React.FC<AuthViewProps> = ({
                         {authDiscovery.organizationName}
                       </span>
                       <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-full border border-emerald-200">
-                        {authDiscovery.ssoProtocol || 'SSO'} Enabled
+                        {authDiscovery.ssoProviderReady ? `${authDiscovery.ssoProtocol || 'SSO'} Ready` : 'Provider Not Ready'}
                       </span>
                     </div>
 
@@ -2809,15 +2811,21 @@ const AuthView: React.FC<AuthViewProps> = ({
                       Identity Provider: <span className="font-semibold">{authDiscovery.ssoProvider || 'Enterprise IdP'}</span>
                     </p>
 
-                    <button
-                      type="button"
-                      disabled={ssoLoading !== null}
-                      onClick={handleEnterpriseSsoAction}
-                      className="w-full py-2.5 bg-brand-primary hover:bg-brand-secondary text-white rounded-xl font-bold tracking-wider text-xs uppercase transition-all flex items-center justify-center gap-2 cursor-pointer shadow-sm"
-                    >
-                      {ssoLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Key className="w-3.5 h-3.5 text-amber-300" />}
-                      <span>Launch {authDiscovery.organizationName} SSO</span>
-                    </button>
+                    {authDiscovery.ssoProviderReady ? (
+                      <button
+                        type="button"
+                        disabled={ssoLoading !== null}
+                        onClick={handleEnterpriseSsoAction}
+                        className="w-full py-2.5 bg-brand-primary hover:bg-brand-secondary text-white rounded-xl font-bold tracking-wider text-xs uppercase transition-all flex items-center justify-center gap-2 cursor-pointer shadow-sm disabled:opacity-50"
+                      >
+                        {ssoLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Key className="w-3.5 h-3.5 text-amber-300" />}
+                        <span>Launch {authDiscovery.organizationName} SSO</span>
+                      </button>
+                    ) : (
+                      <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3">
+                        {authDiscovery.ssoErrorMessage || "This verified domain does not currently have a ready Identity Platform provider."}
+                      </p>
+                    )}
                   </div>
                 )}
 
