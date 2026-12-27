@@ -10,6 +10,7 @@ export interface OrganizationUsageSummary {
   monthlyMinutesUsed: number | null;
   aiRequestsProcessed: number;
   aiTokensProcessed: number;
+  monthlyAiCost: number;
   recordedAudioBytes: number | null;
   recordedAudioInventoryComplete: boolean;
   memberCountComplete: boolean;
@@ -73,15 +74,18 @@ export async function aggregateOrganizationUsage(
 
   let aiRequestsProcessed = 0;
   let aiTokensProcessed = 0;
+  let monthlyAiCost = 0;
   for (const analyticsDoc of analyticsDocs) {
     if (!analyticsDoc.exists) continue; // No analytics document means no tracked AI activity yet.
     const analytics = analyticsDoc.data() || {};
     const requests = finiteNonNegative(analytics.totalAIRequests ?? analytics.intelligenceRequestsUsed);
     const inputTokens = finiteNonNegative(analytics.totalInputTokens);
     const outputTokens = finiteNonNegative(analytics.totalOutputTokens);
+    const aiCost = finiteNonNegative(analytics.monthlyAICost);
     if (requests !== null) aiRequestsProcessed += requests;
     if (inputTokens !== null) aiTokensProcessed += inputTokens;
     if (outputTokens !== null) aiTokensProcessed += outputTokens;
+    if (aiCost !== null) monthlyAiCost += aiCost;
   }
 
   // Firestore 'in' supports up to 30 values. The storage figure is deliberately
