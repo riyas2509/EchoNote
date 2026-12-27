@@ -92,13 +92,12 @@ export function registerOrganizationSamlRoutes(app: express.Express, db: admin.f
           callbackURL,
         };
 
-        let providerConfig: any;
         try {
           await providerAuth.getSAMLProviderConfig(providerId);
-          providerConfig = await providerAuth.updateSAMLProviderConfig(providerId, providerOptions);
+          await providerAuth.updateSAMLProviderConfig(providerId, providerOptions);
         } catch (lookupError: any) {
           if (!isMissingProviderError(lookupError)) throw lookupError;
-          providerConfig = await providerAuth.createSAMLProviderConfig({ providerId, ...providerOptions });
+          await providerAuth.createSAMLProviderConfig({ providerId, ...providerOptions });
         }
 
         const confirmedConfig = await providerAuth.getSAMLProviderConfig(providerId);
