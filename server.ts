@@ -35,6 +35,7 @@ import { createRecordingCommentTransactionally } from "./lib/recordingCommentSer
 import { registerRecordingArchiveRoutes } from "./lib/recordingArchiveRoutes.ts";
 import { registerSpeakerRoutes } from "./lib/speakerRoutes.ts";
 import { registerOrganizationUsageRoutes } from "./lib/organizationUsageRoutes.ts";
+import { verifyIdentityPlatformProvider } from "./lib/identityPlatformProviderReadiness.ts";
 import { registerRecaptchaRoutes } from "./lib/recaptchaRoutes.ts";
 import {
   resolveMeetingTranscriptForReport,
@@ -1282,32 +1283,22 @@ async function startServer() {
       const providerAuth: any = tenantId
         ? baseAuth.tenantManager().authForTenant(tenantId)
         : baseAuth;
-      const method = providerId === 'microsoft.com' || providerId === 'google.com'
-        ? providerAuth.getProviderConfig
-        : protocol === 'SAML'
-          ? providerAuth.getSAMLProviderConfig
-          : providerAuth.getOIDCProviderConfig;
-      if (typeof method !== 'function') {
-        identityProviderReadinessCache.set(cacheKey, { expiresAt: Date.now() + 30_000, configured: null });
-        return null;
-      }
-      const config = await method.call(providerAuth, cleanProviderId);
-      const configured = Boolean(config && config.enabled === true);
-      identityProviderReadinessCache.set(cacheKey, { expiresAt: Date.now() + 30_000, configured });
-      return configured;
-    } catch (error: any) {
-      const code = String(error?.code || '');
-      const isMissing = code.includes('configuration-not-found') || code.includes('not-found');
-      const configured = isMissing ? false : null;
-      identityProviderReadinessCache.set(cacheKey, { expiresAt: Date.now() + 10_000, configured });
-      if (!isMissing) {
+      const configured = await verifyIdentityPlatformProvider(providerAuth, protocol, cleanProviderId);
+      identityProviderReadinessCache.set(cacheKey, {
+        expiresAt: Date.now() + (configured === null ? 10_000 : 30_000),
+        configured,
+      });
+      if (configured === null) {
         console.warn('[AuthDiscovery] Could not verify Identity Platform provider readiness:', {
           protocol,
           providerId: cleanProviderId,
-          code: code || 'unknown',
         });
       }
       return configured;
+    } catch (error: any) {
+      identityProviderReadinessCache.set(cacheKey, { expiresAt: Date.now() + 10_000, configured: null });
+      console.warn('[AuthDiscovery] Identity Platform provider readiness lookup failed:', error?.code || 'unknown');
+      return null;
     }
   }
 
