@@ -11,7 +11,7 @@ import {
 import { computeAuthoritativeRetentionMetadata } from './retentionPolicyService.js';
 import { stripUndefinedFields } from './transcriptStagingFirestoreAdapter.js';
 import { resolveProjectAccess } from '../middleware/auth.js';
-import { hasValidRecordingKeywordProvenance } from './keywordProvenance.js';
+import { getRecordingKeywordProvenanceIssue } from './keywordProvenance.js';
 
 export interface RecordingArchiveRouteDeps {
   db: any;
@@ -167,30 +167,64 @@ export function registerRecordingArchiveRoutes(
       const pageDocs = pageSnap.docs.slice(0, requestedLimit);
       const hasMore = pageSnap.docs.length > requestedLimit;
       const recordings: Array<Record<string, any>> = [];
+      const diagnostics = {
+        scanned: pageDocs.length,
+        deleted: 0,
+        frozen: 0,
+        inaccessible: 0,
+        scopeMismatch: 0,
+        purgeGuarded: 0,
+        missing_intelligence: 0,
+        pending: 0,
+        failed: 0,
+        status_incomplete: 0,
+        transcript_version_mismatch: 0,
+        invalid_content_hash: 0,
+        content_hash_mismatch: 0,
+      };
 
       for (const doc of pageDocs) {
         const raw = doc.data() || {};
-        if (raw.deletedAt || isRecordingPurgeFrozenState(raw.purgeState)) continue;
+        if (raw.deletedAt) {
+          diagnostics.deleted++;
+          continue;
+        }
+        if (isRecordingPurgeFrozenState(raw.purgeState)) {
+          diagnostics.frozen++;
+          continue;
+        }
 
         const access = await verifyAiResourceAccess(req.user, {
           recordingId: doc.id,
           operationType: 'read',
         });
-        if (!access.allowed || !access.record) continue;
+        if (!access.allowed || !access.record) {
+          diagnostics.inaccessible++;
+          continue;
+        }
 
         const record = access.record;
-        if (projectId && record.projectId !== projectId) continue;
-        if (!projectId && record.userId !== req.user.uid) continue;
+        if ((projectId && record.projectId !== projectId) || (!projectId && record.userId !== req.user.uid)) {
+          diagnostics.scopeMismatch++;
+          continue;
+        }
 
         const guardSnap = await db.collection(RECORDING_PURGE_GUARDS_COLLECTION).doc(doc.id).get();
-        if (guardSnap.exists) continue;
+        if (guardSnap.exists) {
+          diagnostics.purgeGuarded++;
+          continue;
+        }
 
-        if (!hasValidRecordingKeywordProvenance({
+        const provenanceIssue = getRecordingKeywordProvenanceIssue({
           keywordIntelligence: record.keywordIntelligence,
           keywordAnalysisStatus: record.keywordAnalysisStatus,
           activeTranscriptVersion: record.activeTranscriptVersion,
           contentHash: record.contentHash,
-        })) continue;
+        });
+        if (provenanceIssue) {
+          diagnostics[provenanceIssue]++;
+          continue;
+        }
 
         recordings.push({
           id: doc.id,
@@ -213,6 +247,7 @@ export function registerRecordingArchiveRoutes(
           hasMore,
           nextCursor: hasMore && pageDocs.length > 0 ? pageDocs[pageDocs.length - 1].id : null,
         },
+        diagnostics,
         scope: projectId ? { type: 'project', projectId } : { type: 'personal' },
       });
     } catch (err: any) {
