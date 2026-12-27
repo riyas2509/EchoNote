@@ -51,8 +51,8 @@ async function run() {
       inactive_a: { monthlyMinutesUsed: 900 },
     },
     userAnalytics: {
-      owner_a: { totalAIRequests: 3, totalInputTokens: 100, totalOutputTokens: 50 },
-      staff_a: { intelligenceRequestsUsed: 2, totalInputTokens: 30, totalOutputTokens: 20 },
+      owner_a: { totalAIRequests: 3, totalInputTokens: 100, totalOutputTokens: 50, monthlyAICost: 0.25 },
+      staff_a: { intelligenceRequestsUsed: 2, totalInputTokens: 30, totalOutputTokens: 20, monthlyAICost: 0.5 },
       inactive_a: { totalAIRequests: 99 },
     },
   });
@@ -63,6 +63,7 @@ async function run() {
   assert.equal(summary.monthlyMinutesUsed, 16.5);
   assert.equal(summary.aiRequestsProcessed, 5);
   assert.equal(summary.aiTokensProcessed, 200);
+  assert.equal(summary.monthlyAiCost, 0.75);
   assert.equal(summary.recordedAudioBytes, 3072);
   assert.equal(summary.recordedAudioInventoryComplete, true);
 
