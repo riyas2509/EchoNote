@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { describe, it } from 'node:test';
+import { getRecordingKeywordProvenanceIssue, hasValidRecordingKeywordProvenance } from '../lib/keywordProvenance';
 import type {
   AudioToTextRecord,
   IngestionJob,
@@ -945,5 +946,57 @@ describe('Workstream 3, Batch 1: Keyword Intelligence Provenance Foundation', ()
         versionMeta: { contentHash: validHash },
       });
     });
+  });
+});
+
+
+describe('Keyword intelligence feed provenance diagnostics', () => {
+  const validHash = 'a'.repeat(64);
+  const base = {
+    keywordIntelligence: {
+      transcriptVersion: 3,
+      contentHash: validHash,
+      totalUniqueKeywords: 1,
+      totalKeywordOccurrences: 1,
+      keywords: [],
+      analyzedAt: '2026-12-27T00:00:00.000Z',
+    } as MeetingKeywordIntelligence,
+    keywordAnalysisStatus: 'completed' as const,
+    activeTranscriptVersion: 3,
+    contentHash: validHash,
+  };
+
+  it('accepts matching published transcript provenance', () => {
+    assert.equal(getRecordingKeywordProvenanceIssue(base), null);
+    assert.equal(hasValidRecordingKeywordProvenance(base), true);
+  });
+
+  it('reports missing, pending and failed keyword analysis distinctly', () => {
+    assert.equal(getRecordingKeywordProvenanceIssue({ ...base, keywordIntelligence: null }), 'missing_intelligence');
+    assert.equal(getRecordingKeywordProvenanceIssue({ ...base, keywordAnalysisStatus: 'pending' }), 'pending');
+    assert.equal(getRecordingKeywordProvenanceIssue({ ...base, keywordAnalysisStatus: 'failed' }), 'failed');
+  });
+
+  it('reports transcript-version and content-hash mismatches without accepting stale data', () => {
+    assert.equal(getRecordingKeywordProvenanceIssue({
+      ...base,
+      keywordIntelligence: { ...base.keywordIntelligence, transcriptVersion: 2 },
+    }), 'transcript_version_mismatch');
+    assert.equal(getRecordingKeywordProvenanceIssue({
+      ...base,
+      keywordIntelligence: { ...base.keywordIntelligence, contentHash: 'not-a-hash' },
+    }), 'invalid_content_hash');
+    assert.equal(getRecordingKeywordProvenanceIssue({
+      ...base,
+      keywordIntelligence: { ...base.keywordIntelligence, contentHash: 'b'.repeat(64) },
+    }), 'content_hash_mismatch');
+  });
+
+  it('preserves legacy compatibility when no active transcript version exists', () => {
+    assert.equal(getRecordingKeywordProvenanceIssue({
+      keywordIntelligence: base.keywordIntelligence,
+      activeTranscriptVersion: null,
+      keywordAnalysisStatus: undefined,
+    }), null);
   });
 });
