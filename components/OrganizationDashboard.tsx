@@ -2309,8 +2309,8 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
             // Top Projects sorting descending by minutesUsed
             const topProjectsList = [...projects]
               .map(p => {
-                const pMinutes = p.minutesUsed || 0;
-                const pThinking = p.thinkingRequests || 0;
+                const pMinutes = typeof p.minutesUsed === 'number' ? p.minutesUsed : null;
+                const pThinking = typeof p.thinkingRequests === 'number' ? p.thinkingRequests : null;
                 const pCost = typeof p.aiCost === 'number' ? p.aiCost : null;
                 return {
                   ...p,
@@ -2325,9 +2325,9 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
             // Top Members sorting descending by aiUsage or minutesUsed
             const topMembersList = [...orgMembers]
               .map(m => {
-                const mMinutes = m.minutesUsed || 0;
+                const mMinutes = typeof m.minutesUsed === 'number' ? m.minutesUsed : null;
                 const mAiCost = typeof m.aiCost === 'number' ? m.aiCost : null;
-                const mAiUsage = m.aiUsage || 0;
+                const mAiUsage = typeof m.aiUsage === 'number' ? m.aiUsage : null;
                 return {
                   ...m,
                   minutesUsed: mMinutes,
