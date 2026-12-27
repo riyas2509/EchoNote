@@ -93,14 +93,14 @@ export function registerOrganizationSamlRoutes(app: express.Express, db: admin.f
         };
 
         try {
-          await providerAuth.getSAMLProviderConfig(providerId);
-          await providerAuth.updateSAMLProviderConfig(providerId, providerOptions);
+          await providerAuth.getProviderConfig(providerId);
+          await providerAuth.updateProviderConfig(providerId, providerOptions);
         } catch (lookupError: any) {
           if (!isMissingProviderError(lookupError)) throw lookupError;
-          await providerAuth.createSAMLProviderConfig({ providerId, ...providerOptions });
+          await providerAuth.createProviderConfig({ providerId, ...providerOptions });
         }
 
-        const confirmedConfig = await providerAuth.getSAMLProviderConfig(providerId);
+        const confirmedConfig = await providerAuth.getProviderConfig(providerId);
         if (!confirmedConfig || confirmedConfig.enabled !== enabled) {
           throw new Error("Identity Platform did not confirm the requested SAML provider state.");
         }
