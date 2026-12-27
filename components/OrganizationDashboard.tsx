@@ -2438,6 +2438,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                       </BarChart>
                     </ResponsiveContainer>
                   ) : (
+                    <>
                     <div className="flex h-full items-center justify-center text-slate-400 text-sm italic">
                       No completed recording durations were returned for this organization's assigned projects.
                     </div>
@@ -2447,6 +2448,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                       {departmentRecordingDiagnostics.organizationMismatchCount > 0 ? ` ${departmentRecordingDiagnostics.organizationMismatchCount} project/department organization links did not match.` : ''}
                       {departmentRecordingDiagnostics.ambiguousProjectCount > 0 ? ` ${departmentRecordingDiagnostics.ambiguousProjectCount} projects are assigned to multiple departments and were excluded to prevent double-counting.` : ''}
                     </p>
+                    </>
                   )}
                 </div>
               </div>
