@@ -2409,7 +2409,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     <p className="text-[11px] text-slate-500">Verified minutes used by active organization members this billing cycle.</p>
                   </div>
                   <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
-                    <div className="bg-indigo-600 h-full rounded-full transition-all" style={{ width: "0%" }}></div>
+                    
                   </div>
                 </div>
 
@@ -2426,7 +2426,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     <p className="text-[11px] text-slate-500">Tracked AI requests across active organization members.</p>
                   </div>
                   <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
-                    <div className="bg-emerald-500 h-full rounded-full transition-all" style={{ width: "0%" }}></div>
+                    
                   </div>
                 </div>
 
@@ -2443,7 +2443,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     <p className="text-[11px] text-slate-500">Input and output tokens recorded by AI usage tracking.</p>
                   </div>
                   <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
-                    <div className="bg-amber-500 h-full rounded-full transition-all" style={{ width: "0%" }}></div>
+                    
                   </div>
                 </div>
               </div>
