@@ -2519,7 +2519,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
             const storageUsedBytes = organizationUsage?.recordedAudioBytes ?? null;
             const storageUsedGB = storageUsedBytes === null ? null : (storageUsedBytes / (1024 * 1024 * 1024)).toFixed(2);
 
-            const aiCostPerUser = monthlyAiCost === null ? null : (totalMembers > 0 ? (monthlyAiCost / totalMembers) : 0).toFixed(2);
+            const aiCostPerUser = monthlyAiCost === null || totalMembers === 0 ? null : (monthlyAiCost / totalMembers).toFixed(2);
             const revenuePerUser = monthlyRevenue === null ? null : (totalMembers > 0 ? (monthlyRevenue / totalMembers) : 0).toFixed(2);
             const netProfit = monthlyRevenue === null || monthlyAiCost === null || apiCost === null ? null : monthlyRevenue - monthlyAiCost - apiCost;
             const profitPerUser = netProfit === null ? null : (totalMembers > 0 ? (netProfit / totalMembers) : 0).toFixed(2);
@@ -3684,7 +3684,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                         </tr>
                       ))}
 
-                      {projects.length === 0 && (
+                      {organizationProjects.length === 0 && (
                         <tr>
                           <td colSpan={7} className="py-8 text-center italic text-slate-400">
                             No active project folders detected in organization.
