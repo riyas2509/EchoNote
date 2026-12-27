@@ -674,6 +674,11 @@ const AuthView: React.FC<AuthViewProps> = ({
       return;
     }
 
+    if (authDiscovery?.authMode === 'enterprise' && !authDiscovery.allowedAuthMethods.includes('password')) {
+      setError("Password sign-in is not enabled for your organization's verified domain. Use an enabled authentication method or contact your administrator.");
+      return;
+    }
+
     // Start the visible loading state before any asynchronous security initialization.
     setLoading(true);
     try {
@@ -930,6 +935,11 @@ const AuthView: React.FC<AuthViewProps> = ({
   const handleSignUp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!auth || loading) return;
+
+    if (authDiscovery?.authMode === 'enterprise' && authDiscovery.ssoEnforced && !authDiscovery.ssoProviderReady) {
+      setError(authDiscovery.ssoErrorMessage || "Your organization requires SSO, but its identity provider is not ready. Contact your administrator.");
+      return;
+    }
 
     setError('');
     setSuccess('');
