@@ -542,6 +542,10 @@ export const TEST_SUITES: TestSuiteDefinition[] = [
     name: 'Identity Platform Provider Readiness',
     filePath: 'tests/test_identity_platform_provider_readiness.ts',
   },
+  {
+    name: 'Organization SAML Lifecycle Route Registration',
+    filePath: 'tests/test_organization_saml_route_registration.ts',
+  },
 ];
 
 /**
