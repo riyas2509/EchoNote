@@ -4,13 +4,13 @@ import { verifyIdentityPlatformProvider } from "../lib/identityPlatformProviderR
 async function run() {
   assert.equal(await verifyIdentityPlatformProvider({}, "OIDC", undefined), false);
   assert.equal(await verifyIdentityPlatformProvider({
-    getOIDCProviderConfig: async (id) => ({ enabled: id === "oidc.org-a" }),
+    getProviderConfig: async (id) => ({ enabled: id === "oidc.org-a" }),
   }, "OIDC", "oidc.org-a"), true);
   assert.equal(await verifyIdentityPlatformProvider({
     getOIDCProviderConfig: async () => ({ enabled: false }),
   }, "OIDC", "oidc.org-a"), false);
   assert.equal(await verifyIdentityPlatformProvider({
-    getSAMLProviderConfig: async () => ({ enabled: true }),
+    getProviderConfig: async () => ({ enabled: true }),
   }, "SAML", "saml.org-a"), true);
   assert.equal(await verifyIdentityPlatformProvider({
     getOIDCProviderConfig: async () => { throw Object.assign(new Error("missing"), { code: "auth/configuration-not-found" }); },
