@@ -2111,11 +2111,15 @@ const AuthView: React.FC<AuthViewProps> = ({
 
                     {authDiscovery.ssoEnforced ? (
                       <p className="text-[11px] text-slate-600 leading-relaxed">
-                        Your organization enforces Single Sign-On. Standard password login is restricted.
+                        {authDiscovery.ssoProviderReady
+                          ? "Your organization enforces Single Sign-On."
+                          : "Your organization requires Single Sign-On, but its identity provider is not ready. Contact your administrator; password login remains restricted."}
                       </p>
                     ) : (
                       <p className="text-[11px] text-slate-600 leading-relaxed">
-                        Single Sign-On is available for your domain. You can sign in with SSO or your password.
+                        {authDiscovery.ssoProviderReady
+                          ? "Single Sign-On is configured for your domain. You can sign in with SSO or your password."
+                          : "Your domain is verified. Enterprise SSO is not configured yet; password sign-in remains available."}
                       </p>
                     )}
                   </div>
@@ -2141,7 +2145,7 @@ const AuthView: React.FC<AuthViewProps> = ({
 
                     <button
                       type="button"
-                      disabled={ssoLoading !== null}
+                      disabled={ssoLoading !== null || authDiscovery?.ssoProviderReady === false}
                       onClick={handleEnterpriseSsoAction}
                       className="w-full py-3 bg-brand-primary hover:bg-brand-secondary text-white rounded-xl font-bold tracking-wider text-[12px] uppercase transition-all shadow-md active:scale-95 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                     >
@@ -2150,7 +2154,7 @@ const AuthView: React.FC<AuthViewProps> = ({
                       ) : (
                         <Key className="w-4 h-4 text-amber-300" />
                       )}
-                      <span>Continue with {authDiscovery.organizationName || 'Organization'} SSO</span>
+                      <span>{authDiscovery.ssoProviderReady ? `Continue with ${authDiscovery.organizationName || 'Organization'} SSO` : 'SSO is not configured'}</span>
                     </button>
 
                     <button
@@ -2279,7 +2283,7 @@ const AuthView: React.FC<AuthViewProps> = ({
                   /* Standard Password Sign In Form */
                   <form onSubmit={handleSignIn} className="space-y-4">
                     {/* Optional SSO button if detected */}
-                    {authDiscovery?.authMode === 'enterprise' && !authDiscovery.ssoEnforced && (
+                    {authDiscovery?.authMode === 'enterprise' && !authDiscovery.ssoEnforced && authDiscovery.ssoProviderReady === true && (
                       <div className="pb-3 border-b border-slate-100">
                         <button
                           type="button"
@@ -2468,12 +2472,14 @@ const AuthView: React.FC<AuthViewProps> = ({
                         {authDiscovery.organizationName || 'Enterprise Workspace'}
                       </span>
                       <span className="text-[9px] uppercase tracking-wider font-extrabold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
-                        SSO Required
+                        {authDiscovery.ssoEnforced ? 'SSO Required' : authDiscovery.ssoProviderReady ? 'SSO Available' : 'Verified Domain'}
                       </span>
                     </div>
 
                     <p className="text-[11px] text-slate-600 leading-relaxed">
-                      {authDiscovery.organizationName || 'Your organization'} manages access via Single Sign-On. You don't need a separate password.
+                      {authDiscovery.ssoEnforced
+                        ? (authDiscovery.ssoProviderReady ? "Your organization manages access via Single Sign-On." : "Your organization requires SSO, but its identity provider is not ready. Contact your administrator.")
+                        : (authDiscovery.ssoProviderReady ? "Your organization offers Single Sign-On." : "Your domain is verified; SSO is not configured yet.")}
                     </p>
 
                     <button
