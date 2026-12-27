@@ -1749,16 +1749,6 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
         samlEntityId: samlEntityId.trim(),
         samlSsoUrl: samlSsoUrl.trim(),
         samlCertificate: samlCertificate.trim(),
-        samlProvider: {
-          providerId: samlProviderMeta?.providerId || `saml.${organization.id.toLowerCase().replace(/[^a-z0-9-]/g, '-')}`,
-          displayName: samlDisplayName.trim() || 'Corporate SAML',
-          entityId: samlEntityId.trim(),
-          ssoUrl: samlSsoUrl.trim(),
-          x509Certificates: samlCertificate.trim() ? [samlCertificate.trim()] : [],
-          enabled: samlStatus === 'enabled',
-          status: samlProviderMeta?.status || (samlEntityId.trim() ? 'configured' : 'unconfigured'),
-          updatedAt: new Date().toISOString()
-        },
         pwdMinLength: Number(pwdMinLength),
         pwdEnforceSpecial,
         pwdEnforceNumbers,
