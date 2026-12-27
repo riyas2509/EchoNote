@@ -1830,10 +1830,8 @@ export function registerOrganizationSecurityRoutes(
           updatedAt: new Date().toISOString()
         };
 
-        if (body.samlProvider && typeof body.samlProvider === "object") {
-          nonSensitiveUpdates["securitySettings.samlProvider"] = body.samlProvider;
-        }
-
+        // SAML provider metadata is server-owned. Only the dedicated lifecycle
+        // route may write it after Identity Platform confirms the provider.
         await orgRef.update(nonSensitiveUpdates);
 
         await recordOrgAuditEvent(db, {
