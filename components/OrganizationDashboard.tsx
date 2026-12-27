@@ -530,6 +530,18 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   const [departments, setDepartments] = useState<Department[]>([]);
   const [departmentRecordingMinutes, setDepartmentRecordingMinutes] = useState<Record<string, number>>({});
   const [departmentRecordingDataReady, setDepartmentRecordingDataReady] = useState(false);
+  const [departmentRecordingDiagnostics, setDepartmentRecordingDiagnostics] = useState({
+    departmentCount: 0,
+    assignedProjectCount: 0,
+    missingProjectCount: 0,
+    organizationMismatchCount: 0,
+    ambiguousProjectCount: 0,
+    queriedProjectCount: 0,
+    recordingCount: 0,
+    completedRecordingCount: 0,
+    validDurationCount: 0,
+    listenerErrorCount: 0,
+  });
   const [orgMembers, setOrgMembers] = useState<OrgMember[]>([]);
   const [monthlyTrends, setMonthlyTrends] = useState<any[]>([]);
   const [invitations, setInvitations] = useState<OrgInvitation[]>([]);
@@ -547,8 +559,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   const [deptBudgetLimit, setDeptBudgetLimit] = useState('');
 
   // Derive department transcription volume from completed, canonical recording records.
-  // Department documents are already scoped to the active organization; project ownership
-  // is checked again before any recording listener is attached.
+  // Diagnostics deliberately distinguish missing links, empty collections and denied reads.
   useEffect(() => {
     let disposed = false;
     const unsubscribers: Array<() => void> = [];
@@ -556,31 +567,59 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
     setDepartmentRecordingMinutes({});
 
     const projectDepartmentAssignments = new Map<string, string[]>();
-    const departmentById = new Map(departments.map(department => [department.id, department]));
+    const assignedProjectIds = new Set<string>();
+    let missingProjectCount = 0;
+    let organizationMismatchCount = 0;
+    let ambiguousProjectCount = 0;
+    let recordingCount = 0;
+    let completedRecordingCount = 0;
+    let validDurationCount = 0;
+    let listenerErrorCount = 0;
+    const projectMinutes: Record<string, number> = {};
+    const loadedProjectIds = new Set<string>();
 
     departments.forEach(department => {
       (Array.isArray(department.projectIds) ? department.projectIds : []).forEach(projectId => {
+        if (typeof projectId !== 'string' || !projectId.trim()) return;
+        assignedProjectIds.add(projectId);
         const project = projects.find(candidate => candidate.id === projectId);
-        const belongsToDepartmentOrganization =
-          Boolean(project) &&
-          (project!.organizationId === department.orgId || project!.orgId === department.orgId);
-        if (!belongsToDepartmentOrganization) return;
+        if (!project) {
+          missingProjectCount++;
+          return;
+        }
+        const projectOrgId = project.organizationId || project.orgId;
+        if (!projectOrgId || projectOrgId !== department.orgId) {
+          organizationMismatchCount++;
+          return;
+        }
         const assignedDepartments = projectDepartmentAssignments.get(projectId) || [];
         assignedDepartments.push(department.id);
         projectDepartmentAssignments.set(projectId, assignedDepartments);
       });
     });
 
-    const eligibleProjectIds = Array.from(projectDepartmentAssignments.entries())
+    const eligibleEntries = Array.from(projectDepartmentAssignments.entries());
+    const eligibleProjectIds = eligibleEntries
       .filter(([, departmentIds]) => departmentIds.length === 1)
       .map(([projectId]) => projectId);
+    ambiguousProjectCount = eligibleEntries.filter(([, departmentIds]) => departmentIds.length > 1).length;
 
-    if (eligibleProjectIds.length === 0) {
-      setDepartmentRecordingDataReady(true);
-      return () => { disposed = true; };
-    }
+    const publishDiagnostics = () => {
+      if (disposed) return;
+      setDepartmentRecordingDiagnostics({
+        departmentCount: departments.length,
+        assignedProjectCount: assignedProjectIds.size,
+        missingProjectCount,
+        organizationMismatchCount,
+        ambiguousProjectCount,
+        queriedProjectCount: eligibleProjectIds.length,
+        recordingCount,
+        completedRecordingCount,
+        validDurationCount,
+        listenerErrorCount,
+      });
+    };
 
-    const projectMinutes: Record<string, number> = {};
     const publishDepartmentTotals = () => {
       if (disposed) return;
       const totals: Record<string, number> = {};
@@ -590,8 +629,17 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
         totals[departmentId] = (totals[departmentId] || 0) + (projectMinutes[projectId] || 0);
       }
       setDepartmentRecordingMinutes(totals);
-      setDepartmentRecordingDataReady(true);
+      publishDiagnostics();
+      if (eligibleProjectIds.length === 0 || loadedProjectIds.size === eligibleProjectIds.length) {
+        setDepartmentRecordingDataReady(true);
+      }
     };
+
+    if (eligibleProjectIds.length === 0) {
+      publishDepartmentTotals();
+      setDepartmentRecordingDataReady(true);
+      return () => { disposed = true; };
+    }
 
     eligibleProjectIds.forEach(projectId => {
       const recordingsQuery = query(
@@ -602,26 +650,38 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
         recordingsQuery,
         snapshot => {
           if (disposed) return;
-          const completedSeconds = snapshot.docs.reduce((total, recordingDoc) => {
-            const recording = recordingDoc.data() as {
-              status?: string;
-              duration?: number;
-              isTrimmedVersion?: boolean;
-              parentRecordingId?: string;
-            };
-            if (recording.status !== 'completed' || recording.isTrimmedVersion === true) return total;
-            if (typeof recording.duration !== 'number' || !Number.isFinite(recording.duration) || recording.duration < 0) return total;
-            return total + recording.duration;
-          }, 0);
+          const docs = snapshot.docs.map(recordingDoc => recordingDoc.data() as {
+            status?: string;
+            duration?: number;
+            isTrimmedVersion?: boolean;
+            deletedAt?: string | null;
+          });
+          recordingCount = eligibleProjectIds.reduce((total, id) => total + (id === projectId ? docs.length : 0), recordingCount);
+          const canonicalCompleted = docs.filter(recording =>
+            recording.status === 'completed' &&
+            recording.isTrimmedVersion !== true &&
+            !recording.deletedAt
+          );
+          completedRecordingCount = eligibleProjectIds.reduce((total, id) => total + (id === projectId ? canonicalCompleted.length : 0), completedRecordingCount);
+          const validDurations = canonicalCompleted.filter(recording =>
+            typeof recording.duration === 'number' &&
+            Number.isFinite(recording.duration) &&
+            recording.duration >= 0
+          );
+          validDurationCount = eligibleProjectIds.reduce((total, id) => total + (id === projectId ? validDurations.length : 0), validDurationCount);
+          const completedSeconds = validDurations.reduce((total, recording) => total + recording.duration!, 0);
           projectMinutes[projectId] = completedSeconds / 60;
+          loadedProjectIds.add(projectId);
           publishDepartmentTotals();
         },
         error => {
           if (disposed) return;
+          listenerErrorCount++;
           console.error('[OrganizationDashboard] Unable to load project recording metrics:', {
             projectId,
             code: error?.code || 'unknown'
           });
+          loadedProjectIds.add(projectId);
           delete projectMinutes[projectId];
           publishDepartmentTotals();
         }
@@ -2379,8 +2439,14 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     </ResponsiveContainer>
                   ) : (
                     <div className="flex h-full items-center justify-center text-slate-400 text-sm italic">
-                      No completed recording durations are available for the organization's assigned projects yet.
+                      No completed recording durations were returned for this organization's assigned projects.
                     </div>
+                    <p className="mt-3 text-center text-xs text-slate-400">
+                      Checked {departmentRecordingDiagnostics.departmentCount} departments · {departmentRecordingDiagnostics.assignedProjectCount} assigned projects · {departmentRecordingDiagnostics.queriedProjectCount} eligible projects · {departmentRecordingDiagnostics.recordingCount} recordings · {departmentRecordingDiagnostics.completedRecordingCount} completed · {departmentRecordingDiagnostics.validDurationCount} with valid durations · {departmentRecordingDiagnostics.listenerErrorCount} read errors.
+                      {departmentRecordingDiagnostics.missingProjectCount > 0 ? ` ${departmentRecordingDiagnostics.missingProjectCount} assigned projects were not found in this workspace list.` : ''}
+                      {departmentRecordingDiagnostics.organizationMismatchCount > 0 ? ` ${departmentRecordingDiagnostics.organizationMismatchCount} project/department organization links did not match.` : ''}
+                      {departmentRecordingDiagnostics.ambiguousProjectCount > 0 ? ` ${departmentRecordingDiagnostics.ambiguousProjectCount} projects are assigned to multiple departments and were excluded to prevent double-counting.` : ''}
+                    </p>
                   )}
                 </div>
               </div>
