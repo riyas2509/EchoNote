@@ -2025,12 +2025,14 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   const organizationProjectIds = new Set(departments.flatMap(department =>
     Array.isArray(department.projectIds) ? department.projectIds : []
   ));
-  const organizationProjects = projects.filter(project => {
-    const scopedProject = project as any;
-    return scopedProject.organizationId === organization?.id
-      || scopedProject.orgId === organization?.id
-      || organizationProjectIds.has(project.id);
-  });
+  const organizationProjects = organization?.id
+    ? projects.filter(project => {
+        const scopedProject = project as any;
+        return scopedProject.organizationId === organization.id
+          || scopedProject.orgId === organization.id
+          || organizationProjectIds.has(project.id);
+      })
+    : [];
   const recordedAudioGB = organizationUsage?.recordedAudioBytes == null
     ? null
     : (organizationUsage.recordedAudioBytes / (1024 * 1024 * 1024)).toFixed(2);
@@ -3625,7 +3627,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
             <div className="space-y-6">
               <div>
                 <h2 className="text-lg font-black text-slate-900 uppercase tracking-tight">Corporate Workspace Projects</h2>
-                <p className="text-xs text-slate-500">Track minutes processed, active strategic assessments, and structural visibility filters.</p>
+                <p className="text-xs text-slate-500">Only projects linked to this organization or its departments are shown. Usage values appear only when recorded by a verified source.</p>
               </div>
 
               <div className="bg-white border border-slate-200 rounded-[28px] overflow-hidden shadow-sm">
@@ -3649,7 +3651,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                             <span className="w-2 h-2 rounded-full bg-indigo-500"></span>
                             <span>{proj.name}</span>
                           </td>
-                          <td className="py-4 px-6 text-slate-500 font-medium">{proj.ownerEmail || 'System'}</td>
+                          <td className="py-4 px-6 text-slate-500 font-medium">{proj.ownerEmail || '—'}</td>
                           <td className="py-4 px-6">
                             <span className="font-extrabold text-slate-900 bg-slate-100 px-2 py-1 rounded-md">
                               {typeof proj.members?.length === 'number' ? proj.members.length : '—'} staff
