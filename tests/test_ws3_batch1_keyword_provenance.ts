@@ -996,7 +996,6 @@ describe('Keyword intelligence feed provenance diagnostics', () => {
     assert.equal(getRecordingKeywordProvenanceIssue({
       keywordIntelligence: base.keywordIntelligence,
       activeTranscriptVersion: null,
-      keywordAnalysisStatus: undefined,
     }), null);
   });
 });
