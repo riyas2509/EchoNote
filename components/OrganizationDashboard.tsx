@@ -4040,22 +4040,25 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                                 onChange={(e) => setSsoProtocol(e.target.value as any)}
                                 className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs bg-white text-slate-800 font-bold focus:outline-none"
                               >
-                                <option value="OIDC">OIDC (Microsoft Entra ID / Azure AD)</option>
+                                <option value="OIDC">OIDC (Custom Provider / Microsoft Entra ID)</option>
                                 <option value="SAML">SAML 2.0 WebSSO</option>
                               </select>
                             </div>
 
-                            <div className="space-y-1.5">
-                              <label className="text-[10px] font-extrabold text-slate-600 uppercase tracking-wider">IdP Metadata URL</label>
-                              <input
-                                type="text"
-                                disabled={ssoStatus === 'disabled' || !isAdmin}
-                                value={ssoIdpUrl}
-                                onChange={(e) => setSsoIdpUrl(e.target.value)}
-                                placeholder="https://login.microsoftonline.com/{tenant-id}/v2.0"
-                                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white text-slate-800 focus:outline-none"
-                              />
-                            </div>
+                            {ssoProtocol === 'OIDC' && (
+                              <div className="space-y-1.5">
+                                <label className="text-[10px] font-extrabold text-slate-600 uppercase tracking-wider">OIDC Issuer URL</label>
+                                <input
+                                  type="url"
+                                  disabled={ssoStatus === 'disabled' || !isAdmin}
+                                  value={ssoIdpUrl}
+                                  onChange={(e) => { setSsoIdpUrl(e.target.value); setOidcTestResult(null); }}
+                                  placeholder="https://login.microsoftonline.com/{tenant-id}/v2.0"
+                                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white text-slate-800 focus:outline-none"
+                                />
+                                <p className="text-[10px] text-slate-500">Must expose a valid OpenID Connect discovery document at /.well-known/openid-configuration.</p>
+                              </div>
+                            )}
                           </div>
 
                           {/* SSO Enforcement Switch */}
@@ -4080,42 +4083,74 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                           </div>
                         </div>
 
-                        {/* Microsoft Entra ID / Azure Directory Specifics */}
+                        {/* Generic OIDC / Microsoft Entra ID Provider */}
                         {ssoProtocol === 'OIDC' && ssoStatus === 'enabled' && (
                           <div className="p-5 bg-sky-50/50 rounded-2xl border border-sky-100 space-y-4">
-                            <div className="flex items-center justify-between">
+                            <div className="flex items-center justify-between gap-3">
                               <div className="flex items-center gap-2">
-                                <span className="w-2.5 h-2.5 rounded-full bg-sky-500"></span>
-                                <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wider">Microsoft Entra ID (Azure AD) Directory Federation</h4>
+                                <span className={`w-2.5 h-2.5 rounded-full ${oidcProviderMeta?.identityPlatformStatus === 'synced' ? 'bg-emerald-500' : 'bg-amber-500'}`}></span>
+                                <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wider">Enterprise OIDC Provider</h4>
                               </div>
-                              <span className="text-[10px] font-mono text-sky-700 bg-sky-100 px-2 py-0.5 rounded-md font-bold">OIDC / OAuth 2.0</span>
+                              <span className="text-[10px] font-mono text-sky-700 bg-sky-100 px-2 py-0.5 rounded-md font-bold">
+                                {oidcProviderMeta?.identityPlatformStatus === 'synced' ? 'IDENTITY PLATFORM SYNCED' : 'NOT CONFIGURED'}
+                              </span>
                             </div>
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                               <div className="space-y-1.5">
-                                <label className="text-[10px] font-extrabold text-slate-600 uppercase tracking-wider">Azure Entra Directory (Tenant) ID</label>
+                                <label className="text-[10px] font-extrabold text-slate-600 uppercase tracking-wider">Provider Display Name</label>
                                 <input
                                   type="text"
                                   disabled={!isAdmin}
-                                  value={entraTenantId}
-                                  onChange={(e) => setEntraTenantId(e.target.value)}
-                                  placeholder="e.g. 8f4b2319-715a-4648-958a-ef048f72a441"
-                                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white text-slate-800 font-mono focus:outline-none"
+                                  value={oidcDisplayName}
+                                  onChange={(e) => setOidcDisplayName(e.target.value)}
+                                  placeholder="Corporate Identity Provider"
+                                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white text-slate-800 focus:outline-none"
                                 />
-                                <p className="text-[10px] text-slate-500">Isolates SSO auth to your specific tenant directory. Leave blank for multi-tenant.</p>
                               </div>
                               <div className="space-y-1.5">
-                                <label className="text-[10px] font-extrabold text-slate-600 uppercase tracking-wider">Azure Application (Client) ID</label>
+                                <label className="text-[10px] font-extrabold text-slate-600 uppercase tracking-wider">OIDC Client ID</label>
                                 <input
                                   type="text"
                                   disabled={!isAdmin}
-                                  value={entraClientId}
-                                  onChange={(e) => setEntraClientId(e.target.value)}
-                                  placeholder="e.g. 1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d"
+                                  value={oidcClientId}
+                                  onChange={(e) => { setOidcClientId(e.target.value); setOidcTestResult(null); }}
+                                  placeholder="Application client ID from your identity provider"
                                   className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white text-slate-800 font-mono focus:outline-none"
                                 />
-                                <p className="text-[10px] text-slate-500">App registration client ID from your Azure Portal.</p>
+                              </div>
+                              <div className="space-y-1.5 md:col-span-2">
+                                <label className="text-[10px] font-extrabold text-slate-600 uppercase tracking-wider">OIDC Client Secret</label>
+                                <input
+                                  type="password"
+                                  autoComplete="new-password"
+                                  disabled={!isAdmin}
+                                  value={oidcClientSecret}
+                                  onChange={(e) => { setOidcClientSecret(e.target.value); setOidcTestResult(null); }}
+                                  placeholder={oidcProviderMeta?.hasClientSecret ? 'Saved securely — enter a new value only to rotate it' : 'Enter client secret'}
+                                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white text-slate-800 font-mono focus:outline-none"
+                                />
+                                <p className="text-[10px] text-slate-500">The secret is encrypted at rest with the server integration keyring and is never returned to the browser. Identity Platform uses the authorization-code flow.</p>
                               </div>
                             </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button type="button" disabled={!isAdmin || oidcSaving} onClick={handleSaveOidcConfig} className="px-4 py-2 rounded-lg bg-sky-700 text-white text-[10px] font-black uppercase tracking-wider disabled:opacity-50">
+                                {oidcSaving ? 'Syncing…' : 'Save & Sync Provider'}
+                              </button>
+                              <button type="button" disabled={!isAdmin || oidcTesting || !oidcClientId.trim()} onClick={handleTestOidcConfig} className="px-4 py-2 rounded-lg border border-sky-200 bg-white text-sky-800 text-[10px] font-black uppercase tracking-wider disabled:opacity-50">
+                                {oidcTesting ? 'Checking…' : 'Save & Test'}
+                              </button>
+                              {oidcProviderMeta && (
+                                <button type="button" disabled={!isAdmin} onClick={handleDeleteOidcConfig} className="px-4 py-2 rounded-lg border border-rose-200 bg-white text-rose-700 text-[10px] font-black uppercase tracking-wider disabled:opacity-50">
+                                  Remove Provider
+                                </button>
+                              )}
+                            </div>
+                            {oidcTestResult && (
+                              <p className={`text-xs rounded-lg p-3 border ${oidcTestResult.success ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-rose-50 border-rose-200 text-rose-800'}`}>
+                                {oidcTestResult.message}
+                              </p>
+                            )}
+                            <p className="text-[10px] text-slate-500">The test confirms the provider exists, is enabled, and matches the saved issuer/client ID. It does not simulate an external user sign-in; complete a real SSO sign-in before enforcing SSO.</p>
                           </div>
                         )}
 
