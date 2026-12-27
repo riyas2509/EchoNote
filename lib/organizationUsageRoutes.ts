@@ -116,6 +116,7 @@ export async function aggregateOrganizationUsage(
     monthlyMinutesUsed: memberCountComplete ? monthlyMinutesUsed : null,
     aiRequestsProcessed,
     aiTokensProcessed,
+    monthlyAiCost,
     recordedAudioBytes: recordedAudioInventoryComplete ? recordedAudioBytes : null,
     recordedAudioInventoryComplete,
     memberCountComplete,
