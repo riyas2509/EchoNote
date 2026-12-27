@@ -1774,24 +1774,24 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   };
 
   // Dedicated SAML 2.0 Provider Configuration & Testing Handlers (Phase 1.6)
-  const handleSaveSamlConfig = async () => {
-    if (!organization) return;
+  const handleSaveSamlConfig = async (): Promise<boolean> => {
+    if (!organization) return false;
     if (userOrgRole !== 'owner' && userOrgRole !== 'org_admin') {
       toast.error("Access Denied: Only administrators can configure SAML 2.0 SSO.");
-      return;
+      return false;
     }
 
     if (!samlEntityId.trim()) {
       toast.error("IdP Entity ID (Issuer URI) is required.");
-      return;
+      return false;
     }
     if (!samlSsoUrl.trim()) {
       toast.error("IdP Single Sign-On (SSO) URL is required.");
-      return;
+      return false;
     }
     if (!samlCertificate.trim()) {
       toast.error("X.509 Public Certificate (PEM format) is required.");
-      return;
+      return false;
     }
 
     setSamlSaving(true);
@@ -1817,9 +1817,11 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
 
       setSamlProviderMeta(data.samlProvider);
       toast.success("SAML 2.0 configuration saved and synchronized with Identity Platform!", { id: toastId });
+      return true;
     } catch (err: any) {
       console.error("Save SAML config error:", err);
       toast.error(err.message || "Failed to save SAML configuration", { id: toastId });
+      return false;
     } finally {
       setSamlSaving(false);
     }
@@ -1838,9 +1840,10 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
 
     try {
       // If not yet saved to backend, save first
-      await handleSaveSamlConfig();
+      const saved = await handleSaveSamlConfig();
+      if (!saved) throw new Error("SAML configuration was not saved. Resolve the validation error before testing.");
 
-      const response = await apiFetch(`/api/organizations/${organization.id}/saml-config/test`, {
+      const response = await apiFetch(`/api/organizations/${organization.id}/saml-config/test`,{
         method: 'POST'
       });
 
@@ -1848,7 +1851,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
       setSamlTestResult(data);
 
       if (response.ok && data.success) {
-        toast.success("SAML 2.0 validation passed! Identity provider is ready for authentication.", { id: toastId });
+        toast.success("Identity Platform confirms the SAML provider is enabled. Complete a real IdP sign-in before enforcing SSO.", { id: toastId });
       } else {
         toast.error(data.message || "SAML diagnostic test encountered issues.", { id: toastId });
       }
