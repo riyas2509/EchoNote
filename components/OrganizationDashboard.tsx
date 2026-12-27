@@ -767,6 +767,13 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   const [ssoStatus, setSsoStatus] = useState<'disabled' | 'enabled'>('enabled');
   const [ssoProtocol, setSsoProtocol] = useState<'OIDC' | 'SAML'>('OIDC');
   const [ssoIdpUrl, setSsoIdpUrl] = useState('https://accounts.google.com');
+  const [oidcDisplayName, setOidcDisplayName] = useState('Enterprise OIDC');
+  const [oidcClientId, setOidcClientId] = useState('');
+  const [oidcClientSecret, setOidcClientSecret] = useState('');
+  const [oidcProviderMeta, setOidcProviderMeta] = useState<any | null>(null);
+  const [oidcSaving, setOidcSaving] = useState(false);
+  const [oidcTesting, setOidcTesting] = useState(false);
+  const [oidcTestResult, setOidcTestResult] = useState<any | null>(null);
   const [samlStatus, setSamlStatus] = useState<'disabled' | 'enabled'>('disabled');
   const [samlDisplayName, setSamlDisplayName] = useState('Corporate SAML');
   const [samlEntityId, setSamlEntityId] = useState('');
@@ -1090,6 +1097,12 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
     setSsoStatus(sec.ssoStatus || 'enabled');
     setSsoProtocol(sec.ssoProtocol || 'OIDC');
     setSsoIdpUrl(sec.ssoIdpUrl || 'https://accounts.google.com');
+    const oidcCfg = sec.oidcProvider || {};
+    setOidcDisplayName(oidcCfg.displayName || 'Enterprise OIDC');
+    setOidcClientId(oidcCfg.clientId || '');
+    setOidcClientSecret('');
+    setOidcProviderMeta(oidcCfg);
+    setOidcTestResult(null);
     setSamlStatus(sec.samlStatus || (sec.samlProvider?.enabled ? 'enabled' : 'disabled'));
     const samlCfg = sec.samlProvider || {};
     setSamlDisplayName(samlCfg.displayName || 'Corporate SAML');
