@@ -10,7 +10,7 @@ assert.match(routes, /app\.post\(["']\/api\/organizations\/:organizationId\/saml
 assert.match(routes, /app\.post\(["']\/api\/organizations\/:organizationId\/saml-config\/test["']/);
 assert.match(routes, /app\.delete\(["']\/api\/organizations\/:organizationId\/saml-config["']/);
 assert.equal((routes.match(/requireOrgRole\(db,\s*["']org_admin["']\)/g) || []).length, 3);
-assert.match(routes, /createSAMLProviderConfig/);
-assert.match(routes, /updateSAMLProviderConfig/);
+assert.match(routes, /createProviderConfig/);
+assert.match(routes, /updateProviderConfig/);
 assert.match(routes, /deleteProviderConfig/);
 console.log("PASS: authenticated organization SAML create/update/test/delete routes are mounted in the production API.");
