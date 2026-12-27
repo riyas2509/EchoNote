@@ -546,6 +546,10 @@ export const TEST_SUITES: TestSuiteDefinition[] = [
     name: 'Organization SAML Lifecycle Route Registration',
     filePath: 'tests/test_organization_saml_route_registration.ts',
   },
+  {
+    name: 'Organization OIDC Lifecycle and Secret Handling',
+    filePath: 'tests/test_organization_oidc_route_registration.ts',
+  },
 ];
 
 /**
