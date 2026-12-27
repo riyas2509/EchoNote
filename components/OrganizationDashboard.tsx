@@ -2022,6 +2022,15 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
 
   // Compute stats helper
   const activeMembersCount = orgMembers.filter(m => m.status === 'active').length;
+  const organizationProjectIds = new Set(departments.flatMap(department =>
+    Array.isArray(department.projectIds) ? department.projectIds : []
+  ));
+  const organizationProjects = projects.filter(project => {
+    const scopedProject = project as any;
+    return scopedProject.organizationId === organization?.id
+      || scopedProject.orgId === organization?.id
+      || organizationProjectIds.has(project.id);
+  });
   const recordedAudioGB = organizationUsage?.recordedAudioBytes == null
     ? null
     : (organizationUsage.recordedAudioBytes / (1024 * 1024 * 1024)).toFixed(2);
@@ -2498,7 +2507,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
           {/* SECTION: ANALYTICS */}
           {activeTab === 'analytics' && (() => {
             // Analytics Calculations
-            const totalMembers = orgMembers.length;
+            const totalMembers = orgMembers.filter(member => member.status === 'active').length;
             const monthlyAiCost = organizationUsage?.monthlyAiCost ?? null;
             // Revenue and API infrastructure cost have no verified organization-level source yet.
             const monthlyRevenue: number | null = null;
@@ -2515,7 +2524,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
             const profitMarginPercent = netProfit === null || monthlyRevenue === null ? null : (monthlyRevenue > 0 ? (netProfit / monthlyRevenue) * 100 : 0).toFixed(1);
 
             // Top Projects sorting descending by minutesUsed
-            const topProjectsList = [...projects]
+            const topProjectsList = [...organizationProjects]
               .map(p => {
                 const pMinutes = typeof p.minutesUsed === 'number' ? p.minutesUsed : null;
                 const pThinking = typeof p.thinkingRequests === 'number' ? p.thinkingRequests : null;
@@ -2547,21 +2556,11 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
               .slice(0, 5);
 
             // Department Cost Allocation list
-            const deptCostList = departments.map(d => {
-              const deptMembers = orgMembers.filter(m => m.departmentId === d.id);
-              const membersCount = deptMembers.length;
-              const deptMinutes = d.minutesUsed || 0;
-              const deptAiCost = d.aiCost || 0;
-              const costPerMember = membersCount > 0 ? (deptAiCost / membersCount) : 0;
-              return {
-                name: d.name,
-                membersCount,
-                minutesUsed: deptMinutes,
-                aiCost: deptAiCost,
-                costPerMember,
-                aiBudgetLimit: d.aiBudgetLimit
-              };
-            }).sort((a, b) => b.aiCost - a.aiCost);
+            const deptCostList = departments.map(d => ({
+              name: d.name,
+              membersCount: orgMembers.filter(m => m.status === 'active' && m.departmentId === d.id).length,
+              minutesUsed: departmentRecordingMinutes[d.id] ?? null,
+            })).sort((a, b) => (b.minutesUsed ?? -1) - (a.minutesUsed ?? -1));
 
             return (
               <div className="space-y-8">
@@ -2586,8 +2585,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                         ${monthlyRevenue === null ? '—' : monthlyRevenue.toFixed(2)}
                       </div>
                       <p className="text-[10px] text-slate-400 font-medium mt-1 flex items-center space-x-1 truncate">
-                        <span className="text-emerald-600 font-bold shrink-0">100% Core Plan</span>
-                        <span className="truncate">• Verified Billing</span>
+                        <span className="truncate">Revenue is not yet available from a verified billing source.</span>
                       </p>
                     </div>
                   </div>
@@ -2643,7 +2641,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                       </div>
                       <p className="text-[10px] text-slate-400 font-medium mt-1 flex items-center space-x-1 truncate">
                         <span className="text-indigo-600 font-bold shrink-0">{profitMarginPercent === null ? 'Margin unavailable' : `${profitMarginPercent}% Margin`}</span>
-                        <span className="truncate">• Operations Healthy</span>
+                        <span className="truncate">Profitability unavailable until billing costs and revenue are verified.</span>
                       </p>
                     </div>
                   </div>
@@ -2661,18 +2659,8 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                       <div className="text-3xl font-black text-slate-950">
                         {minutesUsed ?? '—'} <span className="text-xs font-bold text-slate-400 uppercase">min used</span>
                       </div>
-                      <p className="text-[11px] text-slate-500">Audio transcription duration processed.</p>
+                      <p className="text-[11px] text-slate-500">Verified usage across active organization members this billing cycle.</p>
                     </div>
-                    <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
-                      <div 
-                        className="bg-indigo-600 h-full rounded-full transition-all" 
-                        style={{ width: `${Math.min(100, ((minutesUsed ?? 0) / 1000) * 100)}%` }}
-                      ></div>
-                    </div>
-                    <p className="text-[9px] font-bold text-slate-400 uppercase tracking-wider flex justify-between">
-                      <span>0 used</span>
-                      <span>1,000 min limit</span>
-                    </p>
                   </div>
 
                   {/* Thinking Requests */}
@@ -2685,42 +2673,22 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                       <div className="text-3xl font-black text-slate-950">
                         {thinkingRequests ?? '—'} <span className="text-xs font-bold text-slate-400 uppercase">requests</span>
                       </div>
-                      <p className="text-[11px] text-slate-500">Total deep intelligence queries processed.</p>
+                      <p className="text-[11px] text-slate-500">Tracked AI requests across active organization members.</p>
                     </div>
-                    <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
-                      <div 
-                        className="bg-amber-500 h-full rounded-full transition-all" 
-                        style={{ width: `${Math.min(100, ((thinkingRequests ?? 0) / 250) * 100)}%` }}
-                      ></div>
-                    </div>
-                    <p className="text-[9px] font-bold text-slate-400 uppercase tracking-wider flex justify-between">
-                      <span>0 used</span>
-                      <span>250 limit</span>
-                    </p>
                   </div>
 
                   {/* Storage Used */}
                   <div className="bg-white border border-slate-200 p-6 rounded-3xl shadow-sm space-y-4">
                     <div className="flex justify-between items-center">
-                      <span className="text-xs font-black uppercase tracking-wider text-slate-400">Storage Capacity</span>
+                      <span className="text-xs font-black uppercase tracking-wider text-slate-400">Recorded Audio Storage</span>
                       <HardDrive size={16} className="text-emerald-500" />
                     </div>
                     <div className="space-y-1">
                       <div className="text-3xl font-black text-slate-950">
-                        {storageUsedGB ?? '—'} <span className="text-xs font-bold text-slate-400 uppercase">GB used</span>
+                        {storageUsedGB ?? '—'} <span className="text-xs font-bold text-slate-400 uppercase">GB</span>
                       </div>
-                      <p className="text-[11px] text-slate-500">Total size of multi-media assets stored.</p>
+                      <p className="text-[11px] text-slate-500">Only verified recording file sizes; not a full workspace storage inventory.</p>
                     </div>
-                    <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
-                      <div 
-                        className="bg-emerald-500 h-full rounded-full transition-all" 
-                        style={{ width: `${Math.min(100, ((storageUsedGB === null ? 0 : parseFloat(storageUsedGB)) / 10.0) * 100)}%` }}
-                      ></div>
-                    </div>
-                    <p className="text-[9px] font-bold text-slate-400 uppercase tracking-wider flex justify-between">
-                      <span>0 GB</span>
-                      <span>10.0 GB Limit</span>
-                    </p>
                   </div>
                 </div>
 
@@ -2855,8 +2823,8 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                               <p className="text-[9px] text-slate-400">Owner: {proj.ownerEmail || 'Admin'}</p>
                             </div>
                             <div className="text-right whitespace-nowrap pl-2">
-                              <p className="text-xs font-extrabold text-slate-900">{proj.minutesUsed} min</p>
-                              <p className="text-[9px] font-semibold text-emerald-600">${proj.aiCost.toFixed(2)} cost</p>
+                              <p className="text-xs font-extrabold text-slate-900">{proj.minutesUsed === null ? '—' : proj.minutesUsed} min</p>
+                              <p className="text-[9px] font-semibold text-emerald-600">${proj.aiCost === null ? '—' : `${proj.aiCost.toFixed(2)} cost`}</p>
                             </div>
                           </div>
                         ))
@@ -2889,8 +2857,8 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                                 <p className="text-[9px] text-slate-400">Dept: {dept?.name || 'Unassigned'}</p>
                               </div>
                               <div className="text-right whitespace-nowrap pl-2">
-                                <p className="text-xs font-extrabold text-slate-900">{member.minutesUsed} min</p>
-                                <p className="text-[9px] font-semibold text-emerald-600">${member.aiCost.toFixed(2)} cost</p>
+                                <p className="text-xs font-extrabold text-slate-900">{member.minutesUsed === null ? '—' : member.minutesUsed} min</p>
+                                <p className="text-[9px] font-semibold text-emerald-600">${member.aiCost === null ? '—' : `${member.aiCost.toFixed(2)} cost`}</p>
                               </div>
                             </div>
                           );
@@ -2908,37 +2876,25 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     <div className="space-y-1">
                       <div className="flex items-center space-x-2">
                         <Layers size={16} className="text-indigo-600" />
-                        <h4 className="text-sm font-black uppercase tracking-wider text-slate-900">AI Cost / Department</h4>
+                        <h4 className="text-sm font-black uppercase tracking-wider text-slate-900">Department Activity</h4>
                       </div>
-                      <p className="text-[10px] text-slate-400">Consolidated financial allocation across corporate units.</p>
+                      <p className="text-[10px] text-slate-400">Completed recording minutes and active member counts by department.</p>
                     </div>
 
                     <div className="divide-y divide-slate-100 flex-1 mt-3 overflow-auto max-h-[250px]">
                       {deptCostList.length > 0 ? (
-                        deptCostList.map((dept, idx) => {
-                          const isOver = dept.aiBudgetLimit && dept.aiBudgetLimit > 0 && dept.aiCost > dept.aiBudgetLimit;
-                          return (
-                            <div key={idx} className="py-3 flex items-center justify-between">
-                              <div className="min-w-0 space-y-0.5">
-                                <p className="text-xs font-bold text-slate-800 truncate flex items-center gap-1.5">
-                                  <span>{dept.name}</span>
-                                  {isOver && (
-                                    <span className="text-[9px] bg-rose-50 text-rose-600 border border-rose-200 px-1.5 py-0.5 rounded-md font-black uppercase">
-                                      Over Budget
-                                    </span>
-                                  )}
-                                </p>
-                                <p className="text-[9px] text-slate-400">
-                                  {dept.membersCount} staff • {dept.aiBudgetLimit && dept.aiBudgetLimit > 0 ? `Budget: $${dept.aiBudgetLimit.toFixed(2)}` : 'No Limit'}
-                                </p>
-                              </div>
-                              <div className="text-right whitespace-nowrap pl-2">
-                                <p className="text-xs font-extrabold text-slate-900">${dept.aiCost.toFixed(2)}</p>
-                                <p className="text-[9px] text-slate-400">${dept.costPerMember.toFixed(2)} / user</p>
-                              </div>
+                        deptCostList.map((dept, idx) => (
+                          <div key={idx} className="py-3 flex items-center justify-between">
+                            <div className="min-w-0 space-y-0.5">
+                              <p className="text-xs font-bold text-slate-800 truncate">{dept.name}</p>
+                              <p className="text-[9px] text-slate-400">{dept.membersCount} active staff</p>
                             </div>
-                          );
-                        })
+                            <div className="text-right whitespace-nowrap pl-2">
+                              <p className="text-xs font-extrabold text-slate-900">{dept.minutesUsed === null ? '—' : dept.minutesUsed} min</p>
+                              <p className="text-[9px] text-slate-400">completed recordings</p>
+                            </div>
+                          </div>
+                        ))
                       ) : (
                         <div className="h-full flex items-center justify-center text-xs text-slate-400 italic py-8">
                           No departments configured.
@@ -3142,7 +3098,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                               <span>{proj.name}</span>
                             </label>
                           ))}
-                          {projects.length === 0 && (
+                          {organizationProjects.length === 0 && (
                             <span className="text-xs italic text-slate-400">No active folders found</span>
                           )}
                         </div>
@@ -3687,7 +3643,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-xs">
-                      {projects.map((proj: any) => (
+                      {organizationProjects.map((proj: any) => (
                         <tr key={proj.id} className="hover:bg-slate-50/50 transition-colors">
                           <td className="py-4 px-6 font-bold text-slate-950 flex items-center space-x-2">
                             <span className="w-2 h-2 rounded-full bg-indigo-500"></span>
@@ -3696,14 +3652,14 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                           <td className="py-4 px-6 text-slate-500 font-medium">{proj.ownerEmail || 'System'}</td>
                           <td className="py-4 px-6">
                             <span className="font-extrabold text-slate-900 bg-slate-100 px-2 py-1 rounded-md">
-                              {proj.members?.length || 1} staff
+                              {typeof proj.members?.length === 'number' ? proj.members.length : '—'} staff
                             </span>
                           </td>
                           <td className="py-4 px-6 font-mono text-slate-700 font-bold">
-                            {proj.minutesUsed || 0} min
+                            {typeof proj.minutesUsed === 'number' ? proj.minutesUsed : '—'} min
                           </td>
                           <td className="py-4 px-6 font-mono text-indigo-600 font-bold">
-                            {proj.thinkingRequests || 0} calls
+                            {typeof proj.thinkingRequests === 'number' ? proj.thinkingRequests : '—'} calls
                           </td>
                           <td className="py-4 px-6">
                             <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold uppercase ${
@@ -3711,7 +3667,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                                 ? 'bg-slate-100 text-slate-500 border border-slate-200' 
                                 : 'bg-emerald-50 text-emerald-600 border border-emerald-100'
                             }`}>
-                              {proj.status || 'active'}
+                              {proj.status || 'unknown'}
                             </span>
                           </td>
                           <td className="py-4 px-6 text-right">
