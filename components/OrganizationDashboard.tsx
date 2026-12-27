@@ -1910,6 +1910,103 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
     }
   };
 
+  const handleSaveOidcConfig = async (): Promise<boolean> => {
+    if (!organization) return false;
+    if (userOrgRole !== 'owner' && userOrgRole !== 'org_admin') {
+      toast.error("Access Denied: Only administrators can configure OIDC.");
+      return false;
+    }
+    if (!/^https:\/\//i.test(ssoIdpUrl.trim()) || !oidcClientId.trim()) {
+      toast.error("A valid HTTPS issuer URL and OIDC client ID are required.");
+      return false;
+    }
+    if (!oidcClientSecret.trim() && !oidcProviderMeta?.hasClientSecret) {
+      toast.error("Enter the OIDC client secret. It will be encrypted before storage.");
+      return false;
+    }
+
+    setOidcSaving(true);
+    const toastId = toast.loading("Synchronizing OIDC provider with Google Identity Platform...");
+    try {
+      const response = await apiFetch(`/api/organizations/${organization.id}/oidc-config`, {
+        method: 'POST',
+        body: JSON.stringify({
+          displayName: oidcDisplayName.trim() || 'Enterprise OIDC',
+          issuer: ssoIdpUrl.trim(),
+          clientId: oidcClientId.trim(),
+          ...(oidcClientSecret.trim() ? { clientSecret: oidcClientSecret.trim() } : {}),
+          enabled: ssoStatus === 'enabled',
+          enforceSso,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok || data.error || !data.success) {
+        throw new Error(data.message || data.error || "Failed to synchronize OIDC provider.");
+      }
+      setOidcProviderMeta(data.oidcProvider);
+      setOidcClientSecret('');
+      toast.success("OIDC provider synchronized with Identity Platform.", { id: toastId });
+      return true;
+    } catch (error: any) {
+      toast.error(error?.message || "Failed to synchronize OIDC provider.", { id: toastId });
+      return false;
+    } finally {
+      setOidcSaving(false);
+    }
+  };
+
+  const handleTestOidcConfig = async () => {
+    if (!organization) return;
+    if (userOrgRole !== 'owner' && userOrgRole !== 'org_admin') {
+      toast.error("Access Denied: Only administrators can test OIDC settings.");
+      return;
+    }
+    setOidcTesting(true);
+    setOidcTestResult(null);
+    const toastId = toast.loading("Checking OIDC provider configuration...");
+    try {
+      const saved = await handleSaveOidcConfig();
+      if (!saved) throw new Error("OIDC configuration was not saved. Resolve the validation error before testing.");
+      const response = await apiFetch(`/api/organizations/${organization.id}/oidc-config/test`, { method: 'POST' });
+      const data = await response.json();
+      setOidcTestResult(data);
+      if (response.ok && data.success) {
+        toast.success("Identity Platform confirms the OIDC provider configuration. Complete a real IdP sign-in before enforcing SSO.", { id: toastId });
+      } else {
+        toast.error(data.message || "OIDC provider check failed.", { id: toastId });
+      }
+    } catch (error: any) {
+      setOidcTestResult({ success: false, message: error?.message || "OIDC provider check failed." });
+      toast.error(error?.message || "OIDC provider check failed.", { id: toastId });
+    } finally {
+      setOidcTesting(false);
+    }
+  };
+
+  const handleDeleteOidcConfig = async () => {
+    if (!organization) return;
+    if (userOrgRole !== 'owner' && userOrgRole !== 'org_admin') {
+      toast.error("Access Denied: Only administrators can delete OIDC provider.");
+      return;
+    }
+    if (!window.confirm("Remove the OIDC provider from Google Identity Platform for this organization?")) return;
+    const toastId = toast.loading("Removing OIDC provider...");
+    try {
+      const response = await apiFetch(`/api/organizations/${organization.id}/oidc-config`, { method: 'DELETE' });
+      const data = await response.json();
+      if (!response.ok || data.error) throw new Error(data.message || "Failed to delete OIDC provider.");
+      setOidcProviderMeta(null);
+      setOidcClientId('');
+      setOidcClientSecret('');
+      setOidcTestResult(null);
+      setSsoStatus('disabled');
+      setEnforceSso(false);
+      toast.success("OIDC provider removed.", { id: toastId });
+    } catch (error: any) {
+      toast.error(error?.message || "Failed to delete OIDC provider.", { id: toastId });
+    }
+  };
+
   // Create API Key via authenticated backend endpoint (secret stored server-side only)
   const handleCreateApiKey = async () => {
     if (!newKeyLabel.trim()) {
