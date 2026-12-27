@@ -2328,7 +2328,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                   { title: "Owner Profile", value: organization.ownerEmail, desc: `Created on ${new Date(organization.createdAt).toLocaleDateString()}`, icon: <UserCheck className="text-blue-600" /> },
                   { title: "Active Workspace Members", value: `${activeMembersCount} Staff`, desc: "Registered and active", icon: <Users className="text-emerald-600" /> },
                   { title: "Corporate Departments", value: `${departments.length} Units`, desc: "Configured departments", icon: <Layers className="text-indigo-600" /> },
-                  { title: "Total Local Storage", value: `${storageUsedGB} GB`, desc: "Of 10.0 GB Limit", icon: <Compass className="text-amber-600" /> }
+                  { title: "Total Local Storage", value: storageUsedGB === null ? "—" : `${storageUsedGB} GB`, desc: "Of 10.0 GB Limit", icon: <Compass className="text-amber-600" /> }
                 ].map((stat, i) => (
                   <div key={i} className="bg-white border border-slate-200 p-5 sm:p-6 rounded-2xl sm:rounded-3xl shadow-sm flex flex-col justify-between hover:shadow-md transition-all min-w-0">
                     <div className="flex justify-between items-start gap-2">
