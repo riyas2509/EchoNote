@@ -550,6 +550,10 @@ export const TEST_SUITES: TestSuiteDefinition[] = [
     name: 'Organization OIDC Lifecycle and Secret Handling',
     filePath: 'tests/test_organization_oidc_route_registration.ts',
   },
+  {
+    name: 'Google Drive OAuth Production Deployment Configuration',
+    filePath: 'tests/test_google_drive_oauth_deployment_config.ts',
+  },
 ];
 
 /**
