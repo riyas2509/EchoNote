@@ -1430,7 +1430,7 @@ async function startServer() {
 
       const ssoProviderName = isSamlProtocol
         ? (samlCfg?.displayName || 'SAML 2.0')
-        : (sec.entraTenantId ? 'Microsoft Entra ID' : 'Enterprise OIDC');
+        : (sec.oidcProvider?.displayName || (sec.entraTenantId ? 'Microsoft Entra ID' : 'Enterprise OIDC'));
 
       const ssoProviderType = sec.ssoProviderType || (isSamlProtocol ? 'SAML' : (sec.entraTenantId ? 'MICROSOFT_ENTRA' : 'OIDC'));
       const tenantId = matchedOrg.identityPlatformTenantId || sec.identityPlatformTenantId || undefined;
@@ -1441,11 +1441,13 @@ async function startServer() {
       const providerId = isSamlProtocol
         ? (configuredProviderId || expectedSamlProviderId)
         : (ssoProviderType === 'MICROSOFT_ENTRA' ? 'microsoft.com' : configuredProviderId);
-      const providerReadiness = await isIdentityPlatformProviderConfigured(
-        isSamlProtocol ? 'SAML' : 'OIDC',
-        providerId,
-        tenantId
-      );
+      const providerReadiness = sec.ssoStatus === 'enabled'
+        ? await isIdentityPlatformProviderConfigured(
+            isSamlProtocol ? 'SAML' : 'OIDC',
+            providerId,
+            tenantId
+          )
+        : false;
       const ssoProviderReady = providerReadiness === true;
       const providerReadinessError = providerReadiness === null;
       let effectiveSsoConfigurationError = ssoConfigurationError || (ssoEnforced && !ssoProviderReady);
