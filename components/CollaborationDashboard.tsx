@@ -1947,6 +1947,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
   // Real-time decision intelligence count & key decisions list
   const [decisionHistoryList, setDecisionHistoryList] = useState<any[]>([]);
   const [decisionCount, setDecisionCount] = useState(0);
+  const [decisionHistoryUnavailable, setDecisionHistoryUnavailable] = useState(false);
 
   useEffect(() => {
     if (!activeProject?.id) return;
@@ -1968,10 +1969,12 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
       const docs = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
       setDecisionHistoryList(docs);
       setDecisionCount(snapshot.size);
+      setDecisionHistoryUnavailable(false);
     }, (err) => {
-      console.warn("Could not listen to decisionHistory, fallback count:", err);
-      // Fallback for demo or offline state
-      setDecisionCount(activeProject.name.toLowerCase() === 'general' ? 2 : 0);
+      console.warn("Could not listen to decisionHistory for the selected project:", err);
+      // A failed read is unknown, not an empty collection and never a fabricated count.
+      setDecisionHistoryList([]);
+      setDecisionHistoryUnavailable(true);
     });
 
     return () => unsubscribe();
@@ -6656,7 +6659,7 @@ export const CollaborationDashboard: React.FC<CollaborationDashboardProps> = ({
             <div className="flex items-start justify-between">
               <div className="space-y-1">
                 <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">AI Decisions Analyzed</p>
-                <h3 className="text-3xl font-black text-slate-900">{decisionCount}</h3>
+                <h3 className="text-3xl font-black text-slate-900">{decisionHistoryUnavailable ? '—' : decisionCount}</h3>
               </div>
               <div className="p-3 bg-purple-50 rounded-xl text-purple-600">
                 <Brain className="w-5 h-5" />
