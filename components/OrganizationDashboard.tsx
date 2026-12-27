@@ -2010,6 +2010,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
       // Force-refresh Firebase ID token so newly issued orgId/orgRole custom claims are active
       // before any subsequent organization-scoped operations occur.
       await refreshOrganizationAuthClaims();
+      setIsManualSetupOpen(false);
 
       toast.success("Corporate Organization successfully created!");
     } catch (err: any) {
@@ -2039,7 +2040,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   }
 
   // No active organization setup: show beautiful creation screen
-  if (!organization) {
+  if (!organization && !isManualSetupOpen) {
     return (
       <div className="p-8 max-w-4xl mx-auto flex flex-col items-center justify-center text-center space-y-8 min-h-[80vh]">
         <div className="w-20 h-20 bg-indigo-50 rounded-3xl flex items-center justify-center shadow-lg text-indigo-600">
@@ -2394,12 +2395,18 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                 ))}
               </div>
 
+              {organizationUsageError && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+                  Organization usage could not be verified: {organizationUsageError}
+                </div>
+              )}
+
               {/* Resource Consumption Grid */}
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 {/* Monthly Minute Meter */}
                 <div className="bg-white border border-slate-200 p-6 rounded-3xl shadow-sm space-y-4">
                   <div className="flex justify-between items-center">
-                    <span className="text-xs font-black uppercase tracking-wider text-slate-400">Monthly Minutes Limit</span>
+                    <span className="text-xs font-black uppercase tracking-wider text-slate-400">Monthly Minutes Used</span>
                     <TrendingUp className="text-indigo-600 w-4 h-4" />
                   </div>
                   <div className="space-y-1">
@@ -2407,9 +2414,6 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                       {organizationUsageLoading ? 'Loading…' : organizationUsage?.monthlyMinutesUsed ?? '—'} <span className="text-sm text-slate-400 font-normal">min</span>
                     </div>
                     <p className="text-[11px] text-slate-500">Verified minutes used by active organization members this billing cycle.</p>
-                  </div>
-                  <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
-                    
                   </div>
                 </div>
 
@@ -2425,9 +2429,6 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     </div>
                     <p className="text-[11px] text-slate-500">Tracked AI requests across active organization members.</p>
                   </div>
-                  <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
-                    
-                  </div>
                 </div>
 
                 {/* Thinking Engine Quota */}
@@ -2441,9 +2442,6 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                       {organizationUsageLoading ? 'Loading…' : organizationUsage?.aiTokensProcessed ?? '—'} <span className="text-sm text-slate-400 font-normal">tokens</span>
                     </div>
                     <p className="text-[11px] text-slate-500">Input and output tokens recorded by AI usage tracking.</p>
-                  </div>
-                  <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
-                    
                   </div>
                 </div>
               </div>
