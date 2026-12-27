@@ -54,10 +54,10 @@ export function registerOrganizationSamlRoutes(app: express.Express, db: admin.f
       const enabled = body.enabled === true;
       const enforceSso = body.enforceSso === true;
 
-      if (!entityId || !/^https:\/\//i.test(ssoUrl) || certificates.length === 0 || certificates.some(cert => !isValidCertificate(cert))) {
+      if (!entityId || !/^https:\/\//i.test(ssoUrl) || certificates.length === 0 || certificates.some(cert => !isValidCertificate(cert)) || (enforceSso && !enabled)) {
         return res.status(400).json({
           error: "INVALID_SAML_CONFIGURATION",
-          message: "Provide an IdP Entity ID, an HTTPS SSO URL, and at least one valid PEM X.509 certificate."
+          message: "Provide an IdP Entity ID, an HTTPS SSO URL, and at least one valid PEM X.509 certificate. SSO enforcement also requires the provider to be enabled."
         });
       }
 
@@ -68,8 +68,8 @@ export function registerOrganizationSamlRoutes(app: express.Express, db: admin.f
         const org = orgSnap.data() || {};
         const security = org.securitySettings || {};
         const tenantId = cleanText(org.identityPlatformTenantId || security.identityPlatformTenantId, 128) || undefined;
-        const providerId = resolveSamlProviderId(organizationId, security.samlProvider?.providerId);
-        const projectId = cleanText(process.env.GOOGLE_CLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID, 128);
+        const providerId = resolveSamlProviderId(organizationId);
+        const projectId = cleanText(process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID, 128);
         const callbackURL = cleanText(process.env.IDENTITY_PLATFORM_SAML_CALLBACK_URL, 2048)
           || (projectId ? `https://${projectId}.firebaseapp.com/__/auth/handler` : "");
         const rpEntityId = cleanText(process.env.IDENTITY_PLATFORM_SAML_RP_ENTITY_ID, 2048) || callbackURL;
@@ -99,6 +99,11 @@ export function registerOrganizationSamlRoutes(app: express.Express, db: admin.f
         } catch (lookupError: any) {
           if (!isMissingProviderError(lookupError)) throw lookupError;
           providerConfig = await providerAuth.createSAMLProviderConfig({ providerId, ...providerOptions });
+        }
+
+        const confirmedConfig = await providerAuth.getSAMLProviderConfig(providerId);
+        if (!confirmedConfig || confirmedConfig.enabled !== enabled) {
+          throw new Error("Identity Platform did not confirm the requested SAML provider state.");
         }
 
         const samlProvider = {
@@ -139,7 +144,7 @@ export function registerOrganizationSamlRoutes(app: express.Express, db: admin.f
         return res.json({
           success: true,
           samlProvider,
-          identityPlatform: { configured: Boolean(providerConfig?.enabled === enabled), providerId },
+          identityPlatform: { configured: Boolean(confirmedConfig?.enabled === enabled), providerId },
           message: "SAML provider configuration was synchronized with Google Identity Platform. Complete an end-to-end sign-in test with the identity provider before enforcing SSO.",
         });
       } catch (error: any) {
