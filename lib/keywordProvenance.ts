@@ -38,9 +38,23 @@ export interface KeywordProvenanceCheckInput {
  * - For legacy recordings (`activeTranscriptVersion` absent or `< 1`), allows reading
  *   existing `keywordIntelligence` as long as status is not `'pending'` or `'failed'`.
  */
-export function hasValidRecordingKeywordProvenance(
+export type KeywordProvenanceIssue =
+  | 'missing_intelligence'
+  | 'pending'
+  | 'failed'
+  | 'status_incomplete'
+  | 'transcript_version_mismatch'
+  | 'invalid_content_hash'
+  | 'content_hash_mismatch';
+
+/**
+ * Returns a non-sensitive reason when keyword intelligence is not safe to expose.
+ * Legacy recordings without an active transcript version retain their existing
+ * compatibility behavior, but explicit pending/failed states still fail closed.
+ */
+export function getRecordingKeywordProvenanceIssue(
   input: KeywordProvenanceCheckInput
-): boolean {
+): KeywordProvenanceIssue | null {
   const {
     keywordIntelligence,
     keywordAnalysisStatus,
@@ -49,38 +63,37 @@ export function hasValidRecordingKeywordProvenance(
   } = input;
 
   if (!keywordIntelligence || typeof keywordIntelligence !== 'object') {
-    return false;
+    return 'missing_intelligence';
   }
-
-  if (keywordAnalysisStatus === 'pending' || keywordAnalysisStatus === 'failed') {
-    return false;
-  }
+  if (keywordAnalysisStatus === 'pending') return 'pending';
+  if (keywordAnalysisStatus === 'failed') return 'failed';
 
   const isVersioned =
     typeof activeTranscriptVersion === 'number' &&
     Number.isInteger(activeTranscriptVersion) &&
     activeTranscriptVersion >= 1;
 
-  if (!isVersioned) {
-    return true;
-  }
-
-  if (keywordAnalysisStatus !== 'completed') {
-    return false;
-  }
-
+  if (!isVersioned) return null;
+  if (keywordAnalysisStatus !== 'completed') return 'status_incomplete';
   if (keywordIntelligence.transcriptVersion !== activeTranscriptVersion) {
-    return false;
+    return 'transcript_version_mismatch';
   }
-
   if (!isValidSha256Hex(contentHash) || !isValidSha256Hex(keywordIntelligence.contentHash)) {
-    return false;
+    return 'invalid_content_hash';
   }
-
-  return (
-    normalizeSha256Hex(keywordIntelligence.contentHash) ===
+  if (
+    normalizeSha256Hex(keywordIntelligence.contentHash) !==
     normalizeSha256Hex(contentHash)
-  );
+  ) {
+    return 'content_hash_mismatch';
+  }
+  return null;
+}
+
+export function hasValidRecordingKeywordProvenance(
+  input: KeywordProvenanceCheckInput
+): boolean {
+  return getRecordingKeywordProvenanceIssue(input) === null;
 }
 
 /**
