@@ -538,6 +538,10 @@ export const TEST_SUITES: TestSuiteDefinition[] = [
     name: 'Production Speaker Route Registration',
     filePath: 'tests/test_speaker_route_server_registration.ts',
   },
+  {
+    name: 'Identity Platform Provider Readiness',
+    filePath: 'tests/test_identity_platform_provider_readiness.ts',
+  },
 ];
 
 /**
