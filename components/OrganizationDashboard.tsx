@@ -511,6 +511,17 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   }, [currentGroup]);
 
   // Firestore Collections & UI States
+  const [organizationUsage, setOrganizationUsage] = useState<{
+    activeMemberCount: number;
+    monthlyMinutesUsed: number | null;
+    aiRequestsProcessed: number;
+    aiTokensProcessed: number;
+    recordedAudioBytes: number | null;
+    recordedAudioInventoryComplete: boolean;
+    memberCountComplete: boolean;
+  } | null>(null);
+  const [organizationUsageLoading, setOrganizationUsageLoading] = useState(false);
+  const [organizationUsageError, setOrganizationUsageError] = useState<string | null>(null);
   const [organization, setOrganization] = useState<Organization & {
     industry?: string;
     timezone?: string;
@@ -547,6 +558,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   const [invitations, setInvitations] = useState<OrgInvitation[]>([]);
   const [loading, setLoading] = useState(true);
   const [isSeeding, setIsSeeding] = useState(false);
+  const [isManualSetupOpen, setIsManualSetupOpen] = useState(false);
   const [chartMetric, setChartMetric] = useState<'financial' | 'usage'>('financial');
 
   // Form & Interaction States
@@ -1000,6 +1012,54 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
     (profile as any)?.accountStatus,
     (profile as any)?.disabled,
   ]);
+
+  // Load server-authoritative usage for this organization. The endpoint independently
+  // authorizes org admins and aggregates only this organization's active members.
+  useEffect(() => {
+    if (!organization?.id) {
+      setOrganizationUsage(null);
+      setOrganizationUsageError(null);
+      setOrganizationUsageLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setOrganizationUsageLoading(true);
+    setOrganizationUsageError(null);
+    setOrganizationUsage(null);
+
+    (async () => {
+      try {
+        const response = await apiFetch(`/api/organizations/${encodeURIComponent(organization.id)}/usage-summary`);
+        const data = await safeApiJson<{
+          success: boolean;
+          usage?: {
+            activeMemberCount: number;
+            monthlyMinutesUsed: number | null;
+            aiRequestsProcessed: number;
+            aiTokensProcessed: number;
+            recordedAudioBytes: number | null;
+            recordedAudioInventoryComplete: boolean;
+            memberCountComplete: boolean;
+          };
+          message?: string;
+        }>(response);
+        if (!response.ok || !data.success || !data.usage) {
+          throw new Error(data.message || `Usage summary unavailable (HTTP ${response.status}).`);
+        }
+        if (!cancelled) setOrganizationUsage(data.usage);
+      } catch (error: any) {
+        if (!cancelled) {
+          setOrganizationUsage(null);
+          setOrganizationUsageError(error?.message || "Organization usage could not be verified.");
+        }
+      } finally {
+        if (!cancelled) setOrganizationUsageLoading(false);
+      }
+    })();
+
+    return () => { cancelled = true; };
+  }, [organization?.id]);
 
   // Set up local forms with loaded organization values
   const initSettingsForm = (org: any) => {
@@ -1958,10 +2018,10 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   };
 
   // Compute stats helper
-  const storageLimit = 10 * 1024 * 1024 * 1024; // 10 GB
   const activeMembersCount = orgMembers.filter(m => m.status === 'active').length;
-  const storageUsedBytes = typeof organization?.storageUsed === 'number' ? organization.storageUsed : null;
-  const storageUsedGB = storageUsedBytes === null ? null : (storageUsedBytes / (1024 * 1024 * 1024)).toFixed(1);
+  const recordedAudioGB = organizationUsage?.recordedAudioBytes == null
+    ? null
+    : (organizationUsage.recordedAudioBytes / (1024 * 1024 * 1024)).toFixed(2);
 
   // Render Skeleton Loader when syncing first load
   if (loading) {
@@ -2020,18 +2080,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
           </button>
           
           <button
-            onClick={() => {
-              setOrganization({
-                id: '',
-                name: 'My Enterprise',
-                ownerId: '',
-                ownerEmail: '',
-                plan: 'enterprise',
-                createdAt: '',
-                logoUrl: '🏢',
-                industry: 'Operations'
-              });
-            }}
+            onClick={() => setIsManualSetupOpen(true)}
             className="px-8 py-4 bg-slate-900 hover:bg-slate-800 text-white rounded-2xl font-bold uppercase tracking-wider text-xs shadow-xl transition-all flex items-center justify-center space-x-2"
           >
             <Plus size={16} />
@@ -2043,12 +2092,12 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   }
 
   // Form for manual creation if user clicked manual setup but hasn't submitted yet
-  if (!organization.id) {
+  if (isManualSetupOpen) {
     return (
       <div className="p-8 max-w-2xl mx-auto space-y-8">
         <div className="flex items-center space-x-4">
           <button 
-            onClick={() => setOrganization(null)}
+            onClick={() => setIsManualSetupOpen(false)}
             className="text-slate-500 hover:text-slate-900"
           >
             <X size={20} />
@@ -2328,7 +2377,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                   { title: "Owner Profile", value: organization.ownerEmail, desc: `Created on ${new Date(organization.createdAt).toLocaleDateString()}`, icon: <UserCheck className="text-blue-600" /> },
                   { title: "Active Workspace Members", value: `${activeMembersCount} Staff`, desc: "Registered and active", icon: <Users className="text-emerald-600" /> },
                   { title: "Corporate Departments", value: `${departments.length} Units`, desc: "Configured departments", icon: <Layers className="text-indigo-600" /> },
-                  { title: "Total Local Storage", value: storageUsedGB === null ? "—" : `${storageUsedGB} GB`, desc: "Of 10.0 GB Limit", icon: <Compass className="text-amber-600" /> }
+                  { title: "Recorded Audio Storage", value: organizationUsageLoading ? "Loading…" : recordedAudioGB === null ? "—" : `${recordedAudioGB} GB`, desc: organizationUsage?.recordedAudioInventoryComplete ? "Verified recording file sizes" : "Recording storage inventory incomplete", icon: <Compass className="text-amber-600" /> }
                 ].map((stat, i) => (
                   <div key={i} className="bg-white border border-slate-200 p-5 sm:p-6 rounded-2xl sm:rounded-3xl shadow-sm flex flex-col justify-between hover:shadow-md transition-all min-w-0">
                     <div className="flex justify-between items-start gap-2">
@@ -2355,15 +2404,12 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                   </div>
                   <div className="space-y-1">
                     <div className="text-3xl font-black text-slate-950">
-                      {organization.monthlyMinutesUsed ?? '—'} <span className="text-sm text-slate-400 font-normal">/ 1000 min</span>
+                      {organizationUsageLoading ? 'Loading…' : organizationUsage?.monthlyMinutesUsed ?? '—'} <span className="text-sm text-slate-400 font-normal">min</span>
                     </div>
-                    <p className="text-[11px] text-slate-500">Corporate minutes processed this billing cycle.</p>
+                    <p className="text-[11px] text-slate-500">Verified minutes used by active organization members this billing cycle.</p>
                   </div>
                   <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
-                    <div 
-                      className="bg-indigo-600 h-full rounded-full transition-all" 
-                      style={{ width: `${Math.min(100, (((organization.monthlyMinutesUsed ?? 0) / 1000) * 100))}%` }}
-                    ></div>
+                    <div className="bg-indigo-600 h-full rounded-full transition-all" style={{ width: "0%" }}></div>
                   </div>
                 </div>
 
@@ -2375,35 +2421,29 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                   </div>
                   <div className="space-y-1">
                     <div className="text-3xl font-black text-slate-950">
-                      {organization.aiUsage ?? '—'} <span className="text-sm text-slate-400 font-normal">queries</span>
+                      {organizationUsageLoading ? 'Loading…' : organizationUsage?.aiRequestsProcessed ?? '—'} <span className="text-sm text-slate-400 font-normal">requests</span>
                     </div>
-                    <p className="text-[11px] text-slate-500">Total intelligence actions analyzed.</p>
+                    <p className="text-[11px] text-slate-500">Tracked AI requests across active organization members.</p>
                   </div>
                   <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
-                    <div 
-                      className="bg-emerald-500 h-full rounded-full transition-all" 
-                      style={{ width: `${Math.min(100, (((organization.aiUsage ?? 0) / 500) * 100))}%` }}
-                    ></div>
+                    <div className="bg-emerald-500 h-full rounded-full transition-all" style={{ width: "0%" }}></div>
                   </div>
                 </div>
 
                 {/* Thinking Engine Quota */}
                 <div className="bg-white border border-slate-200 p-6 rounded-3xl shadow-sm space-y-4">
                   <div className="flex justify-between items-center">
-                    <span className="text-xs font-black uppercase tracking-wider text-slate-400">AI Requests Usage</span>
+                    <span className="text-xs font-black uppercase tracking-wider text-slate-400">AI Tokens Processed</span>
                     <ShieldCheck className="text-amber-500 w-4 h-4" />
                   </div>
                   <div className="space-y-1">
                     <div className="text-3xl font-black text-slate-950">
-                      {organization.thinkingEngineUsage ?? '—'} <span className="text-sm text-slate-400 font-normal">/ 250 AI Requests</span>
+                      {organizationUsageLoading ? 'Loading…' : organizationUsage?.aiTokensProcessed ?? '—'} <span className="text-sm text-slate-400 font-normal">tokens</span>
                     </div>
-                    <p className="text-[11px] text-slate-500">Deep strategic assessments processed.</p>
+                    <p className="text-[11px] text-slate-500">Input and output tokens recorded by AI usage tracking.</p>
                   </div>
                   <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
-                    <div 
-                      className="bg-amber-500 h-full rounded-full transition-all" 
-                      style={{ width: `${Math.min(100, (((organization.thinkingEngineUsage ?? 0) / 250) * 100))}%` }}
-                    ></div>
+                    <div className="bg-amber-500 h-full rounded-full transition-all" style={{ width: "0%" }}></div>
                   </div>
                 </div>
               </div>
