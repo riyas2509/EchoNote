@@ -62,10 +62,13 @@ readonly SECRET_CRON_SECRET="CRON_SECRET=echonote-cron-secret:latest"
 readonly SECRET_INTEGRATION_ENCRYPTION_KEY="INTEGRATION_ENCRYPTION_KEY=echonote-integration-encryption-key:latest"
 readonly SECRET_ZOOM_WEBHOOK_SECRET="ZOOM_WEBHOOK_SECRET=echonote-zoom-webhook-secret:latest"
 readonly SECRET_REPORT_DOWNLOAD_SECRET="REPORT_DOWNLOAD_SECRET=echonote-report-download-secret:latest"
+readonly SECRET_GOOGLE_DRIVE_OAUTH_CLIENT_ID="GOOGLE_DRIVE_OAUTH_CLIENT_ID=echonote-google-drive-oauth-client-id:latest"
+readonly SECRET_GOOGLE_DRIVE_OAUTH_CLIENT_SECRET="GOOGLE_DRIVE_OAUTH_CLIENT_SECRET=echonote-google-drive-oauth-client-secret:latest"
+readonly SECRET_GOOGLE_DRIVE_OAUTH_STATE_SECRET="GOOGLE_DRIVE_OAUTH_STATE_SECRET=echonote-google-drive-oauth-state-secret:latest"
 
-readonly CLOUD_RUN_SECRETS="${SECRET_GEMINI_API_KEY},${SECRET_RAZORPAY_KEY_SECRET},${SECRET_RAZORPAY_WEBHOOK_SECRET},${SECRET_RESEND_API_KEY},${SECRET_PLAYBACK_SECRET},${SECRET_CRON_SECRET},${SECRET_INTEGRATION_ENCRYPTION_KEY},${SECRET_ZOOM_WEBHOOK_SECRET},${SECRET_REPORT_DOWNLOAD_SECRET}"
+readonly CLOUD_RUN_SECRETS="${SECRET_GEMINI_API_KEY},${SECRET_RAZORPAY_KEY_SECRET},${SECRET_RAZORPAY_WEBHOOK_SECRET},${SECRET_RESEND_API_KEY},${SECRET_PLAYBACK_SECRET},${SECRET_CRON_SECRET},${SECRET_INTEGRATION_ENCRYPTION_KEY},${SECRET_ZOOM_WEBHOOK_SECRET},${SECRET_REPORT_DOWNLOAD_SECRET},${SECRET_GOOGLE_DRIVE_OAUTH_CLIENT_ID},${SECRET_GOOGLE_DRIVE_OAUTH_CLIENT_SECRET},${SECRET_GOOGLE_DRIVE_OAUTH_STATE_SECRET}"
 
-# Complete set of ordinary (non-secret) production environment variables (9 total).
+# Complete set of ordinary (non-secret) production environment variables (11 total).
 # Uses --set-env-vars to replace all ordinary environment variables, ensuring complete
 # elimination of legacy plain secrets (GEMINI_API_KEY, RAZORPAY_KEY_SECRET, etc.) from
 # the ordinary env-var pool and avoiding Cloud Run type conflicts with --set-secrets.
@@ -75,6 +78,7 @@ NODE_ENV=production,\
 ALLOW_PRODUCTION_RESOURCES=true,\
 APP_URL=https://echonote-25.ai.studio,\
 RESEND_FROM_EMAIL=EchoNote <invitations@echotechai.in>,\
+GOOGLE_DRIVE_OAUTH_REDIRECT_URI=https://echonote-25.vercel.app/app/integrations/google-drive/callback,\
 RAZORPAY_PRO_MONTHLY_PLAN_ID=$PLAN_PRO_MONTHLY,\
 RAZORPAY_PRO_YEARLY_PLAN_ID=$PLAN_PRO_YEARLY,\
 RAZORPAY_TEAM_MONTHLY_PLAN_ID=$PLAN_TEAM_MONTHLY,\
@@ -127,6 +131,28 @@ validate_active_gcloud_project() {
     echo "Expected project: '$EXPECTED_PROJECT_ID'" >&2
     echo "Please switch your active gcloud project using:" >&2
     echo "  gcloud config set project $EXPECTED_PROJECT_ID" >&2
+    exit 1
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# 2b. Required Google Drive OAuth Secret Manager References
+# ------------------------------------------------------------------------------
+validate_google_drive_oauth_secrets() {
+  local required_secrets=(
+    "echonote-google-drive-oauth-client-id"
+    "echonote-google-drive-oauth-client-secret"
+    "echonote-google-drive-oauth-state-secret"
+  )
+  local missing=0
+  for secret_name in "${required_secrets[@]}"; do
+    if ! gcloud secrets describe "$secret_name" --project="$PROJECT_ID" >/dev/null 2>&1; then
+      echo "ERROR: Required Google Drive OAuth secret is missing: $secret_name" >&2
+      missing=1
+    fi
+  done
+  if [ "$missing" -ne 0 ]; then
+    echo "Create the Google Drive OAuth secrets with scripts/setup-google-drive-oauth-secrets.sh before deploying." >&2
     exit 1
   fi
 }
@@ -369,7 +395,7 @@ print_deployment_summary() {
   echo "  Razorpay Team Monthly Plan:  VALID"
   echo "  Razorpay Team Yearly Plan:   VALID"
   echo "  Ordinary Env Vars Mode:      Complete replacement (--set-env-vars)"
-  echo "  Ordinary Env Vars Config:    10 verified non-secret variables (includes ALLOW_PRODUCTION_RESOURCES=true)"
+  echo "  Ordinary Env Vars Config:    11 verified non-secret variables (includes Google Drive callback URL)"
   echo "  Authoritative Sender:        RESEND_FROM_EMAIL=EchoNote <invitations@echotechai.in>"
   echo "  Canonical App URL:           APP_URL=https://echonote-25.ai.studio"
   echo "  Secret Manager References ($secret_count production secrets):"
@@ -403,6 +429,7 @@ case "$ACTION" in
   update-env)
     validate_target
     validate_active_gcloud_project
+    validate_google_drive_oauth_secrets
     validate_plan_ids
     validate_razorpay_key_id
     validate_razorpay_mode
