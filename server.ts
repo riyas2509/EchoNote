@@ -1264,6 +1264,51 @@ async function startServer() {
     };
   }
 
+  const identityProviderReadinessCache = new Map<string, { expiresAt: number; configured: boolean | null }>();
+
+  async function isIdentityPlatformProviderConfigured(
+    protocol: 'OIDC' | 'SAML',
+    providerId: string | undefined,
+    tenantId?: string
+  ): Promise<boolean | null> {
+    const cleanProviderId = String(providerId || '').trim();
+    if (!cleanProviderId) return false;
+    const cacheKey = `${tenantId || 'default'}:${protocol}:${cleanProviderId}`;
+    const cached = identityProviderReadinessCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.configured;
+
+    try {
+      const baseAuth: any = admin.auth();
+      const providerAuth: any = tenantId
+        ? baseAuth.tenantManager().authForTenant(tenantId)
+        : baseAuth;
+      const method = protocol === 'SAML'
+        ? providerAuth.getSAMLProviderConfig
+        : providerAuth.getOIDCProviderConfig;
+      if (typeof method !== 'function') {
+        identityProviderReadinessCache.set(cacheKey, { expiresAt: Date.now() + 30_000, configured: null });
+        return null;
+      }
+      const config = await method.call(providerAuth, cleanProviderId);
+      const configured = Boolean(config && config.enabled === true);
+      identityProviderReadinessCache.set(cacheKey, { expiresAt: Date.now() + 30_000, configured });
+      return configured;
+    } catch (error: any) {
+      const code = String(error?.code || '');
+      const isMissing = code.includes('configuration-not-found') || code.includes('not-found');
+      const configured = isMissing ? false : null;
+      identityProviderReadinessCache.set(cacheKey, { expiresAt: Date.now() + 10_000, configured });
+      if (!isMissing) {
+        console.warn('[AuthDiscovery] Could not verify Identity Platform provider readiness:', {
+          protocol,
+          providerId: cleanProviderId,
+          code: code || 'unknown',
+        });
+      }
+      return configured;
+    }
+  }
+
   /**
    * Domain Discovery Endpoint:
    * Determines authentication policy before authentication is completed.
@@ -1394,24 +1439,48 @@ async function startServer() {
 
       const ssoProviderType = sec.ssoProviderType || (isSamlProtocol ? 'SAML' : (sec.entraTenantId ? 'MICROSOFT_ENTRA' : 'OIDC'));
       const tenantId = matchedOrg.identityPlatformTenantId || sec.identityPlatformTenantId || undefined;
+      const enterpriseSsoConfig = sec.ssoConfig || {};
+      const configuredProviderId = isSamlProtocol
+        ? (samlCfg?.providerId || enterpriseSsoConfig.providerId)
+        : (enterpriseSsoConfig.providerId || sec.oidcProvider?.providerId || sec.oidcProviderId);
+      const providerId = isSamlProtocol
+        ? (configuredProviderId || expectedSamlProviderId)
+        : (ssoProviderType === 'MICROSOFT_ENTRA' ? 'microsoft.com' : configuredProviderId);
+      const providerReadiness = await isIdentityPlatformProviderConfigured(
+        isSamlProtocol ? 'SAML' : 'OIDC',
+        providerId,
+        tenantId
+      );
+      const ssoProviderReady = providerReadiness === true;
+      const providerReadinessError = providerReadiness === null;
+      const effectiveSsoConfigurationError = ssoConfigurationError || (ssoEnforced && !ssoProviderReady);
+      if (!ssoEnforced && !effectiveSsoConfigurationError && !ssoProviderReady) {
+        allowedMethods = allowedMethods.filter(method => method !== 'sso');
+        if (allowedMethods.length === 0) allowedMethods = ['password'];
+      }
 
       return res.json({
         authMode: "enterprise",
         domain,
         ssoEnforced,
-        ssoEnforcementState: ssoState,
+        ssoEnforcementState: effectiveSsoConfigurationError ? 'SSO_CONFIGURATION_ERROR' : ssoState,
         organizationName: matchedOrg.name || "Enterprise Workspace",
         ssoProvider: ssoProviderName,
         ssoProviderType,
         ssoProtocol: isSamlProtocol ? 'SAML' : 'OIDC',
-        providerId: isSamlProtocol ? (samlCfg?.providerId || expectedSamlProviderId) : (sec.oidcProvider?.clientId || sec.entraTenantId ? 'microsoft.com' : undefined),
-        samlProviderId: isSamlProtocol ? (samlCfg?.providerId || expectedSamlProviderId) : undefined,
+        providerId: ssoProviderReady ? providerId : undefined,
+        samlProviderId: isSamlProtocol && ssoProviderReady ? providerId : undefined,
         entraTenantId: sec.entraTenantId || undefined,
         identityPlatformTenantId: tenantId,
-        ssoConfigurationError,
-        ssoErrorMessage: ssoConfigurationError
-          ? "Your organization requires Single Sign-On, but the SSO configuration has an issue. Please contact your organization administrator."
-          : undefined,
+        ssoProviderReady,
+        ssoConfigurationError: effectiveSsoConfigurationError,
+        ssoErrorMessage: effectiveSsoConfigurationError
+          ? "Your organization requires Single Sign-On, but its identity provider is not configured or could not be verified in Google Identity Platform. Contact your organization administrator."
+          : providerReadinessError
+            ? "Your organization's SSO provider could not be verified. Password sign-in remains available while an administrator checks the configuration."
+            : !ssoProviderReady
+              ? "Your domain is verified, but Single Sign-On is not configured in Google Identity Platform. Password sign-in remains available."
+              : undefined,
         allowedAuthMethods: allowedMethods,
         rawAllowedAuthMethods: sec.allowedAuthMethods || undefined,
         isDomainVerified: true,
