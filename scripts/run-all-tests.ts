@@ -530,6 +530,10 @@ export const TEST_SUITES: TestSuiteDefinition[] = [
     name: 'Google Drive Remote Folder Browser React DOM Verification (Milestone 2C.4.5b.5b)',
     filePath: 'tests/test_google_drive_folder_dom.ts',
   },
+  {
+    name: 'Organization Usage Aggregation Tenant Isolation',
+    filePath: 'tests/test_organization_usage_aggregation.ts',
+  },
 ];
 
 /**
