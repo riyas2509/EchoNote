@@ -7,16 +7,16 @@ async function run() {
     getProviderConfig: async (id) => ({ enabled: id === "oidc.org-a" }),
   }, "oidc.org-a"), true);
   assert.equal(await verifyIdentityPlatformProvider({
-    getOIDCProviderConfig: async () => ({ enabled: false }),
+    getProviderConfig: async () => ({ enabled: false }),
   }, "oidc.org-a"), false);
   assert.equal(await verifyIdentityPlatformProvider({
     getProviderConfig: async () => ({ enabled: true }),
   }, "saml.org-a"), true);
   assert.equal(await verifyIdentityPlatformProvider({
-    getOIDCProviderConfig: async () => { throw Object.assign(new Error("missing"), { code: "auth/configuration-not-found" }); },
+    getProviderConfig: async () => { throw Object.assign(new Error("missing"), { code: "auth/configuration-not-found" }); },
   }, "oidc.missing"), false);
   assert.equal(await verifyIdentityPlatformProvider({
-    getOIDCProviderConfig: async () => { throw Object.assign(new Error("permission"), { code: "permission-denied" }); },
+    getProviderConfig: async () => { throw Object.assign(new Error("permission"), { code: "permission-denied" }); },
   }, "oidc.unknown"), null);
   console.log("PASS: Identity Platform provider readiness distinguishes enabled, disabled, missing and unverifiable providers.");
 }
