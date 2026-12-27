@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { aggregateOrganizationUsage } from "../lib/organizationUsageRoutes.ts";
 
-function makeDb(data: Record<string, Record<string, any>>) {
+function makeDb(data: Record<string, Record<string, any>>, recordingsOverride?: any[]) {
   const collections: Record<string, any[]> = {
     organizations: [{ id: "org_a", data: { ownerId: "owner_a" } }],
     orgMembers: [
@@ -10,7 +10,7 @@ function makeDb(data: Record<string, Record<string, any>>) {
       { id: "m3", data: { orgId: "org_a", userId: "inactive_a", status: "deactivated" } },
       { id: "m4", data: { orgId: "org_other", userId: "foreign_a", status: "active" } },
     ],
-    recordings: [
+    recordings: recordingsOverride || [
       { id: "r1", data: { userId: "owner_a", storagePath: "recordings/owner/a.wav", fileSize: 1024, status: "completed" } },
       { id: "r2", data: { userId: "staff_a", storagePath: "recordings/staff/b.wav", fileSizeBytes: 2048, status: "processing" } },
       { id: "r3", data: { userId: "inactive_a", storagePath: "recordings/inactive/c.wav", fileSize: 4096 } },
@@ -70,7 +70,7 @@ async function run() {
     organizations: { org_a: { ownerId: "owner_a" } },
     users: { owner_a: { monthlyMinutesUsed: 0 }, staff_a: { monthlyMinutesUsed: 0 } },
     userAnalytics: {},
-  });
+  }, [{ id: "r-missing-size", data: { userId: "owner_a", storagePath: "recordings/owner/unknown.wav" } }]);
   const incomplete = await aggregateOrganizationUsage(incompleteDb as any, "org_a");
   assert.ok(incomplete);
   assert.equal(incomplete.monthlyMinutesUsed, 0);
@@ -81,7 +81,7 @@ async function run() {
   const missing = await aggregateOrganizationUsage(makeDb({}) as any, "org_missing");
   assert.equal(missing, null);
 
-  assert.throws(() => aggregateOrganizationUsage(db as any, "bad/org"));
+  await assert.rejects(() => aggregateOrganizationUsage(db as any, "bad/org"));
   console.log("PASS: organization usage aggregation is tenant-scoped, excludes inactive members and deleted recordings, and fails closed for incomplete storage inventory.");
 }
 
