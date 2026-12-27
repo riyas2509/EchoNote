@@ -2261,16 +2261,18 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
               <div className="bg-white border border-slate-200 p-6 rounded-3xl shadow-sm space-y-6">
                 <div>
                   <h3 className="text-sm font-black uppercase tracking-wider text-slate-900">Transcription Volume per Department</h3>
-                  <p className="text-xs text-slate-500 mt-0.5">Estimated storage and transcript allocation segmentations in Firestore</p>
+                  <p className="text-xs text-slate-500 mt-0.5">Recorded transcription minutes from this organization's department records</p>
                 </div>
                 
                 <div className="h-64 w-full">
-                  {departments.length > 0 ? (
+                  {departments.some(d => typeof d.minutesUsed === 'number') ? (
                     <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={departments.map((d, i) => ({
-                        name: d.name,
-                        'Minutes Transcribed': (d.projectIds?.length || 0) * 120 + (i * 35) + 30
-                      }))}>
+                      <BarChart data={departments
+                        .filter(d => typeof d.minutesUsed === 'number')
+                        .map(d => ({
+                          name: d.name,
+                          'Minutes Transcribed': d.minutesUsed as number
+                        }))}>
                         <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
                         <XAxis dataKey="name" fontSize={11} stroke="#94a3b8" />
                         <YAxis fontSize={11} stroke="#94a3b8" />
@@ -2280,7 +2282,9 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     </ResponsiveContainer>
                   ) : (
                     <div className="flex h-full items-center justify-center text-slate-400 text-sm italic">
-                      No departments created yet. Go to the Departments tab to create one.
+                      {departments.length === 0
+                        ? 'No departments created yet. Go to the Departments tab to create one.'
+                        : 'No verified transcription-volume data is available for these departments yet.'}
                     </div>
                   )}
                 </div>
