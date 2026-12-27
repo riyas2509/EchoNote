@@ -1809,8 +1809,8 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   // Compute stats helper
   const storageLimit = 10 * 1024 * 1024 * 1024; // 10 GB
   const activeMembersCount = orgMembers.filter(m => m.status === 'active').length;
-  const storageUsedBytes = organization?.storageUsed || 2400000000;
-  const storageUsedGB = (storageUsedBytes / (1024 * 1024 * 1024)).toFixed(1);
+  const storageUsedBytes = typeof organization?.storageUsed === 'number' ? organization.storageUsed : null;
+  const storageUsedGB = storageUsedBytes === null ? null : (storageUsedBytes / (1024 * 1024 * 1024)).toFixed(1);
 
   // Render Skeleton Loader when syncing first load
   if (loading) {
@@ -2204,14 +2204,14 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                   </div>
                   <div className="space-y-1">
                     <div className="text-3xl font-black text-slate-950">
-                      {organization.monthlyMinutesUsed || 320} <span className="text-sm text-slate-400 font-normal">/ 1000 min</span>
+                      {organization.monthlyMinutesUsed ?? '—'} <span className="text-sm text-slate-400 font-normal">/ 1000 min</span>
                     </div>
                     <p className="text-[11px] text-slate-500">Corporate minutes processed this billing cycle.</p>
                   </div>
                   <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
                     <div 
                       className="bg-indigo-600 h-full rounded-full transition-all" 
-                      style={{ width: `${Math.min(100, (((organization.monthlyMinutesUsed || 320) / 1000) * 100))}%` }}
+                      style={{ width: `${Math.min(100, (((organization.monthlyMinutesUsed ?? 0) / 1000) * 100))}%` }}
                     ></div>
                   </div>
                 </div>
@@ -2224,14 +2224,14 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                   </div>
                   <div className="space-y-1">
                     <div className="text-3xl font-black text-slate-950">
-                      {organization.aiUsage || 145} <span className="text-sm text-slate-400 font-normal">queries</span>
+                      {organization.aiUsage ?? '—'} <span className="text-sm text-slate-400 font-normal">queries</span>
                     </div>
                     <p className="text-[11px] text-slate-500">Total intelligence actions analyzed.</p>
                   </div>
                   <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
                     <div 
                       className="bg-emerald-500 h-full rounded-full transition-all" 
-                      style={{ width: `${Math.min(100, (((organization.aiUsage || 145) / 500) * 100))}%` }}
+                      style={{ width: `${Math.min(100, (((organization.aiUsage ?? 0) / 500) * 100))}%` }}
                     ></div>
                   </div>
                 </div>
@@ -2244,14 +2244,14 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                   </div>
                   <div className="space-y-1">
                     <div className="text-3xl font-black text-slate-950">
-                      {organization.thinkingEngineUsage || 84} <span className="text-sm text-slate-400 font-normal">/ 250 AI Requests</span>
+                      {organization.thinkingEngineUsage ?? '—'} <span className="text-sm text-slate-400 font-normal">/ 250 AI Requests</span>
                     </div>
                     <p className="text-[11px] text-slate-500">Deep strategic assessments processed.</p>
                   </div>
                   <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
                     <div 
                       className="bg-amber-500 h-full rounded-full transition-all" 
-                      style={{ width: `${Math.min(100, (((organization.thinkingEngineUsage || 84) / 250) * 100))}%` }}
+                      style={{ width: `${Math.min(100, (((organization.thinkingEngineUsage ?? 0) / 250) * 100))}%` }}
                     ></div>
                   </div>
                 </div>
@@ -2292,26 +2292,26 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
           {activeTab === 'analytics' && (() => {
             // Analytics Calculations
             const totalMembers = orgMembers.length;
-            const monthlyAiCost = organization?.monthlyAiCost || 48.50;
-            const monthlyRevenue = organization?.monthlyRevenue || 1500.00;
-            const apiCost = organization?.apiCost || 14.20;
-            const minutesUsed = organization?.monthlyMinutesUsed || 320;
-            const thinkingRequests = organization?.thinkingEngineUsage || 84;
-            const storageUsedBytes = organization?.storageUsed || 2589000000;
-            const storageUsedGB = (storageUsedBytes / (1024 * 1024 * 1024)).toFixed(2);
+            const monthlyAiCost = typeof organization?.monthlyAiCost === 'number' ? organization.monthlyAiCost : null;
+            const monthlyRevenue = typeof organization?.monthlyRevenue === 'number' ? organization.monthlyRevenue : null;
+            const apiCost = typeof organization?.apiCost === 'number' ? organization.apiCost : null;
+            const minutesUsed = typeof organization?.monthlyMinutesUsed === 'number' ? organization.monthlyMinutesUsed : null;
+            const thinkingRequests = typeof organization?.thinkingEngineUsage === 'number' ? organization.thinkingEngineUsage : null;
+            const storageUsedBytes = typeof organization?.storageUsed === 'number' ? organization.storageUsed : null;
+            const storageUsedGB = storageUsedBytes === null ? null : (storageUsedBytes / (1024 * 1024 * 1024)).toFixed(2);
 
-            const aiCostPerUser = (totalMembers > 0 ? (monthlyAiCost / totalMembers) : 0).toFixed(2);
-            const revenuePerUser = (totalMembers > 0 ? (monthlyRevenue / totalMembers) : 0).toFixed(2);
-            const netProfit = (monthlyRevenue - monthlyAiCost - apiCost);
-            const profitPerUser = (totalMembers > 0 ? (netProfit / totalMembers) : 0).toFixed(2);
-            const profitMarginPercent = (monthlyRevenue > 0 ? (netProfit / monthlyRevenue) * 100 : 0).toFixed(1);
+            const aiCostPerUser = monthlyAiCost === null ? null : (totalMembers > 0 ? (monthlyAiCost / totalMembers) : 0).toFixed(2);
+            const revenuePerUser = monthlyRevenue === null ? null : (totalMembers > 0 ? (monthlyRevenue / totalMembers) : 0).toFixed(2);
+            const netProfit = monthlyRevenue === null || monthlyAiCost === null || apiCost === null ? null : monthlyRevenue - monthlyAiCost - apiCost;
+            const profitPerUser = netProfit === null ? null : (totalMembers > 0 ? (netProfit / totalMembers) : 0).toFixed(2);
+            const profitMarginPercent = netProfit === null || monthlyRevenue === null ? null : (monthlyRevenue > 0 ? (netProfit / monthlyRevenue) * 100 : 0).toFixed(1);
 
             // Top Projects sorting descending by minutesUsed
             const topProjectsList = [...projects]
               .map(p => {
                 const pMinutes = p.minutesUsed || 0;
                 const pThinking = p.thinkingRequests || 0;
-                const pCost = p.aiCost || Number((pMinutes * 0.10 + pThinking * 0.15).toFixed(2));
+                const pCost = typeof p.aiCost === 'number' ? p.aiCost : null;
                 return {
                   ...p,
                   minutesUsed: pMinutes,
@@ -2326,7 +2326,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
             const topMembersList = [...orgMembers]
               .map(m => {
                 const mMinutes = m.minutesUsed || 0;
-                const mAiCost = m.aiCost || Number((mMinutes * 0.10).toFixed(2));
+                const mAiCost = typeof m.aiCost === 'number' ? m.aiCost : null;
                 const mAiUsage = m.aiUsage || 0;
                 return {
                   ...m,
@@ -2375,7 +2375,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     </div>
                     <div className="mt-4 min-w-0">
                       <div className="text-2xl font-black text-slate-950 tracking-tight truncate">
-                        ${monthlyRevenue.toFixed(2)}
+                        ${monthlyRevenue === null ? '—' : monthlyRevenue.toFixed(2)}
                       </div>
                       <p className="text-[10px] text-slate-400 font-medium mt-1 flex items-center space-x-1 truncate">
                         <span className="text-emerald-600 font-bold shrink-0">100% Core Plan</span>
@@ -2394,10 +2394,10 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     </div>
                     <div className="mt-4 min-w-0">
                       <div className="text-2xl font-black text-slate-950 tracking-tight truncate">
-                        ${monthlyAiCost.toFixed(2)}
+                        ${monthlyAiCost === null ? '—' : monthlyAiCost.toFixed(2)}
                       </div>
                       <p className="text-[10px] text-slate-400 font-medium mt-1 flex items-center space-x-1 truncate">
-                        <span className="text-rose-600 font-bold shrink-0">{((monthlyAiCost / monthlyRevenue) * 100).toFixed(1)}%</span>
+                        <span className="text-rose-600 font-bold shrink-0">{monthlyAiCost === null || monthlyRevenue === null || monthlyRevenue === 0 ? '—' : `${((monthlyAiCost / monthlyRevenue) * 100).toFixed(1)}%`}</span>
                         <span className="truncate">Of Monthly Revenue</span>
                       </p>
                     </div>
@@ -2413,7 +2413,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     </div>
                     <div className="mt-4 min-w-0">
                       <div className="text-2xl font-black text-slate-950 tracking-tight truncate">
-                        ${apiCost.toFixed(2)}
+                        ${apiCost === null ? '—' : apiCost.toFixed(2)}
                       </div>
                       <p className="text-[10px] text-slate-400 font-medium mt-1 truncate">
                         Infra proxy &amp; search grounding
@@ -2431,10 +2431,10 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     </div>
                     <div className="mt-4 min-w-0">
                       <div className="text-2xl font-black text-indigo-600 tracking-tight truncate">
-                        ${netProfit.toFixed(2)}
+                        ${netProfit === null ? '—' : netProfit.toFixed(2)}
                       </div>
                       <p className="text-[10px] text-slate-400 font-medium mt-1 flex items-center space-x-1 truncate">
-                        <span className="text-indigo-600 font-bold shrink-0">{profitMarginPercent}% Margin</span>
+                        <span className="text-indigo-600 font-bold shrink-0">{profitMarginPercent === null ? 'Margin unavailable' : `${profitMarginPercent}% Margin`}</span>
                         <span className="truncate">• Operations Healthy</span>
                       </p>
                     </div>
@@ -2451,14 +2451,14 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     </div>
                     <div className="space-y-1">
                       <div className="text-3xl font-black text-slate-950">
-                        {minutesUsed} <span className="text-xs font-bold text-slate-400 uppercase">min used</span>
+                        {minutesUsed ?? '—'} <span className="text-xs font-bold text-slate-400 uppercase">min used</span>
                       </div>
                       <p className="text-[11px] text-slate-500">Audio transcription duration processed.</p>
                     </div>
                     <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
                       <div 
                         className="bg-indigo-600 h-full rounded-full transition-all" 
-                        style={{ width: `${Math.min(100, (minutesUsed / 1000) * 100)}%` }}
+                        style={{ width: `${Math.min(100, ((minutesUsed ?? 0) / 1000) * 100)}%` }}
                       ></div>
                     </div>
                     <p className="text-[9px] font-bold text-slate-400 uppercase tracking-wider flex justify-between">
@@ -2475,14 +2475,14 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     </div>
                     <div className="space-y-1">
                       <div className="text-3xl font-black text-slate-950">
-                        {thinkingRequests} <span className="text-xs font-bold text-slate-400 uppercase">requests</span>
+                        {thinkingRequests ?? '—'} <span className="text-xs font-bold text-slate-400 uppercase">requests</span>
                       </div>
                       <p className="text-[11px] text-slate-500">Total deep intelligence queries processed.</p>
                     </div>
                     <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
                       <div 
                         className="bg-amber-500 h-full rounded-full transition-all" 
-                        style={{ width: `${Math.min(100, (thinkingRequests / 250) * 100)}%` }}
+                        style={{ width: `${Math.min(100, ((thinkingRequests ?? 0) / 250) * 100)}%` }}
                       ></div>
                     </div>
                     <p className="text-[9px] font-bold text-slate-400 uppercase tracking-wider flex justify-between">
@@ -2499,14 +2499,14 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     </div>
                     <div className="space-y-1">
                       <div className="text-3xl font-black text-slate-950">
-                        {storageUsedGB} <span className="text-xs font-bold text-slate-400 uppercase">GB used</span>
+                        {storageUsedGB ?? '—'} <span className="text-xs font-bold text-slate-400 uppercase">GB used</span>
                       </div>
                       <p className="text-[11px] text-slate-500">Total size of multi-media assets stored.</p>
                     </div>
                     <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
                       <div 
                         className="bg-emerald-500 h-full rounded-full transition-all" 
-                        style={{ width: `${Math.min(100, (parseFloat(storageUsedGB) / 10.0) * 100)}%` }}
+                        style={{ width: `${Math.min(100, ((storageUsedGB === null ? 0 : parseFloat(storageUsedGB)) / 10.0) * 100)}%` }}
                       ></div>
                     </div>
                     <p className="text-[9px] font-bold text-slate-400 uppercase tracking-wider flex justify-between">
@@ -2527,19 +2527,19 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-8 pt-2">
                       <div className="border-l-2 border-indigo-500 pl-4 space-y-1">
                         <span className="text-xs text-indigo-300 uppercase tracking-wider font-bold">AI Cost / User</span>
-                        <div className="text-3xl font-black">${aiCostPerUser}</div>
+                        <div className="text-3xl font-black">${aiCostPerUser ?? '—'}</div>
                         <p className="text-[10px] text-indigo-200">Gemini credits consumed per member</p>
                       </div>
 
                       <div className="border-l-2 border-emerald-500 pl-4 space-y-1">
                         <span className="text-xs text-indigo-300 uppercase tracking-wider font-bold">Revenue / User</span>
-                        <div className="text-3xl font-black text-emerald-400">${revenuePerUser}</div>
+                        <div className="text-3xl font-black text-emerald-400">${revenuePerUser ?? '—'}</div>
                         <p className="text-[10px] text-indigo-200">Invoiced subscription share per member</p>
                       </div>
 
                       <div className="border-l-2 border-amber-400 pl-4 space-y-1">
                         <span className="text-xs text-indigo-300 uppercase tracking-wider font-bold">Profit / User</span>
-                        <div className="text-3xl font-black text-amber-300">${profitPerUser}</div>
+                        <div className="text-3xl font-black text-amber-300">${profitPerUser ?? '—'}</div>
                         <p className="text-[10px] text-indigo-200">Net operating margin contribution</p>
                       </div>
                     </div>
