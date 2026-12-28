@@ -369,11 +369,14 @@ async function runTestSuite() {
   });
 
   // t_starting_tomorrow: starting within next 3 days
+  const safelyOutsideDueSoonWindow = new Date();
+  safelyOutsideDueSoonWindow.setDate(safelyOutsideDueSoonWindow.getDate() + 5);
+  const laterDueDateStr = safelyOutsideDueSoonWindow.toISOString().split('T')[0];
   service.createTask('proj_alpha', alice, {
     title: 'Starting Soon Task',
     status: 'pending',
     startDate: tomorrowStr,
-    dueDate: '2026-12-31'
+    dueDate: laterDueDateStr
   });
 
   // t_unscheduled: no start date and no due date
