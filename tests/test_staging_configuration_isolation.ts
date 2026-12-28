@@ -409,7 +409,20 @@ test('12. CLI execution succeeds for staging when explicit revision and SA are s
     encoding: 'utf8',
     cwd,
     shell: true,
-    env: { ...process.env, RAZORPAY_KEY_ID: 'rzp_test_cliTest123' },
+    env: {
+      ...process.env,
+      RAZORPAY_KEY_ID: 'rzp_test_cliTest123',
+      // Simulate a production-configured Cloud Shell. These must not leak into staging.
+      GOOGLE_CLOUD_PROJECT: 'echonote-2509',
+      FIRESTORE_DATABASE_ID: 'ai-studio-eb588566-0d1e-4ef9-bca0-1194fd2bb6d5',
+      STORAGE_BUCKET: 'echonote-2509.firebasestorage.app',
+      RECORDING_STORAGE_BUCKET: 'echonote-2509.firebasestorage.app',
+      APP_URL: 'https://echonote-25.vercel.app',
+      RAZORPAY_PRO_MONTHLY_PLAN_ID: 'plan_TambUyuTkGL4zY',
+      RAZORPAY_PRO_YEARLY_PLAN_ID: 'plan_Tamd1Ef89GKQNk',
+      RAZORPAY_TEAM_MONTHLY_PLAN_ID: 'plan_TamdizBJ9W7kJo',
+      RAZORPAY_TEAM_YEARLY_PLAN_ID: 'plan_TameI4cjPUzRpn',
+    },
   });
 
   assert.strictEqual(res.status, 0, `CLI failed: ${res.stderr}\n${res.stdout}`);
@@ -417,6 +430,35 @@ test('12. CLI execution succeeds for staging when explicit revision and SA are s
   assert(res.stdout.includes('Service Name:             echonote-staging'));
   assert(res.stdout.includes(`Service Account:          ${VALID_STAGING_SA} (explicitly supplied staging account)`));
   assert(res.stdout.includes(`Traffic Specification:    100% pinned to verified ${VALID_STAGING_REV}`));
+
+  const generatedStagingYaml = fs.readFileSync(tmpStagingOut, 'utf8');
+  const generatedDoc = YAML.parse(generatedStagingYaml);
+  const generatedEnv: Array<{ name: string; value?: string }> =
+    generatedDoc.spec.template.spec.containers[0].env;
+  const generatedValue = (name: string) => generatedEnv.find(entry => entry.name === name)?.value;
+
+  assert.strictEqual(generatedValue('GOOGLE_CLOUD_PROJECT'), 'echonote-staging');
+  assert.strictEqual(generatedValue('FIRESTORE_DATABASE_ID'), '(default)');
+  assert.strictEqual(generatedValue('STORAGE_BUCKET'), 'echonote-staging-reports');
+  assert.strictEqual(generatedValue('RECORDING_STORAGE_BUCKET'), 'echonote-staging-recordings');
+  assert.strictEqual(generatedValue('APP_URL'), 'https://echonote-staging-3fgo4kkjgq-uw.a.run.app');
+  assert.strictEqual(generatedValue('RAZORPAY_PRO_MONTHLY_PLAN_ID'), 'plan_test_pro_monthly');
+  assert.strictEqual(generatedValue('RAZORPAY_PRO_YEARLY_PLAN_ID'), 'plan_test_pro_yearly');
+  assert.strictEqual(generatedValue('RAZORPAY_TEAM_MONTHLY_PLAN_ID'), 'plan_test_team_monthly');
+  assert.strictEqual(generatedValue('RAZORPAY_TEAM_YEARLY_PLAN_ID'), 'plan_test_team_yearly');
+
+  for (const productionValue of [
+    'echonote-2509',
+    'ai-studio-eb588566-0d1e-4ef9-bca0-1194fd2bb6d5',
+    'echonote-2509.firebasestorage.app',
+    'https://echonote-25.vercel.app',
+    'plan_TambUyuTkGL4zY',
+    'plan_Tamd1Ef89GKQNk',
+    'plan_TamdizBJ9W7kJo',
+    'plan_TameI4cjPUzRpn',
+  ]) {
+    assert(!generatedStagingYaml.includes(productionValue), `Production value leaked into staging manifest: ${productionValue}`);
+  }
 
   // Clean up test temp files
   try {
