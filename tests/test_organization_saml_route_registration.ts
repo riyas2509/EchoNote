@@ -6,9 +6,9 @@ const routes = readFileSync(new URL("../lib/organizationSamlRoutes.ts", import.m
 
 assert.match(server, /import\s*\{\s*registerOrganizationSamlRoutes\s*\}\s*from\s*["']\.\/lib\/organizationSamlRoutes\.ts["']/);
 assert.match(server, /registerOrganizationSamlRoutes\(app,\s*db\)/);
-assert.match(routes, /app\\.post\\(\\s*["']\/api\/organizations\/:organizationId\/saml-config["']/);
-assert.match(routes, /app\\.post\\(\\s*["']\/api\/organizations\/:organizationId\/saml-config\/test["']/);
-assert.match(routes, /app\\.delete\\(\\s*["']\/api\/organizations\/:organizationId\/saml-config["']/);
+assert.match(routes, /app\.post\(\s*["']\/api\/organizations\/:organizationId\/saml-config["']/);
+assert.match(routes, /app\.post\(\s*["']\/api\/organizations\/:organizationId\/saml-config\/test["']/);
+assert.match(routes, /app\.delete\(\s*["']\/api\/organizations\/:organizationId\/saml-config["']/);
 assert.equal((routes.match(/requireOrgRole\(db,\s*["']org_admin["']\)/g) || []).length, 3);
 assert.match(routes, /createProviderConfig/);
 assert.match(routes, /updateProviderConfig/);
