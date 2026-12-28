@@ -34,6 +34,10 @@ import {
 import { createRecordingCommentTransactionally } from "./lib/recordingCommentService.ts";
 import { registerRecordingArchiveRoutes } from "./lib/recordingArchiveRoutes.ts";
 import { registerSpeakerRoutes } from "./lib/speakerRoutes.ts";
+import { registerOrganizationUsageRoutes } from "./lib/organizationUsageRoutes.ts";
+import { registerOrganizationSamlRoutes } from "./lib/organizationSamlRoutes.ts";
+import { registerOrganizationOidcRoutes } from "./lib/organizationOidcRoutes.ts";
+import { verifyIdentityPlatformProvider } from "./lib/identityPlatformProviderReadiness.ts";
 import { registerRecaptchaRoutes } from "./lib/recaptchaRoutes.ts";
 import {
   resolveMeetingTranscriptForReport,
@@ -1263,6 +1267,43 @@ async function startServer() {
     };
   }
 
+  const identityProviderReadinessCache = new Map<string, { expiresAt: number; configured: boolean | null }>();
+
+  async function isIdentityPlatformProviderConfigured(
+    protocol: 'OIDC' | 'SAML',
+    providerId: string | undefined,
+    tenantId?: string
+  ): Promise<boolean | null> {
+    const cleanProviderId = String(providerId || '').trim();
+    if (!cleanProviderId) return false;
+    const cacheKey = `${tenantId || 'default'}:${protocol}:${cleanProviderId}`;
+    const cached = identityProviderReadinessCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.configured;
+
+    try {
+      const baseAuth: any = admin.auth();
+      const providerAuth: any = tenantId
+        ? baseAuth.tenantManager().authForTenant(tenantId)
+        : baseAuth;
+      const configured = await verifyIdentityPlatformProvider(providerAuth, cleanProviderId);
+      identityProviderReadinessCache.set(cacheKey, {
+        expiresAt: Date.now() + (configured === null ? 10_000 : 30_000),
+        configured,
+      });
+      if (configured === null) {
+        console.warn('[AuthDiscovery] Could not verify Identity Platform provider readiness:', {
+          protocol,
+          providerId: cleanProviderId,
+        });
+      }
+      return configured;
+    } catch (error: any) {
+      identityProviderReadinessCache.set(cacheKey, { expiresAt: Date.now() + 10_000, configured: null });
+      console.warn('[AuthDiscovery] Identity Platform provider readiness lookup failed:', error?.code || 'unknown');
+      return null;
+    }
+  }
+
   /**
    * Domain Discovery Endpoint:
    * Determines authentication policy before authentication is completed.
@@ -1389,28 +1430,60 @@ async function startServer() {
 
       const ssoProviderName = isSamlProtocol
         ? (samlCfg?.displayName || 'SAML 2.0')
-        : (sec.entraTenantId ? 'Microsoft Entra ID' : 'Enterprise OIDC');
+        : (sec.oidcProvider?.displayName || (sec.entraTenantId ? 'Microsoft Entra ID' : 'Enterprise OIDC'));
 
       const ssoProviderType = sec.ssoProviderType || (isSamlProtocol ? 'SAML' : (sec.entraTenantId ? 'MICROSOFT_ENTRA' : 'OIDC'));
       const tenantId = matchedOrg.identityPlatformTenantId || sec.identityPlatformTenantId || undefined;
+      const enterpriseSsoConfig = sec.ssoConfig || {};
+      const configuredProviderId = isSamlProtocol
+        ? (samlCfg?.providerId || enterpriseSsoConfig.providerId)
+        : (enterpriseSsoConfig.providerId || sec.oidcProvider?.providerId || sec.oidcProviderId);
+      const providerId = isSamlProtocol
+        ? (configuredProviderId || expectedSamlProviderId)
+        : (ssoProviderType === 'MICROSOFT_ENTRA' ? 'microsoft.com' : configuredProviderId);
+      const providerReadiness = sec.ssoStatus === 'enabled'
+        ? await isIdentityPlatformProviderConfigured(
+            isSamlProtocol ? 'SAML' : 'OIDC',
+            providerId,
+            tenantId
+          )
+        : false;
+      const ssoProviderReady = providerReadiness === true;
+      const providerReadinessError = providerReadiness === null;
+      let effectiveSsoConfigurationError = ssoConfigurationError || (ssoEnforced && !ssoProviderReady);
+      if (!ssoEnforced && !effectiveSsoConfigurationError && !ssoProviderReady) {
+        allowedMethods = allowedMethods.filter(method => method !== 'sso');
+        if (allowedMethods.length === 0) effectiveSsoConfigurationError = true;
+      }
+      const fallbackAuthMethods = allowedMethods.filter(method => method !== 'sso');
+      const fallbackAuthLabel = fallbackAuthMethods.length
+        ? fallbackAuthMethods.map(method => method === 'password' ? 'password' : method === 'google' ? 'Google' : 'Microsoft').join(', ')
+        : '';
 
       return res.json({
         authMode: "enterprise",
         domain,
         ssoEnforced,
-        ssoEnforcementState: ssoState,
+        ssoEnforcementState: effectiveSsoConfigurationError ? 'SSO_CONFIGURATION_ERROR' : ssoState,
         organizationName: matchedOrg.name || "Enterprise Workspace",
         ssoProvider: ssoProviderName,
         ssoProviderType,
         ssoProtocol: isSamlProtocol ? 'SAML' : 'OIDC',
-        providerId: isSamlProtocol ? (samlCfg?.providerId || expectedSamlProviderId) : (sec.oidcProvider?.clientId || sec.entraTenantId ? 'microsoft.com' : undefined),
-        samlProviderId: isSamlProtocol ? (samlCfg?.providerId || expectedSamlProviderId) : undefined,
+        providerId: ssoProviderReady ? providerId : undefined,
+        samlProviderId: isSamlProtocol && ssoProviderReady ? providerId : undefined,
         entraTenantId: sec.entraTenantId || undefined,
         identityPlatformTenantId: tenantId,
-        ssoConfigurationError,
-        ssoErrorMessage: ssoConfigurationError
-          ? "Your organization requires Single Sign-On, but the SSO configuration has an issue. Please contact your organization administrator."
-          : undefined,
+        ssoProviderReady,
+        ssoConfigurationError: effectiveSsoConfigurationError,
+        ssoErrorMessage: effectiveSsoConfigurationError
+          ? ssoEnforced
+            ? "Your organization requires Single Sign-On, but its identity provider is not configured or could not be verified in Google Identity Platform. Contact your organization administrator."
+            : "Your organization's permitted authentication methods are not currently available. Contact your organization administrator."
+          : providerReadinessError
+            ? `Your organization's SSO provider could not be verified. Use the permitted sign-in method(s): ${fallbackAuthLabel}.`
+            : !ssoProviderReady
+              ? `Your domain is verified, but Single Sign-On is not configured in Google Identity Platform. You can use: ${fallbackAuthLabel}.`
+              : undefined,
         allowedAuthMethods: allowedMethods,
         rawAllowedAuthMethods: sec.allowedAuthMethods || undefined,
         isDomainVerified: true,
@@ -9244,6 +9317,17 @@ If you did not expect this invitation, you can safely ignore this email.
     authorizeRecordingAccess,
     recordAuthAuditEvent,
   });
+
+  registerOrganizationUsageRoutes({
+    app,
+    db,
+    requireAuth,
+    requireOrgAdmin: requireOrgRole(db, "org_admin"),
+  });
+
+  registerOrganizationSamlRoutes(app, db);
+
+  registerOrganizationOidcRoutes(app, db);
 
   // Batch 3A: Mount published chunked transcript pagination consumer (preserving requireAuth & authorizeRecordingAccess)
   registerTranscriptPaginationRoutes({

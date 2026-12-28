@@ -1697,6 +1697,7 @@ export interface AuthDiscoveryResult {
   ssoProtocol?: 'OIDC' | 'SAML';
   providerId?: string;
   samlProviderId?: string;
+  ssoProviderReady?: boolean;
   ssoConfigurationError?: boolean;
   ssoErrorMessage?: string;
   entraTenantId?: string;

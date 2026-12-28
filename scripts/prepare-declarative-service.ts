@@ -719,20 +719,39 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
       serviceName,
       environment,
       serviceAccount,
-      ordinaryEnvOverrides: {
-        ...(process.env.RAZORPAY_KEY_ID ? { RAZORPAY_KEY_ID: process.env.RAZORPAY_KEY_ID } : {}),
-        ...(process.env.STAGING_EMAIL_DELIVERY_ENABLED ? { STAGING_EMAIL_DELIVERY_ENABLED: process.env.STAGING_EMAIL_DELIVERY_ENABLED } : {}),
-        ...(process.env.APP_URL ? { APP_URL: process.env.APP_URL } : {}),
-        ...(process.env.GOOGLE_CLOUD_PROJECT ? { GOOGLE_CLOUD_PROJECT: process.env.GOOGLE_CLOUD_PROJECT } : {}),
-        ...(process.env.FIRESTORE_DATABASE_ID ? { FIRESTORE_DATABASE_ID: process.env.FIRESTORE_DATABASE_ID } : {}),
-        ...(process.env.STORAGE_BUCKET ? { STORAGE_BUCKET: process.env.STORAGE_BUCKET } : {}),
-        ...(process.env.SCHEDULER_SERVICE_ACCOUNT ? { SCHEDULER_SERVICE_ACCOUNT: process.env.SCHEDULER_SERVICE_ACCOUNT } : {}),
-        ...(process.env.SCHEDULER_OIDC_AUDIENCE ? { SCHEDULER_OIDC_AUDIENCE: process.env.SCHEDULER_OIDC_AUDIENCE } : {}),
-        ...(process.env.RAZORPAY_PRO_MONTHLY_PLAN_ID ? { RAZORPAY_PRO_MONTHLY_PLAN_ID: process.env.RAZORPAY_PRO_MONTHLY_PLAN_ID } : {}),
-        ...(process.env.RAZORPAY_PRO_YEARLY_PLAN_ID ? { RAZORPAY_PRO_YEARLY_PLAN_ID: process.env.RAZORPAY_PRO_YEARLY_PLAN_ID } : {}),
-        ...(process.env.RAZORPAY_TEAM_MONTHLY_PLAN_ID ? { RAZORPAY_TEAM_MONTHLY_PLAN_ID: process.env.RAZORPAY_TEAM_MONTHLY_PLAN_ID } : {}),
-        ...(process.env.RAZORPAY_TEAM_YEARLY_PLAN_ID ? { RAZORPAY_TEAM_YEARLY_PLAN_ID: process.env.RAZORPAY_TEAM_YEARLY_PLAN_ID } : {}),
-      },
+      ordinaryEnvOverrides: environment === 'staging'
+        ? {
+            // Staging accepts only explicitly staging-scoped resource/config overrides.
+            // Generic shell variables may belong to the operator's production project.
+            ...(process.env.RAZORPAY_KEY_ID ? { RAZORPAY_KEY_ID: process.env.RAZORPAY_KEY_ID } : {}),
+            ...(process.env.STAGING_EMAIL_DELIVERY_ENABLED ? { STAGING_EMAIL_DELIVERY_ENABLED: process.env.STAGING_EMAIL_DELIVERY_ENABLED } : {}),
+            ...(process.env.STAGING_APP_URL ? { APP_URL: process.env.STAGING_APP_URL } : {}),
+            ...(process.env.STAGING_GOOGLE_CLOUD_PROJECT ? { GOOGLE_CLOUD_PROJECT: process.env.STAGING_GOOGLE_CLOUD_PROJECT } : {}),
+            ...(process.env.STAGING_FIRESTORE_DATABASE_ID ? { FIRESTORE_DATABASE_ID: process.env.STAGING_FIRESTORE_DATABASE_ID } : {}),
+            ...(process.env.STAGING_STORAGE_BUCKET ? { STORAGE_BUCKET: process.env.STAGING_STORAGE_BUCKET } : {}),
+            ...(process.env.STAGING_RECORDING_STORAGE_BUCKET ? { RECORDING_STORAGE_BUCKET: process.env.STAGING_RECORDING_STORAGE_BUCKET } : {}),
+            ...(process.env.STAGING_SCHEDULER_SERVICE_ACCOUNT ? { SCHEDULER_SERVICE_ACCOUNT: process.env.STAGING_SCHEDULER_SERVICE_ACCOUNT } : {}),
+            ...(process.env.STAGING_SCHEDULER_OIDC_AUDIENCE ? { SCHEDULER_OIDC_AUDIENCE: process.env.STAGING_SCHEDULER_OIDC_AUDIENCE } : {}),
+            ...(process.env.STAGING_RAZORPAY_PRO_MONTHLY_PLAN_ID ? { RAZORPAY_PRO_MONTHLY_PLAN_ID: process.env.STAGING_RAZORPAY_PRO_MONTHLY_PLAN_ID } : {}),
+            ...(process.env.STAGING_RAZORPAY_PRO_YEARLY_PLAN_ID ? { RAZORPAY_PRO_YEARLY_PLAN_ID: process.env.STAGING_RAZORPAY_PRO_YEARLY_PLAN_ID } : {}),
+            ...(process.env.STAGING_RAZORPAY_TEAM_MONTHLY_PLAN_ID ? { RAZORPAY_TEAM_MONTHLY_PLAN_ID: process.env.STAGING_RAZORPAY_TEAM_MONTHLY_PLAN_ID } : {}),
+            ...(process.env.STAGING_RAZORPAY_TEAM_YEARLY_PLAN_ID ? { RAZORPAY_TEAM_YEARLY_PLAN_ID: process.env.STAGING_RAZORPAY_TEAM_YEARLY_PLAN_ID } : {}),
+          }
+        : {
+            // Preserve the existing generic environment-variable interface for production.
+            ...(process.env.RAZORPAY_KEY_ID ? { RAZORPAY_KEY_ID: process.env.RAZORPAY_KEY_ID } : {}),
+            ...(process.env.APP_URL ? { APP_URL: process.env.APP_URL } : {}),
+            ...(process.env.GOOGLE_CLOUD_PROJECT ? { GOOGLE_CLOUD_PROJECT: process.env.GOOGLE_CLOUD_PROJECT } : {}),
+            ...(process.env.FIRESTORE_DATABASE_ID ? { FIRESTORE_DATABASE_ID: process.env.FIRESTORE_DATABASE_ID } : {}),
+            ...(process.env.STORAGE_BUCKET ? { STORAGE_BUCKET: process.env.STORAGE_BUCKET } : {}),
+            ...(process.env.RECORDING_STORAGE_BUCKET ? { RECORDING_STORAGE_BUCKET: process.env.RECORDING_STORAGE_BUCKET } : {}),
+            ...(process.env.SCHEDULER_SERVICE_ACCOUNT ? { SCHEDULER_SERVICE_ACCOUNT: process.env.SCHEDULER_SERVICE_ACCOUNT } : {}),
+            ...(process.env.SCHEDULER_OIDC_AUDIENCE ? { SCHEDULER_OIDC_AUDIENCE: process.env.SCHEDULER_OIDC_AUDIENCE } : {}),
+            ...(process.env.RAZORPAY_PRO_MONTHLY_PLAN_ID ? { RAZORPAY_PRO_MONTHLY_PLAN_ID: process.env.RAZORPAY_PRO_MONTHLY_PLAN_ID } : {}),
+            ...(process.env.RAZORPAY_PRO_YEARLY_PLAN_ID ? { RAZORPAY_PRO_YEARLY_PLAN_ID: process.env.RAZORPAY_PRO_YEARLY_PLAN_ID } : {}),
+            ...(process.env.RAZORPAY_TEAM_MONTHLY_PLAN_ID ? { RAZORPAY_TEAM_MONTHLY_PLAN_ID: process.env.RAZORPAY_TEAM_MONTHLY_PLAN_ID } : {}),
+            ...(process.env.RAZORPAY_TEAM_YEARLY_PLAN_ID ? { RAZORPAY_TEAM_YEARLY_PLAN_ID: process.env.RAZORPAY_TEAM_YEARLY_PLAN_ID } : {}),
+          },
     });
 
     // Write file with strict 0600 mode permissions

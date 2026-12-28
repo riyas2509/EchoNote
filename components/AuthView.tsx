@@ -419,6 +419,10 @@ const AuthView: React.FC<AuthViewProps> = ({
   // SSO Execution Handlers
   const handleGoogleSso = async () => {
     if (!auth) return;
+    if (authDiscovery?.authMode === 'enterprise' && !authDiscovery.allowedAuthMethods.includes('google')) {
+      setError("Google sign-in is not enabled by your organization's authentication policy.");
+      return;
+    }
     setError('');
     setSuccess('');
     setSsoLoading('google');
@@ -440,6 +444,10 @@ const AuthView: React.FC<AuthViewProps> = ({
 
   const handleMicrosoftSso = async () => {
     if (!auth) return;
+    if (authDiscovery?.authMode === 'enterprise' && !authDiscovery.allowedAuthMethods.includes('microsoft')) {
+      setError("Microsoft sign-in is not enabled by your organization's authentication policy.");
+      return;
+    }
     setError('');
     setSuccess('');
     setSsoLoading('microsoft');
@@ -598,6 +606,11 @@ const AuthView: React.FC<AuthViewProps> = ({
       return;
     }
 
+    if (!authDiscovery.ssoProviderReady) {
+      setError(authDiscovery.ssoErrorMessage || "Your organization's identity provider is not configured in Google Identity Platform.");
+      return;
+    }
+
     setError('');
     setSuccess('');
     setSsoLoading(authDiscovery.ssoProtocol?.toLowerCase() || 'enterprise');
@@ -671,6 +684,11 @@ const AuthView: React.FC<AuthViewProps> = ({
     }
     if (authDiscovery?.authMode === 'enterprise' && authDiscovery.ssoEnforced) {
       setError(`Single Sign-On (SSO) is enforced for ${authDiscovery.organizationName || 'your organization'}. Please sign in using Organization SSO.`);
+      return;
+    }
+
+    if (authDiscovery?.authMode === 'enterprise' && !authDiscovery.allowedAuthMethods.includes('password')) {
+      setError("Password sign-in is not enabled for your organization's verified domain. Use an enabled authentication method or contact your administrator.");
       return;
     }
 
@@ -931,6 +949,11 @@ const AuthView: React.FC<AuthViewProps> = ({
     e.preventDefault();
     if (!auth || loading) return;
 
+    if (authDiscovery?.authMode === 'enterprise' && !authDiscovery.allowedAuthMethods.includes('password')) {
+      setError("Password-based registration is not enabled for your organization's verified domain. Use an enabled authentication method or contact your administrator.");
+      return;
+    }
+
     setError('');
     setSuccess('');
     const trimmedName = name.trim();
@@ -1069,10 +1092,12 @@ const AuthView: React.FC<AuthViewProps> = ({
       if (data.authMode === 'enterprise') {
         if (query.includes('@')) setEmail(query);
         // Automatically prompt or launch SSO
-        if (data.ssoConfigurationError) {
+        if (data.ssoConfigurationError || (data.ssoEnforced && !data.ssoProviderReady)) {
           setError(data.ssoErrorMessage || "Your organization's SSO configuration requires administrator attention.");
+        } else if (data.ssoProviderReady) {
+          setSuccess(`Verified enterprise SSO readiness for ${data.organizationName || 'your organization'}.`);
         } else {
-          setSuccess(`Discovered enterprise SSO for ${data.organizationName || 'your organization'}.`);
+          setError(data.ssoErrorMessage || "Your domain is verified, but enterprise SSO is not configured. Use standard sign-in if your organization allows it.");
         }
       } else {
         setError(`No enterprise Single Sign-On configured for "${data.domain}". You can sign in using standard email and password.`);
@@ -2111,11 +2136,15 @@ const AuthView: React.FC<AuthViewProps> = ({
 
                     {authDiscovery.ssoEnforced ? (
                       <p className="text-[11px] text-slate-600 leading-relaxed">
-                        Your organization enforces Single Sign-On. Standard password login is restricted.
+                        {authDiscovery.ssoProviderReady
+                          ? "Your organization enforces Single Sign-On."
+                          : "Your organization requires Single Sign-On, but its identity provider is not ready. Contact your administrator; password login remains restricted."}
                       </p>
                     ) : (
                       <p className="text-[11px] text-slate-600 leading-relaxed">
-                        Single Sign-On is available for your domain. You can sign in with SSO or your password.
+                        {authDiscovery.ssoProviderReady
+                          ? "Single Sign-On is configured for your domain. You can sign in with SSO or your password."
+                          : "Your domain is verified. Enterprise SSO is not configured yet; password sign-in remains available."}
                       </p>
                     )}
                   </div>
@@ -2141,7 +2170,7 @@ const AuthView: React.FC<AuthViewProps> = ({
 
                     <button
                       type="button"
-                      disabled={ssoLoading !== null}
+                      disabled={ssoLoading !== null || authDiscovery?.ssoProviderReady === false}
                       onClick={handleEnterpriseSsoAction}
                       className="w-full py-3 bg-brand-primary hover:bg-brand-secondary text-white rounded-xl font-bold tracking-wider text-[12px] uppercase transition-all shadow-md active:scale-95 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                     >
@@ -2150,7 +2179,7 @@ const AuthView: React.FC<AuthViewProps> = ({
                       ) : (
                         <Key className="w-4 h-4 text-amber-300" />
                       )}
-                      <span>Continue with {authDiscovery.organizationName || 'Organization'} SSO</span>
+                      <span>{authDiscovery.ssoProviderReady ? `Continue with ${authDiscovery.organizationName || 'Organization'} SSO` : 'SSO is not configured'}</span>
                     </button>
 
                     <button
@@ -2279,7 +2308,7 @@ const AuthView: React.FC<AuthViewProps> = ({
                   /* Standard Password Sign In Form */
                   <form onSubmit={handleSignIn} className="space-y-4">
                     {/* Optional SSO button if detected */}
-                    {authDiscovery?.authMode === 'enterprise' && !authDiscovery.ssoEnforced && (
+                    {authDiscovery?.authMode === 'enterprise' && !authDiscovery.ssoEnforced && authDiscovery.ssoProviderReady === true && (
                       <div className="pb-3 border-b border-slate-100">
                         <button
                           type="button"
@@ -2468,23 +2497,31 @@ const AuthView: React.FC<AuthViewProps> = ({
                         {authDiscovery.organizationName || 'Enterprise Workspace'}
                       </span>
                       <span className="text-[9px] uppercase tracking-wider font-extrabold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
-                        SSO Required
+                        {authDiscovery.ssoEnforced ? 'SSO Required' : authDiscovery.ssoProviderReady ? 'SSO Available' : 'Verified Domain'}
                       </span>
                     </div>
 
                     <p className="text-[11px] text-slate-600 leading-relaxed">
-                      {authDiscovery.organizationName || 'Your organization'} manages access via Single Sign-On. You don't need a separate password.
+                      {authDiscovery.ssoEnforced
+                        ? (authDiscovery.ssoProviderReady ? "Your organization manages access via Single Sign-On." : "Your organization requires SSO, but its identity provider is not ready. Contact your administrator.")
+                        : (authDiscovery.ssoProviderReady ? "Your organization offers Single Sign-On." : "Your domain is verified; SSO is not configured yet.")}
                     </p>
 
-                    <button
-                      type="button"
-                      disabled={ssoLoading !== null}
-                      onClick={handleEnterpriseSsoAction}
-                      className="w-full mt-2 py-2.5 bg-brand-primary hover:bg-brand-secondary text-white rounded-xl font-bold tracking-wider text-[11px] uppercase transition-all flex items-center justify-center gap-2 cursor-pointer"
-                    >
-                      {ssoLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Key className="w-3.5 h-3.5 text-amber-300" />}
-                      <span>Join with Organization SSO</span>
-                    </button>
+                    {authDiscovery.ssoProviderReady ? (
+                      <button
+                        type="button"
+                        disabled={ssoLoading !== null}
+                        onClick={handleEnterpriseSsoAction}
+                        className="w-full mt-2 py-2.5 bg-brand-primary hover:bg-brand-secondary text-white rounded-xl font-bold tracking-wider text-[11px] uppercase transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                      >
+                        {ssoLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Key className="w-3.5 h-3.5 text-amber-300" />}
+                        <span>Join with Organization SSO</span>
+                      </button>
+                    ) : authDiscovery.ssoEnforced ? (
+                      <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-3">
+                        SSO is required but its provider is not configured in Google Identity Platform. An administrator must complete the configuration before sign-in or registration can continue.
+                      </p>
+                    ) : null}
                   </div>
                 )}
 
@@ -2779,7 +2816,7 @@ const AuthView: React.FC<AuthViewProps> = ({
                         {authDiscovery.organizationName}
                       </span>
                       <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-full border border-emerald-200">
-                        {authDiscovery.ssoProtocol || 'SSO'} Enabled
+                        {authDiscovery.ssoProviderReady ? `${authDiscovery.ssoProtocol || 'SSO'} Ready` : 'Provider Not Ready'}
                       </span>
                     </div>
 
@@ -2787,15 +2824,21 @@ const AuthView: React.FC<AuthViewProps> = ({
                       Identity Provider: <span className="font-semibold">{authDiscovery.ssoProvider || 'Enterprise IdP'}</span>
                     </p>
 
-                    <button
-                      type="button"
-                      disabled={ssoLoading !== null}
-                      onClick={handleEnterpriseSsoAction}
-                      className="w-full py-2.5 bg-brand-primary hover:bg-brand-secondary text-white rounded-xl font-bold tracking-wider text-xs uppercase transition-all flex items-center justify-center gap-2 cursor-pointer shadow-sm"
-                    >
-                      {ssoLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Key className="w-3.5 h-3.5 text-amber-300" />}
-                      <span>Launch {authDiscovery.organizationName} SSO</span>
-                    </button>
+                    {authDiscovery.ssoProviderReady ? (
+                      <button
+                        type="button"
+                        disabled={ssoLoading !== null}
+                        onClick={handleEnterpriseSsoAction}
+                        className="w-full py-2.5 bg-brand-primary hover:bg-brand-secondary text-white rounded-xl font-bold tracking-wider text-xs uppercase transition-all flex items-center justify-center gap-2 cursor-pointer shadow-sm disabled:opacity-50"
+                      >
+                        {ssoLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Key className="w-3.5 h-3.5 text-amber-300" />}
+                        <span>Launch {authDiscovery.organizationName} SSO</span>
+                      </button>
+                    ) : (
+                      <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3">
+                        {authDiscovery.ssoErrorMessage || "This verified domain does not currently have a ready Identity Platform provider."}
+                      </p>
+                    )}
                   </div>
                 )}
 

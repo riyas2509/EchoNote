@@ -530,6 +530,30 @@ export const TEST_SUITES: TestSuiteDefinition[] = [
     name: 'Google Drive Remote Folder Browser React DOM Verification (Milestone 2C.4.5b.5b)',
     filePath: 'tests/test_google_drive_folder_dom.ts',
   },
+  {
+    name: 'Organization Usage Aggregation Tenant Isolation',
+    filePath: 'tests/test_organization_usage_aggregation.ts',
+  },
+  {
+    name: 'Production Speaker Route Registration',
+    filePath: 'tests/test_speaker_route_server_registration.ts',
+  },
+  {
+    name: 'Identity Platform Provider Readiness',
+    filePath: 'tests/test_identity_platform_provider_readiness.ts',
+  },
+  {
+    name: 'Organization SAML Lifecycle Route Registration',
+    filePath: 'tests/test_organization_saml_route_registration.ts',
+  },
+  {
+    name: 'Organization OIDC Lifecycle and Secret Handling',
+    filePath: 'tests/test_organization_oidc_route_registration.ts',
+  },
+  {
+    name: 'Google Drive OAuth Production Deployment Configuration',
+    filePath: 'tests/test_google_drive_oauth_deployment_config.ts',
+  },
 ];
 
 /**

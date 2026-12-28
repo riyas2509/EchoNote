@@ -511,6 +511,18 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   }, [currentGroup]);
 
   // Firestore Collections & UI States
+  const [organizationUsage, setOrganizationUsage] = useState<{
+    activeMemberCount: number;
+    monthlyMinutesUsed: number | null;
+    aiRequestsProcessed: number;
+    aiTokensProcessed: number;
+    monthlyAiCost: number;
+    recordedAudioBytes: number | null;
+    recordedAudioInventoryComplete: boolean;
+    memberCountComplete: boolean;
+  } | null>(null);
+  const [organizationUsageLoading, setOrganizationUsageLoading] = useState(false);
+  const [organizationUsageError, setOrganizationUsageError] = useState<string | null>(null);
   const [organization, setOrganization] = useState<Organization & {
     industry?: string;
     timezone?: string;
@@ -547,6 +559,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   const [invitations, setInvitations] = useState<OrgInvitation[]>([]);
   const [loading, setLoading] = useState(true);
   const [isSeeding, setIsSeeding] = useState(false);
+  const [isManualSetupOpen, setIsManualSetupOpen] = useState(false);
   const [chartMetric, setChartMetric] = useState<'financial' | 'usage'>('financial');
 
   // Form & Interaction States
@@ -754,6 +767,13 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   const [ssoStatus, setSsoStatus] = useState<'disabled' | 'enabled'>('enabled');
   const [ssoProtocol, setSsoProtocol] = useState<'OIDC' | 'SAML'>('OIDC');
   const [ssoIdpUrl, setSsoIdpUrl] = useState('https://accounts.google.com');
+  const [oidcDisplayName, setOidcDisplayName] = useState('Enterprise OIDC');
+  const [oidcClientId, setOidcClientId] = useState('');
+  const [oidcClientSecret, setOidcClientSecret] = useState('');
+  const [oidcProviderMeta, setOidcProviderMeta] = useState<any | null>(null);
+  const [oidcSaving, setOidcSaving] = useState(false);
+  const [oidcTesting, setOidcTesting] = useState(false);
+  const [oidcTestResult, setOidcTestResult] = useState<any | null>(null);
   const [samlStatus, setSamlStatus] = useState<'disabled' | 'enabled'>('disabled');
   const [samlDisplayName, setSamlDisplayName] = useState('Corporate SAML');
   const [samlEntityId, setSamlEntityId] = useState('');
@@ -1001,6 +1021,55 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
     (profile as any)?.disabled,
   ]);
 
+  // Load server-authoritative usage for this organization. The endpoint independently
+  // authorizes org admins and aggregates only this organization's active members.
+  useEffect(() => {
+    if (!organization?.id) {
+      setOrganizationUsage(null);
+      setOrganizationUsageError(null);
+      setOrganizationUsageLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setOrganizationUsageLoading(true);
+    setOrganizationUsageError(null);
+    setOrganizationUsage(null);
+
+    (async () => {
+      try {
+        const response = await apiFetch(`/api/organizations/${encodeURIComponent(organization.id)}/usage-summary`);
+        const data = await safeApiJson<{
+          success: boolean;
+          usage?: {
+            activeMemberCount: number;
+            monthlyMinutesUsed: number | null;
+            aiRequestsProcessed: number;
+            aiTokensProcessed: number;
+            monthlyAiCost: number;
+            recordedAudioBytes: number | null;
+            recordedAudioInventoryComplete: boolean;
+            memberCountComplete: boolean;
+          };
+          message?: string;
+        }>(response);
+        if (!response.ok || !data.success || !data.usage) {
+          throw new Error(data.message || `Usage summary unavailable (HTTP ${response.status}).`);
+        }
+        if (!cancelled) setOrganizationUsage(data.usage);
+      } catch (error: any) {
+        if (!cancelled) {
+          setOrganizationUsage(null);
+          setOrganizationUsageError(error?.message || "Organization usage could not be verified.");
+        }
+      } finally {
+        if (!cancelled) setOrganizationUsageLoading(false);
+      }
+    })();
+
+    return () => { cancelled = true; };
+  }, [organization?.id]);
+
   // Set up local forms with loaded organization values
   const initSettingsForm = (org: any) => {
     setSettingsName(org.name || '');
@@ -1028,6 +1097,12 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
     setSsoStatus(sec.ssoStatus || 'enabled');
     setSsoProtocol(sec.ssoProtocol || 'OIDC');
     setSsoIdpUrl(sec.ssoIdpUrl || 'https://accounts.google.com');
+    const oidcCfg = sec.oidcProvider || {};
+    setOidcDisplayName(oidcCfg.displayName || 'Enterprise OIDC');
+    setOidcClientId(oidcCfg.clientId || '');
+    setOidcClientSecret('');
+    setOidcProviderMeta(oidcCfg);
+    setOidcTestResult(null);
     setSamlStatus(sec.samlStatus || (sec.samlProvider?.enabled ? 'enabled' : 'disabled'));
     const samlCfg = sec.samlProvider || {};
     setSamlDisplayName(samlCfg.displayName || 'Corporate SAML');
@@ -1674,16 +1749,6 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
         samlEntityId: samlEntityId.trim(),
         samlSsoUrl: samlSsoUrl.trim(),
         samlCertificate: samlCertificate.trim(),
-        samlProvider: {
-          providerId: samlProviderMeta?.providerId || `saml.${organization.id.toLowerCase().replace(/[^a-z0-9-]/g, '-')}`,
-          displayName: samlDisplayName.trim() || 'Corporate SAML',
-          entityId: samlEntityId.trim(),
-          ssoUrl: samlSsoUrl.trim(),
-          x509Certificates: samlCertificate.trim() ? [samlCertificate.trim()] : [],
-          enabled: samlStatus === 'enabled',
-          status: samlProviderMeta?.status || (samlEntityId.trim() ? 'configured' : 'unconfigured'),
-          updatedAt: new Date().toISOString()
-        },
         pwdMinLength: Number(pwdMinLength),
         pwdEnforceSpecial,
         pwdEnforceNumbers,
@@ -1712,24 +1777,24 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   };
 
   // Dedicated SAML 2.0 Provider Configuration & Testing Handlers (Phase 1.6)
-  const handleSaveSamlConfig = async () => {
-    if (!organization) return;
+  const handleSaveSamlConfig = async (): Promise<boolean> => {
+    if (!organization) return false;
     if (userOrgRole !== 'owner' && userOrgRole !== 'org_admin') {
       toast.error("Access Denied: Only administrators can configure SAML 2.0 SSO.");
-      return;
+      return false;
     }
 
     if (!samlEntityId.trim()) {
       toast.error("IdP Entity ID (Issuer URI) is required.");
-      return;
+      return false;
     }
     if (!samlSsoUrl.trim()) {
       toast.error("IdP Single Sign-On (SSO) URL is required.");
-      return;
+      return false;
     }
     if (!samlCertificate.trim()) {
       toast.error("X.509 Public Certificate (PEM format) is required.");
-      return;
+      return false;
     }
 
     setSamlSaving(true);
@@ -1755,9 +1820,11 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
 
       setSamlProviderMeta(data.samlProvider);
       toast.success("SAML 2.0 configuration saved and synchronized with Identity Platform!", { id: toastId });
+      return true;
     } catch (err: any) {
       console.error("Save SAML config error:", err);
       toast.error(err.message || "Failed to save SAML configuration", { id: toastId });
+      return false;
     } finally {
       setSamlSaving(false);
     }
@@ -1776,9 +1843,10 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
 
     try {
       // If not yet saved to backend, save first
-      await handleSaveSamlConfig();
+      const saved = await handleSaveSamlConfig();
+      if (!saved) throw new Error("SAML configuration was not saved. Resolve the validation error before testing.");
 
-      const response = await apiFetch(`/api/organizations/${organization.id}/saml-config/test`, {
+      const response = await apiFetch(`/api/organizations/${organization.id}/saml-config/test`,{
         method: 'POST'
       });
 
@@ -1786,7 +1854,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
       setSamlTestResult(data);
 
       if (response.ok && data.success) {
-        toast.success("SAML 2.0 validation passed! Identity provider is ready for authentication.", { id: toastId });
+        toast.success("Identity Platform confirms the SAML provider is enabled. Complete a real IdP sign-in before enforcing SSO.", { id: toastId });
       } else {
         toast.error(data.message || "SAML diagnostic test encountered issues.", { id: toastId });
       }
@@ -1829,6 +1897,103 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
       toast.success("SAML 2.0 Provider successfully deleted.", { id: toastId });
     } catch (err: any) {
       toast.error(err.message || "Failed to delete SAML provider", { id: toastId });
+    }
+  };
+
+  const handleSaveOidcConfig = async (): Promise<boolean> => {
+    if (!organization) return false;
+    if (userOrgRole !== 'owner' && userOrgRole !== 'org_admin') {
+      toast.error("Access Denied: Only administrators can configure OIDC.");
+      return false;
+    }
+    if (!/^https:\/\//i.test(ssoIdpUrl.trim()) || !oidcClientId.trim()) {
+      toast.error("A valid HTTPS issuer URL and OIDC client ID are required.");
+      return false;
+    }
+    if (!oidcClientSecret.trim() && !oidcProviderMeta?.hasClientSecret) {
+      toast.error("Enter the OIDC client secret. It will be encrypted before storage.");
+      return false;
+    }
+
+    setOidcSaving(true);
+    const toastId = toast.loading("Synchronizing OIDC provider with Google Identity Platform...");
+    try {
+      const response = await apiFetch(`/api/organizations/${organization.id}/oidc-config`, {
+        method: 'POST',
+        body: JSON.stringify({
+          displayName: oidcDisplayName.trim() || 'Enterprise OIDC',
+          issuer: ssoIdpUrl.trim(),
+          clientId: oidcClientId.trim(),
+          ...(oidcClientSecret.trim() ? { clientSecret: oidcClientSecret.trim() } : {}),
+          enabled: ssoStatus === 'enabled',
+          enforceSso,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok || data.error || !data.success) {
+        throw new Error(data.message || data.error || "Failed to synchronize OIDC provider.");
+      }
+      setOidcProviderMeta(data.oidcProvider);
+      setOidcClientSecret('');
+      toast.success("OIDC provider synchronized with Identity Platform.", { id: toastId });
+      return true;
+    } catch (error: any) {
+      toast.error(error?.message || "Failed to synchronize OIDC provider.", { id: toastId });
+      return false;
+    } finally {
+      setOidcSaving(false);
+    }
+  };
+
+  const handleTestOidcConfig = async () => {
+    if (!organization) return;
+    if (userOrgRole !== 'owner' && userOrgRole !== 'org_admin') {
+      toast.error("Access Denied: Only administrators can test OIDC settings.");
+      return;
+    }
+    setOidcTesting(true);
+    setOidcTestResult(null);
+    const toastId = toast.loading("Checking OIDC provider configuration...");
+    try {
+      const saved = await handleSaveOidcConfig();
+      if (!saved) throw new Error("OIDC configuration was not saved. Resolve the validation error before testing.");
+      const response = await apiFetch(`/api/organizations/${organization.id}/oidc-config/test`, { method: 'POST' });
+      const data = await response.json();
+      setOidcTestResult(data);
+      if (response.ok && data.success) {
+        toast.success("Identity Platform confirms the OIDC provider configuration. Complete a real IdP sign-in before enforcing SSO.", { id: toastId });
+      } else {
+        toast.error(data.message || "OIDC provider check failed.", { id: toastId });
+      }
+    } catch (error: any) {
+      setOidcTestResult({ success: false, message: error?.message || "OIDC provider check failed." });
+      toast.error(error?.message || "OIDC provider check failed.", { id: toastId });
+    } finally {
+      setOidcTesting(false);
+    }
+  };
+
+  const handleDeleteOidcConfig = async () => {
+    if (!organization) return;
+    if (userOrgRole !== 'owner' && userOrgRole !== 'org_admin') {
+      toast.error("Access Denied: Only administrators can delete OIDC provider.");
+      return;
+    }
+    if (!window.confirm("Remove the OIDC provider from Google Identity Platform for this organization?")) return;
+    const toastId = toast.loading("Removing OIDC provider...");
+    try {
+      const response = await apiFetch(`/api/organizations/${organization.id}/oidc-config`, { method: 'DELETE' });
+      const data = await response.json();
+      if (!response.ok || data.error) throw new Error(data.message || "Failed to delete OIDC provider.");
+      setOidcProviderMeta(null);
+      setOidcClientId('');
+      setOidcClientSecret('');
+      setOidcTestResult(null);
+      setSsoStatus('disabled');
+      setEnforceSso(false);
+      toast.success("OIDC provider removed.", { id: toastId });
+    } catch (error: any) {
+      toast.error(error?.message || "Failed to delete OIDC provider.", { id: toastId });
     }
   };
 
@@ -1950,6 +2115,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
       // Force-refresh Firebase ID token so newly issued orgId/orgRole custom claims are active
       // before any subsequent organization-scoped operations occur.
       await refreshOrganizationAuthClaims();
+      setIsManualSetupOpen(false);
 
       toast.success("Corporate Organization successfully created!");
     } catch (err: any) {
@@ -1958,10 +2124,21 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   };
 
   // Compute stats helper
-  const storageLimit = 10 * 1024 * 1024 * 1024; // 10 GB
   const activeMembersCount = orgMembers.filter(m => m.status === 'active').length;
-  const storageUsedBytes = typeof organization?.storageUsed === 'number' ? organization.storageUsed : null;
-  const storageUsedGB = storageUsedBytes === null ? null : (storageUsedBytes / (1024 * 1024 * 1024)).toFixed(1);
+  const organizationProjectIds = new Set(departments.flatMap(department =>
+    Array.isArray(department.projectIds) ? department.projectIds : []
+  ));
+  const organizationProjects = organization?.id
+    ? projects.filter(project => {
+        const scopedProject = project as any;
+        return scopedProject.organizationId === organization.id
+          || scopedProject.orgId === organization.id
+          || organizationProjectIds.has(project.id);
+      })
+    : [];
+  const recordedAudioGB = organizationUsage?.recordedAudioBytes == null
+    ? null
+    : (organizationUsage.recordedAudioBytes / (1024 * 1024 * 1024)).toFixed(2);
 
   // Render Skeleton Loader when syncing first load
   if (loading) {
@@ -1979,7 +2156,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   }
 
   // No active organization setup: show beautiful creation screen
-  if (!organization) {
+  if (!organization && !isManualSetupOpen) {
     return (
       <div className="p-8 max-w-4xl mx-auto flex flex-col items-center justify-center text-center space-y-8 min-h-[80vh]">
         <div className="w-20 h-20 bg-indigo-50 rounded-3xl flex items-center justify-center shadow-lg text-indigo-600">
@@ -2020,18 +2197,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
           </button>
           
           <button
-            onClick={() => {
-              setOrganization({
-                id: '',
-                name: 'My Enterprise',
-                ownerId: '',
-                ownerEmail: '',
-                plan: 'enterprise',
-                createdAt: '',
-                logoUrl: '🏢',
-                industry: 'Operations'
-              });
-            }}
+            onClick={() => setIsManualSetupOpen(true)}
             className="px-8 py-4 bg-slate-900 hover:bg-slate-800 text-white rounded-2xl font-bold uppercase tracking-wider text-xs shadow-xl transition-all flex items-center justify-center space-x-2"
           >
             <Plus size={16} />
@@ -2043,12 +2209,12 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
   }
 
   // Form for manual creation if user clicked manual setup but hasn't submitted yet
-  if (!organization.id) {
+  if (isManualSetupOpen) {
     return (
       <div className="p-8 max-w-2xl mx-auto space-y-8">
         <div className="flex items-center space-x-4">
           <button 
-            onClick={() => setOrganization(null)}
+            onClick={() => setIsManualSetupOpen(false)}
             className="text-slate-500 hover:text-slate-900"
           >
             <X size={20} />
@@ -2328,7 +2494,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                   { title: "Owner Profile", value: organization.ownerEmail, desc: `Created on ${new Date(organization.createdAt).toLocaleDateString()}`, icon: <UserCheck className="text-blue-600" /> },
                   { title: "Active Workspace Members", value: `${activeMembersCount} Staff`, desc: "Registered and active", icon: <Users className="text-emerald-600" /> },
                   { title: "Corporate Departments", value: `${departments.length} Units`, desc: "Configured departments", icon: <Layers className="text-indigo-600" /> },
-                  { title: "Total Local Storage", value: storageUsedGB === null ? "—" : `${storageUsedGB} GB`, desc: "Of 10.0 GB Limit", icon: <Compass className="text-amber-600" /> }
+                  { title: "Recorded Audio Storage", value: organizationUsageLoading ? "Loading…" : recordedAudioGB === null ? "—" : `${recordedAudioGB} GB`, desc: organizationUsage?.recordedAudioInventoryComplete ? "Verified recording file sizes" : "Recording storage inventory incomplete", icon: <Compass className="text-amber-600" /> }
                 ].map((stat, i) => (
                   <div key={i} className="bg-white border border-slate-200 p-5 sm:p-6 rounded-2xl sm:rounded-3xl shadow-sm flex flex-col justify-between hover:shadow-md transition-all min-w-0">
                     <div className="flex justify-between items-start gap-2">
@@ -2345,25 +2511,25 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                 ))}
               </div>
 
+              {organizationUsageError && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+                  Organization usage could not be verified: {organizationUsageError}
+                </div>
+              )}
+
               {/* Resource Consumption Grid */}
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 {/* Monthly Minute Meter */}
                 <div className="bg-white border border-slate-200 p-6 rounded-3xl shadow-sm space-y-4">
                   <div className="flex justify-between items-center">
-                    <span className="text-xs font-black uppercase tracking-wider text-slate-400">Monthly Minutes Limit</span>
+                    <span className="text-xs font-black uppercase tracking-wider text-slate-400">Monthly Minutes Used</span>
                     <TrendingUp className="text-indigo-600 w-4 h-4" />
                   </div>
                   <div className="space-y-1">
                     <div className="text-3xl font-black text-slate-950">
-                      {organization.monthlyMinutesUsed ?? '—'} <span className="text-sm text-slate-400 font-normal">/ 1000 min</span>
+                      {organizationUsageLoading ? 'Loading…' : organizationUsage?.monthlyMinutesUsed ?? '—'} <span className="text-sm text-slate-400 font-normal">min</span>
                     </div>
-                    <p className="text-[11px] text-slate-500">Corporate minutes processed this billing cycle.</p>
-                  </div>
-                  <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
-                    <div 
-                      className="bg-indigo-600 h-full rounded-full transition-all" 
-                      style={{ width: `${Math.min(100, (((organization.monthlyMinutesUsed ?? 0) / 1000) * 100))}%` }}
-                    ></div>
+                    <p className="text-[11px] text-slate-500">Verified minutes used by active organization members this billing cycle.</p>
                   </div>
                 </div>
 
@@ -2375,35 +2541,23 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                   </div>
                   <div className="space-y-1">
                     <div className="text-3xl font-black text-slate-950">
-                      {organization.aiUsage ?? '—'} <span className="text-sm text-slate-400 font-normal">queries</span>
+                      {organizationUsageLoading ? 'Loading…' : organizationUsage?.aiRequestsProcessed ?? '—'} <span className="text-sm text-slate-400 font-normal">requests</span>
                     </div>
-                    <p className="text-[11px] text-slate-500">Total intelligence actions analyzed.</p>
-                  </div>
-                  <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
-                    <div 
-                      className="bg-emerald-500 h-full rounded-full transition-all" 
-                      style={{ width: `${Math.min(100, (((organization.aiUsage ?? 0) / 500) * 100))}%` }}
-                    ></div>
+                    <p className="text-[11px] text-slate-500">Tracked AI requests across active organization members.</p>
                   </div>
                 </div>
 
                 {/* Thinking Engine Quota */}
                 <div className="bg-white border border-slate-200 p-6 rounded-3xl shadow-sm space-y-4">
                   <div className="flex justify-between items-center">
-                    <span className="text-xs font-black uppercase tracking-wider text-slate-400">AI Requests Usage</span>
+                    <span className="text-xs font-black uppercase tracking-wider text-slate-400">AI Tokens Processed</span>
                     <ShieldCheck className="text-amber-500 w-4 h-4" />
                   </div>
                   <div className="space-y-1">
                     <div className="text-3xl font-black text-slate-950">
-                      {organization.thinkingEngineUsage ?? '—'} <span className="text-sm text-slate-400 font-normal">/ 250 AI Requests</span>
+                      {organizationUsageLoading ? 'Loading…' : organizationUsage?.aiTokensProcessed ?? '—'} <span className="text-sm text-slate-400 font-normal">tokens</span>
                     </div>
-                    <p className="text-[11px] text-slate-500">Deep strategic assessments processed.</p>
-                  </div>
-                  <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
-                    <div 
-                      className="bg-amber-500 h-full rounded-full transition-all" 
-                      style={{ width: `${Math.min(100, (((organization.thinkingEngineUsage ?? 0) / 250) * 100))}%` }}
-                    ></div>
+                    <p className="text-[11px] text-slate-500">Input and output tokens recorded by AI usage tracking.</p>
                   </div>
                 </div>
               </div>
@@ -2458,23 +2612,24 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
           {/* SECTION: ANALYTICS */}
           {activeTab === 'analytics' && (() => {
             // Analytics Calculations
-            const totalMembers = orgMembers.length;
-            const monthlyAiCost = typeof organization?.monthlyAiCost === 'number' ? organization.monthlyAiCost : null;
-            const monthlyRevenue = typeof organization?.monthlyRevenue === 'number' ? organization.monthlyRevenue : null;
-            const apiCost = typeof organization?.apiCost === 'number' ? organization.apiCost : null;
-            const minutesUsed = typeof organization?.monthlyMinutesUsed === 'number' ? organization.monthlyMinutesUsed : null;
-            const thinkingRequests = typeof organization?.thinkingEngineUsage === 'number' ? organization.thinkingEngineUsage : null;
-            const storageUsedBytes = typeof organization?.storageUsed === 'number' ? organization.storageUsed : null;
+            const totalMembers = orgMembers.filter(member => member.status === 'active').length;
+            const monthlyAiCost = organizationUsage?.monthlyAiCost ?? null;
+            // Revenue and API infrastructure cost have no verified organization-level source yet.
+            const monthlyRevenue: number | null = null;
+            const apiCost: number | null = null;
+            const minutesUsed = organizationUsage?.monthlyMinutesUsed ?? null;
+            const thinkingRequests = organizationUsage?.aiRequestsProcessed ?? null;
+            const storageUsedBytes = organizationUsage?.recordedAudioBytes ?? null;
             const storageUsedGB = storageUsedBytes === null ? null : (storageUsedBytes / (1024 * 1024 * 1024)).toFixed(2);
 
-            const aiCostPerUser = monthlyAiCost === null ? null : (totalMembers > 0 ? (monthlyAiCost / totalMembers) : 0).toFixed(2);
+            const aiCostPerUser = monthlyAiCost === null || totalMembers === 0 ? null : (monthlyAiCost / totalMembers).toFixed(2);
             const revenuePerUser = monthlyRevenue === null ? null : (totalMembers > 0 ? (monthlyRevenue / totalMembers) : 0).toFixed(2);
             const netProfit = monthlyRevenue === null || monthlyAiCost === null || apiCost === null ? null : monthlyRevenue - monthlyAiCost - apiCost;
             const profitPerUser = netProfit === null ? null : (totalMembers > 0 ? (netProfit / totalMembers) : 0).toFixed(2);
             const profitMarginPercent = netProfit === null || monthlyRevenue === null ? null : (monthlyRevenue > 0 ? (netProfit / monthlyRevenue) * 100 : 0).toFixed(1);
 
             // Top Projects sorting descending by minutesUsed
-            const topProjectsList = [...projects]
+            const topProjectsList = [...organizationProjects]
               .map(p => {
                 const pMinutes = typeof p.minutesUsed === 'number' ? p.minutesUsed : null;
                 const pThinking = typeof p.thinkingRequests === 'number' ? p.thinkingRequests : null;
@@ -2506,21 +2661,11 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
               .slice(0, 5);
 
             // Department Cost Allocation list
-            const deptCostList = departments.map(d => {
-              const deptMembers = orgMembers.filter(m => m.departmentId === d.id);
-              const membersCount = deptMembers.length;
-              const deptMinutes = d.minutesUsed || 0;
-              const deptAiCost = d.aiCost || 0;
-              const costPerMember = membersCount > 0 ? (deptAiCost / membersCount) : 0;
-              return {
-                name: d.name,
-                membersCount,
-                minutesUsed: deptMinutes,
-                aiCost: deptAiCost,
-                costPerMember,
-                aiBudgetLimit: d.aiBudgetLimit
-              };
-            }).sort((a, b) => b.aiCost - a.aiCost);
+            const deptCostList = departments.map(d => ({
+              name: d.name,
+              membersCount: orgMembers.filter(m => m.status === 'active' && m.departmentId === d.id).length,
+              minutesUsed: departmentRecordingMinutes[d.id] ?? null,
+            })).sort((a, b) => (b.minutesUsed ?? -1) - (a.minutesUsed ?? -1));
 
             return (
               <div className="space-y-8">
@@ -2545,8 +2690,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                         ${monthlyRevenue === null ? '—' : monthlyRevenue.toFixed(2)}
                       </div>
                       <p className="text-[10px] text-slate-400 font-medium mt-1 flex items-center space-x-1 truncate">
-                        <span className="text-emerald-600 font-bold shrink-0">100% Core Plan</span>
-                        <span className="truncate">• Verified Billing</span>
+                        <span className="truncate">Revenue is not yet available from a verified billing source.</span>
                       </p>
                     </div>
                   </div>
@@ -2602,7 +2746,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                       </div>
                       <p className="text-[10px] text-slate-400 font-medium mt-1 flex items-center space-x-1 truncate">
                         <span className="text-indigo-600 font-bold shrink-0">{profitMarginPercent === null ? 'Margin unavailable' : `${profitMarginPercent}% Margin`}</span>
-                        <span className="truncate">• Operations Healthy</span>
+                        <span className="truncate">Profitability unavailable until billing costs and revenue are verified.</span>
                       </p>
                     </div>
                   </div>
@@ -2620,18 +2764,8 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                       <div className="text-3xl font-black text-slate-950">
                         {minutesUsed ?? '—'} <span className="text-xs font-bold text-slate-400 uppercase">min used</span>
                       </div>
-                      <p className="text-[11px] text-slate-500">Audio transcription duration processed.</p>
+                      <p className="text-[11px] text-slate-500">Verified usage across active organization members this billing cycle.</p>
                     </div>
-                    <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
-                      <div 
-                        className="bg-indigo-600 h-full rounded-full transition-all" 
-                        style={{ width: `${Math.min(100, ((minutesUsed ?? 0) / 1000) * 100)}%` }}
-                      ></div>
-                    </div>
-                    <p className="text-[9px] font-bold text-slate-400 uppercase tracking-wider flex justify-between">
-                      <span>0 used</span>
-                      <span>1,000 min limit</span>
-                    </p>
                   </div>
 
                   {/* Thinking Requests */}
@@ -2644,42 +2778,22 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                       <div className="text-3xl font-black text-slate-950">
                         {thinkingRequests ?? '—'} <span className="text-xs font-bold text-slate-400 uppercase">requests</span>
                       </div>
-                      <p className="text-[11px] text-slate-500">Total deep intelligence queries processed.</p>
+                      <p className="text-[11px] text-slate-500">Tracked AI requests across active organization members.</p>
                     </div>
-                    <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
-                      <div 
-                        className="bg-amber-500 h-full rounded-full transition-all" 
-                        style={{ width: `${Math.min(100, ((thinkingRequests ?? 0) / 250) * 100)}%` }}
-                      ></div>
-                    </div>
-                    <p className="text-[9px] font-bold text-slate-400 uppercase tracking-wider flex justify-between">
-                      <span>0 used</span>
-                      <span>250 limit</span>
-                    </p>
                   </div>
 
                   {/* Storage Used */}
                   <div className="bg-white border border-slate-200 p-6 rounded-3xl shadow-sm space-y-4">
                     <div className="flex justify-between items-center">
-                      <span className="text-xs font-black uppercase tracking-wider text-slate-400">Storage Capacity</span>
+                      <span className="text-xs font-black uppercase tracking-wider text-slate-400">Recorded Audio Storage</span>
                       <HardDrive size={16} className="text-emerald-500" />
                     </div>
                     <div className="space-y-1">
                       <div className="text-3xl font-black text-slate-950">
-                        {storageUsedGB ?? '—'} <span className="text-xs font-bold text-slate-400 uppercase">GB used</span>
+                        {storageUsedGB ?? '—'} <span className="text-xs font-bold text-slate-400 uppercase">GB</span>
                       </div>
-                      <p className="text-[11px] text-slate-500">Total size of multi-media assets stored.</p>
+                      <p className="text-[11px] text-slate-500">Only verified recording file sizes; not a full workspace storage inventory.</p>
                     </div>
-                    <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
-                      <div 
-                        className="bg-emerald-500 h-full rounded-full transition-all" 
-                        style={{ width: `${Math.min(100, ((storageUsedGB === null ? 0 : parseFloat(storageUsedGB)) / 10.0) * 100)}%` }}
-                      ></div>
-                    </div>
-                    <p className="text-[9px] font-bold text-slate-400 uppercase tracking-wider flex justify-between">
-                      <span>0 GB</span>
-                      <span>10.0 GB Limit</span>
-                    </p>
                   </div>
                 </div>
 
@@ -2814,8 +2928,8 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                               <p className="text-[9px] text-slate-400">Owner: {proj.ownerEmail || 'Admin'}</p>
                             </div>
                             <div className="text-right whitespace-nowrap pl-2">
-                              <p className="text-xs font-extrabold text-slate-900">{proj.minutesUsed} min</p>
-                              <p className="text-[9px] font-semibold text-emerald-600">${proj.aiCost.toFixed(2)} cost</p>
+                              <p className="text-xs font-extrabold text-slate-900">{proj.minutesUsed === null ? '—' : proj.minutesUsed} min</p>
+                              <p className="text-[9px] font-semibold text-emerald-600">${proj.aiCost === null ? '—' : `${proj.aiCost.toFixed(2)} cost`}</p>
                             </div>
                           </div>
                         ))
@@ -2848,8 +2962,8 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                                 <p className="text-[9px] text-slate-400">Dept: {dept?.name || 'Unassigned'}</p>
                               </div>
                               <div className="text-right whitespace-nowrap pl-2">
-                                <p className="text-xs font-extrabold text-slate-900">{member.minutesUsed} min</p>
-                                <p className="text-[9px] font-semibold text-emerald-600">${member.aiCost.toFixed(2)} cost</p>
+                                <p className="text-xs font-extrabold text-slate-900">{member.minutesUsed === null ? '—' : member.minutesUsed} min</p>
+                                <p className="text-[9px] font-semibold text-emerald-600">${member.aiCost === null ? '—' : `${member.aiCost.toFixed(2)} cost`}</p>
                               </div>
                             </div>
                           );
@@ -2867,37 +2981,25 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                     <div className="space-y-1">
                       <div className="flex items-center space-x-2">
                         <Layers size={16} className="text-indigo-600" />
-                        <h4 className="text-sm font-black uppercase tracking-wider text-slate-900">AI Cost / Department</h4>
+                        <h4 className="text-sm font-black uppercase tracking-wider text-slate-900">Department Activity</h4>
                       </div>
-                      <p className="text-[10px] text-slate-400">Consolidated financial allocation across corporate units.</p>
+                      <p className="text-[10px] text-slate-400">Completed recording minutes and active member counts by department.</p>
                     </div>
 
                     <div className="divide-y divide-slate-100 flex-1 mt-3 overflow-auto max-h-[250px]">
                       {deptCostList.length > 0 ? (
-                        deptCostList.map((dept, idx) => {
-                          const isOver = dept.aiBudgetLimit && dept.aiBudgetLimit > 0 && dept.aiCost > dept.aiBudgetLimit;
-                          return (
-                            <div key={idx} className="py-3 flex items-center justify-between">
-                              <div className="min-w-0 space-y-0.5">
-                                <p className="text-xs font-bold text-slate-800 truncate flex items-center gap-1.5">
-                                  <span>{dept.name}</span>
-                                  {isOver && (
-                                    <span className="text-[9px] bg-rose-50 text-rose-600 border border-rose-200 px-1.5 py-0.5 rounded-md font-black uppercase">
-                                      Over Budget
-                                    </span>
-                                  )}
-                                </p>
-                                <p className="text-[9px] text-slate-400">
-                                  {dept.membersCount} staff • {dept.aiBudgetLimit && dept.aiBudgetLimit > 0 ? `Budget: $${dept.aiBudgetLimit.toFixed(2)}` : 'No Limit'}
-                                </p>
-                              </div>
-                              <div className="text-right whitespace-nowrap pl-2">
-                                <p className="text-xs font-extrabold text-slate-900">${dept.aiCost.toFixed(2)}</p>
-                                <p className="text-[9px] text-slate-400">${dept.costPerMember.toFixed(2)} / user</p>
-                              </div>
+                        deptCostList.map((dept, idx) => (
+                          <div key={idx} className="py-3 flex items-center justify-between">
+                            <div className="min-w-0 space-y-0.5">
+                              <p className="text-xs font-bold text-slate-800 truncate">{dept.name}</p>
+                              <p className="text-[9px] text-slate-400">{dept.membersCount} active staff</p>
                             </div>
-                          );
-                        })
+                            <div className="text-right whitespace-nowrap pl-2">
+                              <p className="text-xs font-extrabold text-slate-900">{dept.minutesUsed === null ? '—' : dept.minutesUsed} min</p>
+                              <p className="text-[9px] text-slate-400">completed recordings</p>
+                            </div>
+                          </div>
+                        ))
                       ) : (
                         <div className="h-full flex items-center justify-center text-xs text-slate-400 italic py-8">
                           No departments configured.
@@ -3101,7 +3203,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                               <span>{proj.name}</span>
                             </label>
                           ))}
-                          {projects.length === 0 && (
+                          {organizationProjects.length === 0 && (
                             <span className="text-xs italic text-slate-400">No active folders found</span>
                           )}
                         </div>
@@ -3628,7 +3730,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
             <div className="space-y-6">
               <div>
                 <h2 className="text-lg font-black text-slate-900 uppercase tracking-tight">Corporate Workspace Projects</h2>
-                <p className="text-xs text-slate-500">Track minutes processed, active strategic assessments, and structural visibility filters.</p>
+                <p className="text-xs text-slate-500">Only projects linked to this organization or its departments are shown. Usage values appear only when recorded by a verified source.</p>
               </div>
 
               <div className="bg-white border border-slate-200 rounded-[28px] overflow-hidden shadow-sm">
@@ -3646,23 +3748,23 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-xs">
-                      {projects.map((proj: any) => (
+                      {organizationProjects.map((proj: any) => (
                         <tr key={proj.id} className="hover:bg-slate-50/50 transition-colors">
                           <td className="py-4 px-6 font-bold text-slate-950 flex items-center space-x-2">
                             <span className="w-2 h-2 rounded-full bg-indigo-500"></span>
                             <span>{proj.name}</span>
                           </td>
-                          <td className="py-4 px-6 text-slate-500 font-medium">{proj.ownerEmail || 'System'}</td>
+                          <td className="py-4 px-6 text-slate-500 font-medium">{proj.ownerEmail || '—'}</td>
                           <td className="py-4 px-6">
                             <span className="font-extrabold text-slate-900 bg-slate-100 px-2 py-1 rounded-md">
-                              {proj.members?.length || 1} staff
+                              {typeof proj.members?.length === 'number' ? proj.members.length : '—'} staff
                             </span>
                           </td>
                           <td className="py-4 px-6 font-mono text-slate-700 font-bold">
-                            {proj.minutesUsed || 0} min
+                            {typeof proj.minutesUsed === 'number' ? proj.minutesUsed : '—'} min
                           </td>
                           <td className="py-4 px-6 font-mono text-indigo-600 font-bold">
-                            {proj.thinkingRequests || 0} calls
+                            {typeof proj.thinkingRequests === 'number' ? proj.thinkingRequests : '—'} calls
                           </td>
                           <td className="py-4 px-6">
                             <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold uppercase ${
@@ -3670,7 +3772,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                                 ? 'bg-slate-100 text-slate-500 border border-slate-200' 
                                 : 'bg-emerald-50 text-emerald-600 border border-emerald-100'
                             }`}>
-                              {proj.status || 'active'}
+                              {proj.status || 'unknown'}
                             </span>
                           </td>
                           <td className="py-4 px-6 text-right">
@@ -3685,7 +3787,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                         </tr>
                       ))}
 
-                      {projects.length === 0 && (
+                      {organizationProjects.length === 0 && (
                         <tr>
                           <td colSpan={7} className="py-8 text-center italic text-slate-400">
                             No active project folders detected in organization.
@@ -3853,7 +3955,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                         <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${
                           ssoStatus === 'enabled' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'
                         }`}>
-                          {ssoStatus === 'enabled' ? 'Active' : 'Disabled'}
+                          {(ssoProtocol === 'OIDC' ? oidcProviderMeta?.identityPlatformStatus === 'synced' && oidcProviderMeta?.enabled : samlProviderMeta?.identityPlatformStatus === 'synced' && samlProviderMeta?.enabled) ? 'Provider Ready' : ssoStatus === 'disabled' ? 'Disabled' : 'Not Configured'}
                         </span>
                       </div>
                       <div className="flex items-center justify-between text-[11px]">
@@ -3928,22 +4030,25 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                                 onChange={(e) => setSsoProtocol(e.target.value as any)}
                                 className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs bg-white text-slate-800 font-bold focus:outline-none"
                               >
-                                <option value="OIDC">OIDC (Microsoft Entra ID / Azure AD)</option>
+                                <option value="OIDC">OIDC (Custom Provider / Microsoft Entra ID)</option>
                                 <option value="SAML">SAML 2.0 WebSSO</option>
                               </select>
                             </div>
 
-                            <div className="space-y-1.5">
-                              <label className="text-[10px] font-extrabold text-slate-600 uppercase tracking-wider">IdP Metadata URL</label>
-                              <input
-                                type="text"
-                                disabled={ssoStatus === 'disabled' || !isAdmin}
-                                value={ssoIdpUrl}
-                                onChange={(e) => setSsoIdpUrl(e.target.value)}
-                                placeholder="https://login.microsoftonline.com/{tenant-id}/v2.0"
-                                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white text-slate-800 focus:outline-none"
-                              />
-                            </div>
+                            {ssoProtocol === 'OIDC' && (
+                              <div className="space-y-1.5">
+                                <label className="text-[10px] font-extrabold text-slate-600 uppercase tracking-wider">OIDC Issuer URL</label>
+                                <input
+                                  type="url"
+                                  disabled={ssoStatus === 'disabled' || !isAdmin}
+                                  value={ssoIdpUrl}
+                                  onChange={(e) => { setSsoIdpUrl(e.target.value); setOidcTestResult(null); }}
+                                  placeholder="https://login.microsoftonline.com/{tenant-id}/v2.0"
+                                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white text-slate-800 focus:outline-none"
+                                />
+                                <p className="text-[10px] text-slate-500">Must expose a valid OpenID Connect discovery document at /.well-known/openid-configuration.</p>
+                              </div>
+                            )}
                           </div>
 
                           {/* SSO Enforcement Switch */}
@@ -3968,42 +4073,74 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
                           </div>
                         </div>
 
-                        {/* Microsoft Entra ID / Azure Directory Specifics */}
+                        {/* Generic OIDC / Microsoft Entra ID Provider */}
                         {ssoProtocol === 'OIDC' && ssoStatus === 'enabled' && (
                           <div className="p-5 bg-sky-50/50 rounded-2xl border border-sky-100 space-y-4">
-                            <div className="flex items-center justify-between">
+                            <div className="flex items-center justify-between gap-3">
                               <div className="flex items-center gap-2">
-                                <span className="w-2.5 h-2.5 rounded-full bg-sky-500"></span>
-                                <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wider">Microsoft Entra ID (Azure AD) Directory Federation</h4>
+                                <span className={`w-2.5 h-2.5 rounded-full ${oidcProviderMeta?.identityPlatformStatus === 'synced' ? 'bg-emerald-500' : 'bg-amber-500'}`}></span>
+                                <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wider">Enterprise OIDC Provider</h4>
                               </div>
-                              <span className="text-[10px] font-mono text-sky-700 bg-sky-100 px-2 py-0.5 rounded-md font-bold">OIDC / OAuth 2.0</span>
+                              <span className="text-[10px] font-mono text-sky-700 bg-sky-100 px-2 py-0.5 rounded-md font-bold">
+                                {oidcProviderMeta?.identityPlatformStatus === 'synced' ? 'IDENTITY PLATFORM SYNCED' : 'NOT CONFIGURED'}
+                              </span>
                             </div>
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                               <div className="space-y-1.5">
-                                <label className="text-[10px] font-extrabold text-slate-600 uppercase tracking-wider">Azure Entra Directory (Tenant) ID</label>
+                                <label className="text-[10px] font-extrabold text-slate-600 uppercase tracking-wider">Provider Display Name</label>
                                 <input
                                   type="text"
                                   disabled={!isAdmin}
-                                  value={entraTenantId}
-                                  onChange={(e) => setEntraTenantId(e.target.value)}
-                                  placeholder="e.g. 8f4b2319-715a-4648-958a-ef048f72a441"
-                                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white text-slate-800 font-mono focus:outline-none"
+                                  value={oidcDisplayName}
+                                  onChange={(e) => setOidcDisplayName(e.target.value)}
+                                  placeholder="Corporate Identity Provider"
+                                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white text-slate-800 focus:outline-none"
                                 />
-                                <p className="text-[10px] text-slate-500">Isolates SSO auth to your specific tenant directory. Leave blank for multi-tenant.</p>
                               </div>
                               <div className="space-y-1.5">
-                                <label className="text-[10px] font-extrabold text-slate-600 uppercase tracking-wider">Azure Application (Client) ID</label>
+                                <label className="text-[10px] font-extrabold text-slate-600 uppercase tracking-wider">OIDC Client ID</label>
                                 <input
                                   type="text"
                                   disabled={!isAdmin}
-                                  value={entraClientId}
-                                  onChange={(e) => setEntraClientId(e.target.value)}
-                                  placeholder="e.g. 1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d"
+                                  value={oidcClientId}
+                                  onChange={(e) => { setOidcClientId(e.target.value); setOidcTestResult(null); }}
+                                  placeholder="Application client ID from your identity provider"
                                   className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white text-slate-800 font-mono focus:outline-none"
                                 />
-                                <p className="text-[10px] text-slate-500">App registration client ID from your Azure Portal.</p>
+                              </div>
+                              <div className="space-y-1.5 md:col-span-2">
+                                <label className="text-[10px] font-extrabold text-slate-600 uppercase tracking-wider">OIDC Client Secret</label>
+                                <input
+                                  type="password"
+                                  autoComplete="new-password"
+                                  disabled={!isAdmin}
+                                  value={oidcClientSecret}
+                                  onChange={(e) => { setOidcClientSecret(e.target.value); setOidcTestResult(null); }}
+                                  placeholder={oidcProviderMeta?.hasClientSecret ? 'Saved securely — enter a new value only to rotate it' : 'Enter client secret'}
+                                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white text-slate-800 font-mono focus:outline-none"
+                                />
+                                <p className="text-[10px] text-slate-500">The secret is encrypted at rest with the server integration keyring and is never returned to the browser. Identity Platform uses the authorization-code flow.</p>
                               </div>
                             </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button type="button" disabled={!isAdmin || oidcSaving} onClick={handleSaveOidcConfig} className="px-4 py-2 rounded-lg bg-sky-700 text-white text-[10px] font-black uppercase tracking-wider disabled:opacity-50">
+                                {oidcSaving ? 'Syncing…' : 'Save & Sync Provider'}
+                              </button>
+                              <button type="button" disabled={!isAdmin || oidcTesting || !oidcClientId.trim()} onClick={handleTestOidcConfig} className="px-4 py-2 rounded-lg border border-sky-200 bg-white text-sky-800 text-[10px] font-black uppercase tracking-wider disabled:opacity-50">
+                                {oidcTesting ? 'Checking…' : 'Save & Test'}
+                              </button>
+                              {oidcProviderMeta && (
+                                <button type="button" disabled={!isAdmin} onClick={handleDeleteOidcConfig} className="px-4 py-2 rounded-lg border border-rose-200 bg-white text-rose-700 text-[10px] font-black uppercase tracking-wider disabled:opacity-50">
+                                  Remove Provider
+                                </button>
+                              )}
+                            </div>
+                            {oidcTestResult && (
+                              <p className={`text-xs rounded-lg p-3 border ${oidcTestResult.success ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-rose-50 border-rose-200 text-rose-800'}`}>
+                                {oidcTestResult.message}
+                              </p>
+                            )}
+                            <p className="text-[10px] text-slate-500">The test confirms the provider exists, is enabled, and matches the saved issuer/client ID. It does not simulate an external user sign-in; complete a real SSO sign-in before enforcing SSO.</p>
                           </div>
                         )}
 
