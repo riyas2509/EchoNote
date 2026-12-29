@@ -66,11 +66,15 @@ export function registerRecaptchaRoutes(app: Express): void {
       });
     }
 
+    const controller = new AbortController();
+    const assessmentTimeout = setTimeout(() => controller.abort(), 10_000);
+
     try {
       const client = await googleAuth.getClient();
       const response = await client.request<AssessmentResponse>({
         url: ASSESSMENT_ENDPOINT,
         method: "POST",
+        signal: controller.signal,
         data: {
           event: {
             token,
@@ -106,12 +110,31 @@ export function registerRecaptchaRoutes(app: Express): void {
           : null
       });
     } catch (error: any) {
-      console.error("[reCAPTCHA] Enterprise assessment failed:", error?.message || error);
+      // Log only provider metadata. Never log the submitted token, request body,
+      // authorization headers, or raw provider response.
+      const providerCode =
+        typeof error?.response?.data?.error?.status === "string"
+          ? error.response.data.error.status
+          : typeof error?.code === "string"
+            ? error.code
+            : "UNKNOWN";
+      const providerHttpStatus =
+        typeof error?.response?.status === "number"
+          ? error.response.status
+          : null;
+      const timedOut = controller.signal.aborted;
+      console.error("[reCAPTCHA] Enterprise assessment failed:", {
+        providerCode,
+        providerHttpStatus,
+        timedOut
+      });
       return res.status(503).json({
         success: false,
         code: "RECAPTCHA_SERVICE_UNAVAILABLE",
         message: "Security verification is temporarily unavailable. Please try again shortly."
       });
+    } finally {
+      clearTimeout(assessmentTimeout);
     }
   });
 }
