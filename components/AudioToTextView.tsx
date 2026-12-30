@@ -1950,12 +1950,19 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
     setModuleSelectionModal(null);
 
     try {
-      let finalAudioUrl = record.originalAudioUrl;
-      let durableRecordingId = id;
-      let durableSessionId = (record as any).uploadSessionId as string | undefined;
+      let durableRecordingId = ((record as any)._durableRecordingId as string | undefined) || id;
+      let durableSessionId =
+        ((record as any)._durableSessionId as string | undefined) ||
+        ((record as any).uploadSessionId as string | undefined);
+      let finalAudioUrl =
+        ((record as any)._durableAudioUrl as string | undefined) || record.originalAudioUrl;
       let resolvedUploadProjectId: string | null =
         record.projectId && record.projectId !== 'general' ? record.projectId : null;
-      if (authStatus === AuthStatus.LOGGED_IN && (record as any)._file) {
+      if (
+        authStatus === AuthStatus.LOGGED_IN &&
+        (record as any)._file &&
+        !(record as any)._durableRecordingId
+      ) {
         const resolvedUploadProject = resolveRecordProjectIdForUpload(record);
         if (!resolvedUploadProject.ok) {
           setter((prev) =>
