@@ -1144,7 +1144,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
 
         persistedCtx = createDurableRecordingTranscriptionContext({
           isAuthenticated: true,
-          isGuest: false,
+          isGuest,
           recordingId: durableRecordingId,
           projectId: resolvedUploadProject.projectId,
         });
