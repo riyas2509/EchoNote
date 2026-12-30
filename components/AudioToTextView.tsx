@@ -1193,11 +1193,14 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
         transcriptVersion: transcribeResult.transcriptVersion,
       });
     } catch (e: any) {
+      const durableErr = e instanceof DurableUploadClientError ? e : null;
       const errorMsg = e?.message || 'Transcription service temporarily unavailable. Please try again or check connection.';
       setLiveQueue(prev => prev.map(r => r.id === id ? {
         ...r,
         status: 'error',
-        errorMessage: errorMsg
+        errorMessage: errorMsg,
+        ...(durableErr?.idempotencyKey ? { _durableIdempotencyKey: durableErr.idempotencyKey } : {}),
+        ...(durableErr?.sessionId ? { _durableSessionId: durableErr.sessionId } : {}),
       } : r));
     } finally {
       activeProcessingIdsRef.current.delete(id);
