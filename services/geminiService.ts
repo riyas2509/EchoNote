@@ -29,7 +29,6 @@ export const transcribeAudio = async (
   keywordIntelligence?: MeetingKeywordIntelligence;
   keywordAnalysisStatus?: KeywordAnalysisStatus;
   keywordAnalysis?: KeywordAnalysisDiagnostic;
-  keywordAnalysisStatus?: KeywordAnalysisStatus;
   contentHash?: string;
   transcriptVersion?: number;
   persistenceStatus?: 'persisted' | 'persistence_failed' | 'adhoc';
