@@ -92,12 +92,16 @@ export async function aggregateOrganizationUsage(
   const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
   const nextMonthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
   let monthlyAiCost = 0;
-  for (const uid of userIds) {
-    const usageSnap = await db.collection("aiUsageLogs")
-      .where("userId", "==", uid)
-      .where("timestamp", ">=", monthStart)
-      .where("timestamp", "<", nextMonthStart)
-      .get();
+  const monthlyUsageSnapshots = await Promise.all(
+    chunks(userIds, 30).map((ids) =>
+      db.collection("aiUsageLogs")
+        .where("userId", "in", ids)
+        .where("timestamp", ">=", monthStart)
+        .where("timestamp", "<", nextMonthStart)
+        .get()
+    )
+  );
+  for (const usageSnap of monthlyUsageSnapshots) {
     for (const usageDoc of usageSnap.docs || []) {
       const usage = usageDoc.data() || {};
       const cost = finiteNonNegative(usage.estimatedCost);
