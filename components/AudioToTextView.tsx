@@ -58,6 +58,7 @@ import { resolveSpeakerDisplayName } from '../lib/speakerMapping';
 import { loadExportTranscriptSegments } from '../lib/transcriptClient';
 import { resolveExportLanguageOptions } from '../lib/languageUtils';
 import { transcribeAudio, resolvePersistedRecordingContext, summarizeTranscript, analyzeStrategically, processUnifiedMeetingIntelligence, generateSmartRecap } from '../services/geminiService';
+import { createDurableRecordingTranscriptionContext } from '../lib/manualTranscriptionClient';
 import {
   uploadAndEnqueueDurableIngestion,
   uploadDurableAudioOnly,
@@ -1093,14 +1094,75 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
       });
 
       const audioMime = audioBlob.type || 'audio/webm';
-      const persistedCtx = resolvePersistedRecordingContext({
+      let persistedCtx = resolvePersistedRecordingContext({
         isAuthenticated: authStatus === AuthStatus.LOGGED_IN,
         isGuest,
         userId: userProfile?.uid,
         candidateRecordId: record.id,
         persistedRecords: audioHistory,
       });
+
+      // A newly captured live recording is not in audioHistory yet. Persist its
+      // audio first, then bind the manual transcription request to the
+      // server-issued recording ID so the backend publishes the canonical
+      // transcript and keyword provenance instead of returning an ad-hoc result.
+      if (authStatus === AuthStatus.LOGGED_IN) {
+        const resolvedUploadProject = resolveRecordProjectIdForUpload(record);
+        if (!resolvedUploadProject.ok) {
+          throw new Error(resolvedUploadProject.error);
+        }
+
+        let durableRecordingId = (record as any)._durableRecordingId as string | undefined;
+        let durableSessionId = (record as any)._durableSessionId as string | undefined;
+        let durableAudioUrl = (record as any)._durableAudioUrl as string | undefined;
+
+        if (!durableRecordingId) {
+          setLiveQueue(prev => prev.map(r => r.id === id
+            ? { ...r, status: 'processing', processingStep: 'Uploading audio to secure storage...' }
+            : r));
+          const durableRes = await uploadDurableAudioOnly({
+            file: audioBlob,
+            fileName: record.fileName || 'live_recording.webm',
+            mimeType: audioMime,
+            projectId: resolvedUploadProject.projectId,
+            idempotencyKey: (record as any)._durableIdempotencyKey,
+            existingSessionId: durableSessionId,
+          });
+          durableRecordingId = durableRes.recordingId;
+          durableSessionId = durableRes.sessionId;
+          durableAudioUrl = durableRes.audioUrl || `/api/recordings/${durableRecordingId}/audio`;
+          setLiveQueue(prev => prev.map(r => r.id === id ? {
+            ...r,
+            ...(resolvedUploadProject.projectId ? { projectId: resolvedUploadProject.projectId } : {}),
+            uploadSessionId: durableSessionId,
+            originalAudioUrl: durableAudioUrl,
+            _durableRecordingId: durableRecordingId,
+            _durableSessionId: durableSessionId,
+            _durableAudioUrl: durableAudioUrl,
+          } : r));
+        }
+
+        persistedCtx = createDurableRecordingTranscriptionContext({
+          isAuthenticated: true,
+          isGuest,
+          recordingId: durableRecordingId,
+          projectId: resolvedUploadProject.projectId,
+        });
+        if (!persistedCtx) {
+          throw new Error('The durable recording could not be bound to an authenticated transcription request.');
+        }
+      }
+
       const transcribeResult = await transcribeAudio(b64, audioMime, liveLanguage, record.fileName || 'live_recording.webm', allowDuplicate, persistedCtx);
+      if (authStatus === AuthStatus.LOGGED_IN && (
+        transcribeResult.persistenceStatus !== 'persisted' ||
+        !Number.isInteger(transcribeResult.transcriptVersion) ||
+        (transcribeResult.transcriptVersion ?? 0) < 1 ||
+        !hash ||
+        transcribeResult.contentHash?.toLowerCase() !== hash.toLowerCase()
+      )) {
+        throw new Error('Transcription completed without verified canonical persistence. Please retry; the recording has not been marked complete.');
+      }
       const { transcript, qualityScore, summary } = transcribeResult;
       if (!isMountedRef.current) {
         return;
@@ -1131,11 +1193,14 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
         transcriptVersion: transcribeResult.transcriptVersion,
       });
     } catch (e: any) {
+      const durableErr = e instanceof DurableUploadClientError ? e : null;
       const errorMsg = e?.message || 'Transcription service temporarily unavailable. Please try again or check connection.';
       setLiveQueue(prev => prev.map(r => r.id === id ? {
         ...r,
         status: 'error',
-        errorMessage: errorMsg
+        errorMessage: errorMsg,
+        ...(durableErr?.idempotencyKey ? { _durableIdempotencyKey: durableErr.idempotencyKey } : {}),
+        ...(durableErr?.stage === 'finalize' && durableErr.sessionId ? { _durableSessionId: durableErr.sessionId } : {}),
       } : r));
     } finally {
       activeProcessingIdsRef.current.delete(id);
@@ -1888,12 +1953,19 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
     setModuleSelectionModal(null);
 
     try {
-      let finalAudioUrl = record.originalAudioUrl;
-      let durableRecordingId = id;
-      let durableSessionId = (record as any).uploadSessionId as string | undefined;
+      let durableRecordingId = ((record as any)._durableRecordingId as string | undefined) || id;
+      let durableSessionId =
+        ((record as any)._durableSessionId as string | undefined) ||
+        ((record as any).uploadSessionId as string | undefined);
+      let finalAudioUrl =
+        ((record as any)._durableAudioUrl as string | undefined) || record.originalAudioUrl;
       let resolvedUploadProjectId: string | null =
         record.projectId && record.projectId !== 'general' ? record.projectId : null;
-      if (authStatus === AuthStatus.LOGGED_IN && (record as any)._file) {
+      if (
+        authStatus === AuthStatus.LOGGED_IN &&
+        (record as any)._file &&
+        !(record as any)._durableRecordingId
+      ) {
         const resolvedUploadProject = resolveRecordProjectIdForUpload(record);
         if (!resolvedUploadProject.ok) {
           setter((prev) =>

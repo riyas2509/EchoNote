@@ -892,6 +892,13 @@ export async function executeSaveAudioRecord(params: SaveAudioRecordParams): Pro
     const explicitProjectId = (record.projectId && typeof record.projectId === 'string' && record.projectId.trim() && record.projectId.trim() !== 'general')
       ? record.projectId.trim()
       : null;
+    // Audio-only durable upload has already created the canonical recording and
+    // bound its project association. The archive update route intentionally
+    // does not accept projectId mutations, so do not resend that create-only
+    // field when saving the completed transcript projection.
+    const durableUploadAlreadyPersisted =
+      typeof (record as any)._durableRecordingId === 'string' &&
+      (record as any)._durableRecordingId === record.id;
 
     const transcriptText = record.transcript
       ? record.transcript.map(s => s.text).join(' ')
@@ -950,7 +957,9 @@ export async function executeSaveAudioRecord(params: SaveAudioRecordParams): Pro
               ...(recordWithUid.sourceType !== undefined ? { sourceType: recordWithUid.sourceType } : {}),
               ...(recordWithUid.duration !== undefined ? { duration: recordWithUid.duration } : {}),
               ...(recordWithUid.group !== undefined ? { group: recordWithUid.group } : {}),
-              ...(explicitProjectId !== undefined ? { projectId: explicitProjectId } : {}),
+              ...(!durableUploadAlreadyPersisted && explicitProjectId !== undefined
+                ? { projectId: explicitProjectId }
+                : {}),
               ...(recordWithUid.bookmarks !== undefined ? { bookmarks: recordWithUid.bookmarks } : {}),
               ...(recordWithUid.readStatus !== undefined ? { readStatus: recordWithUid.readStatus } : {}),
               ...(recordWithUid.speakerMap !== undefined ? { speakerMap: recordWithUid.speakerMap } : {}),

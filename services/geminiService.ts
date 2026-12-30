@@ -31,6 +31,7 @@ export const transcribeAudio = async (
   keywordAnalysis?: KeywordAnalysisDiagnostic;
   contentHash?: string;
   transcriptVersion?: number;
+  persistenceStatus?: 'persisted' | 'persistence_failed' | 'adhoc';
 }> => {
   if (!base64Data || base64Data.trim().length === 0) {
     throw new Error("No audio data provided for transcription.");

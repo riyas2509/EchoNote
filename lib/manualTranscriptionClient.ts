@@ -8,6 +8,32 @@ export interface TranscribeAudioOptions {
   projectId?: string;
 }
 
+/**
+ * Builds a server-persisted transcription context for an audio asset that has
+ * just completed durable upload. Unlike resolvePersistedRecordingContext, this
+ * helper accepts the recording ID returned by the trusted upload API rather
+ * than requiring the record to already exist in the client's archive snapshot.
+ */
+export function createDurableRecordingTranscriptionContext(params: {
+  isAuthenticated: boolean;
+  isGuest: boolean;
+  recordingId?: string | null;
+  projectId?: string | null;
+}): TranscribeAudioOptions | undefined {
+  if (!params.isAuthenticated || params.isGuest) return undefined;
+  const recordingId = typeof params.recordingId === 'string' ? params.recordingId.trim() : '';
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(recordingId)) return undefined;
+
+  const rawProjectId = typeof params.projectId === 'string' ? params.projectId.trim() : '';
+  if (rawProjectId && rawProjectId !== 'general' && !/^[A-Za-z0-9_-]{1,128}$/.test(rawProjectId)) {
+    return undefined;
+  }
+  return {
+    recordingId,
+    ...(rawProjectId && rawProjectId !== 'general' ? { projectId: rawProjectId } : {}),
+  };
+}
+
 export function resolvePersistedRecordingContext(params: {
   isAuthenticated: boolean;
   isGuest: boolean;

@@ -18,6 +18,7 @@ import { executeMeteredTranscription } from '../lib/transcriptionQuotaCoordinato
 import { TranscriptionQuotaService } from '../lib/transcriptionQuotaService';
 import {
   buildTranscribeAudioRequestPayload,
+  createDurableRecordingTranscriptionContext,
   resolvePersistedRecordingContext,
 } from '../lib/manualTranscriptionClient';
 
@@ -148,6 +149,45 @@ function makeDummyWavBuffer(tag = 'default'): Buffer {
 }
 
 describe('Workstream 3, Batch 3: Manual Transcription Keyword Parity', () => {
+  it('0. Newly durable live recordings are bound to canonical authenticated transcription', () => {
+    const context = createDurableRecordingTranscriptionContext({
+      isAuthenticated: true,
+      isGuest: false,
+      recordingId: 'durable_rec_001',
+      projectId: 'project_001',
+    });
+    assert.deepEqual(context, {
+      recordingId: 'durable_rec_001',
+      projectId: 'project_001',
+    });
+
+    const payload = buildTranscribeAudioRequestPayload({
+      base64Data: 'YXVkaW8=',
+      mimeType: 'audio/webm',
+      targetLanguage: 'original',
+      isGuest: false,
+      options: context,
+    });
+    assert.equal(payload.recordingId, 'durable_rec_001');
+    assert.equal(payload.projectId, 'project_001');
+
+    assert.equal(createDurableRecordingTranscriptionContext({
+      isAuthenticated: false,
+      isGuest: false,
+      recordingId: 'durable_rec_001',
+    }), undefined, 'Unauthenticated callers must not receive persisted recording context');
+    assert.equal(createDurableRecordingTranscriptionContext({
+      isAuthenticated: true,
+      isGuest: true,
+      recordingId: 'durable_rec_001',
+    }), undefined, 'Guest callers must remain ad-hoc');
+    assert.equal(createDurableRecordingTranscriptionContext({
+      isAuthenticated: true,
+      isGuest: false,
+      recordingId: '../other-account/recording',
+    }), undefined, 'Malformed recording IDs must fail closed');
+  });
+
   it('1. Successful manual transcription persists keyword intelligence and completed status', async () => {
     const db = new InMemoryManualFirestoreMock();
     db.seed('recordings/rec_1', makeRecording('rec_1'));
