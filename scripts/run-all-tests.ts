@@ -181,6 +181,10 @@ export const TEST_SUITES: TestSuiteDefinition[] = [
     filePath: 'tests/test_transcription_quota_service.ts',
   },
   {
+    name: 'Manual Transcription Canonical Persistence & Keyword Parity (WS3 Batch 3)',
+    filePath: 'tests/test_ws3_batch3_manual_transcription_keywords.ts',
+  },
+  {
     name: 'Personal Paid-to-Free Downgrade Cycle-End Preservation',
     filePath: 'tests/test_personal_downgrade_cycle_end.ts',
   },
