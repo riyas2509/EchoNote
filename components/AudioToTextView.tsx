@@ -1200,7 +1200,7 @@ const AudioToTextView: React.FC<AudioToTextViewProps> = ({
         status: 'error',
         errorMessage: errorMsg,
         ...(durableErr?.idempotencyKey ? { _durableIdempotencyKey: durableErr.idempotencyKey } : {}),
-        ...(durableErr?.sessionId ? { _durableSessionId: durableErr.sessionId } : {}),
+        ...(durableErr?.stage === 'finalize' && durableErr.sessionId ? { _durableSessionId: durableErr.sessionId } : {}),
       } : r));
     } finally {
       activeProcessingIdsRef.current.delete(id);
