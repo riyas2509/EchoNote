@@ -58,6 +58,7 @@ import { resolveSpeakerDisplayName } from '../lib/speakerMapping';
 import { loadExportTranscriptSegments } from '../lib/transcriptClient';
 import { resolveExportLanguageOptions } from '../lib/languageUtils';
 import { transcribeAudio, resolvePersistedRecordingContext, summarizeTranscript, analyzeStrategically, processUnifiedMeetingIntelligence, generateSmartRecap } from '../services/geminiService';
+import { createDurableRecordingTranscriptionContext } from '../lib/manualTranscriptionClient';
 import {
   uploadAndEnqueueDurableIngestion,
   uploadDurableAudioOnly,
