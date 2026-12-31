@@ -131,6 +131,10 @@ export async function aggregateOrganizationUsage(
     }
   }
 
+  // Normalize currency output to 8 decimal places to avoid exposing
+  // binary floating-point accumulation artifacts in API responses.
+  monthlyAiCost = Math.round((monthlyAiCost + Number.EPSILON) * 1e8) / 1e8;
+
   return {
     organizationId: cleanOrgId,
     activeMemberCount: userIds.length,
