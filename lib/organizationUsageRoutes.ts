@@ -74,18 +74,39 @@ export async function aggregateOrganizationUsage(
 
   let aiRequestsProcessed = 0;
   let aiTokensProcessed = 0;
-  let monthlyAiCost = 0;
   for (const analyticsDoc of analyticsDocs) {
     if (!analyticsDoc.exists) continue; // No analytics document means no tracked AI activity yet.
     const analytics = analyticsDoc.data() || {};
     const requests = finiteNonNegative(analytics.totalAIRequests ?? analytics.intelligenceRequestsUsed);
     const inputTokens = finiteNonNegative(analytics.totalInputTokens);
     const outputTokens = finiteNonNegative(analytics.totalOutputTokens);
-    const aiCost = finiteNonNegative(analytics.monthlyAICost);
     if (requests !== null) aiRequestsProcessed += requests;
     if (inputTokens !== null) aiTokensProcessed += inputTokens;
     if (outputTokens !== null) aiTokensProcessed += outputTokens;
-    if (aiCost !== null) monthlyAiCost += aiCost;
+  }
+
+  // userAnalytics.monthlyAICost is incremented without a month rollover by
+  // aiTracker. It is therefore not a trustworthy monthly source. Calculate
+  // the current UTC calendar month from timestamped canonical usage logs.
+  const now = new Date();
+  const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+  const nextMonthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+  let monthlyAiCost = 0;
+  const monthlyUsageSnapshots = await Promise.all(
+    chunks(userIds, 30).map((ids) =>
+      db.collection("aiUsageLogs")
+        .where("userId", "in", ids)
+        .where("timestamp", ">=", monthStart)
+        .where("timestamp", "<", nextMonthStart)
+        .get()
+    )
+  );
+  for (const usageSnap of monthlyUsageSnapshots) {
+    for (const usageDoc of usageSnap.docs || []) {
+      const usage = usageDoc.data() || {};
+      const cost = finiteNonNegative(usage.estimatedCost);
+      if (cost !== null) monthlyAiCost += cost;
+    }
   }
 
   // Firestore 'in' supports up to 30 values. The storage figure is deliberately
@@ -109,6 +130,10 @@ export async function aggregateOrganizationUsage(
       else recordedAudioBytes += size;
     }
   }
+
+  // Normalize currency output to 8 decimal places to avoid exposing
+  // binary floating-point accumulation artifacts in API responses.
+  monthlyAiCost = Math.round((monthlyAiCost + Number.EPSILON) * 1e8) / 1e8;
 
   return {
     organizationId: cleanOrgId,
