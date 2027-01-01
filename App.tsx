@@ -1346,7 +1346,7 @@ const App: React.FC = () => {
           unsubscribeOrgDetails = onSnapshot(orgRef, (orgSnap) => {
             if (isUnsubscribed) return;
             if (orgSnap.exists()) {
-              const orgData = { ...orgSnap.data(), id: orgSnap.id };
+              const orgData = { ...orgSnap.data(), id: orgSnap.id } as { id: string; ownerId?: string; ownerEmail?: string };
               setCurrentOrg(orgData);
               ensureTeamsWatcher(memberDoc.orgId, orgData);
               if (orgData?.ownerId === user.uid || (user.email && orgData?.ownerEmail?.toLowerCase() === user.email.toLowerCase())) {
