@@ -1321,11 +1321,12 @@ const App: React.FC = () => {
     const handleOwnedOrgSnapshot = (snapshot: any) => {
       if (isUnsubscribed) return;
       if (!snapshot.empty) {
-        const orgDoc = snapshot.docs[0].data();
+        const orgSnapshot = snapshot.docs[0];
+        const orgDoc = { ...orgSnapshot.data(), id: orgSnapshot.id };
         setCurrentOrg(orgDoc);
-        activeOrgId = orgDoc.id;
+        activeOrgId = orgSnapshot.id;
         setUserOrgRole('owner');
-        ensureTeamsWatcher(orgDoc.id, orgDoc);
+        ensureTeamsWatcher(orgSnapshot.id, orgDoc);
       }
     };
 
@@ -1345,7 +1346,7 @@ const App: React.FC = () => {
           unsubscribeOrgDetails = onSnapshot(orgRef, (orgSnap) => {
             if (isUnsubscribed) return;
             if (orgSnap.exists()) {
-              const orgData = orgSnap.data();
+              const orgData = { ...orgSnap.data(), id: orgSnap.id };
               setCurrentOrg(orgData);
               ensureTeamsWatcher(memberDoc.orgId, orgData);
               if (orgData?.ownerId === user.uid || (user.email && orgData?.ownerEmail?.toLowerCase() === user.email.toLowerCase())) {
