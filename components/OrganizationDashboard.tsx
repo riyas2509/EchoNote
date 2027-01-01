@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { withFirestoreDocumentId } from '../lib/firestoreDocument';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Building2, 
@@ -909,7 +910,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
           unsubOrgDoc();
           unsubOrgDoc = null;
         }
-        const orgData = { ...orgDoc.data(), id: orgDoc.id };
+        const orgData = withFirestoreDocumentId(orgDoc);
         setOrganization(orgData as any);
         initSettingsForm(orgData);
         ensureSubcollections(orgDoc.id, orgData, 'owner', 'active');
@@ -956,7 +957,7 @@ export const OrganizationDashboard: React.FC<OrganizationDashboardProps> = ({
             unsubOrgDoc = onSnapshot(orgDocRef, (orgDoc) => {
               if (isDisposed || seq !== requestSeq) return;
               if (orgDoc.exists()) {
-                const orgData = { ...orgDoc.data(), id: orgDoc.id };
+                const orgData = withFirestoreDocumentId(orgDoc);
                 setOrganization(orgData as any);
                 initSettingsForm(orgData);
                 ensureSubcollections(orgDoc.id, orgData, memberData.role || userOrgRole, memberData.status);
