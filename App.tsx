@@ -11,6 +11,7 @@ import {
   useDurableJobPolling,
 } from './services/durableIngestionStatus';
 import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { withFirestoreDocumentId } from './lib/firestoreDocument';
 import { Routes, Route, useNavigate, useLocation, Navigate, Link, useBlocker } from 'react-router-dom';
 import Navigation from './components/Navigation';
 import Topbar from './components/Topbar';
@@ -1321,11 +1322,12 @@ const App: React.FC = () => {
     const handleOwnedOrgSnapshot = (snapshot: any) => {
       if (isUnsubscribed) return;
       if (!snapshot.empty) {
-        const orgDoc = snapshot.docs[0].data();
+        const orgSnapshot = snapshot.docs[0];
+        const orgDoc = withFirestoreDocumentId(orgSnapshot);
         setCurrentOrg(orgDoc);
-        activeOrgId = orgDoc.id;
+        activeOrgId = orgSnapshot.id;
         setUserOrgRole('owner');
-        ensureTeamsWatcher(orgDoc.id, orgDoc);
+        ensureTeamsWatcher(orgSnapshot.id, orgDoc as { ownerEmail?: string });
       }
     };
 
@@ -1345,7 +1347,7 @@ const App: React.FC = () => {
           unsubscribeOrgDetails = onSnapshot(orgRef, (orgSnap) => {
             if (isUnsubscribed) return;
             if (orgSnap.exists()) {
-              const orgData = orgSnap.data();
+              const orgData = withFirestoreDocumentId(orgSnap) as { id: string; ownerId?: string; ownerEmail?: string };
               setCurrentOrg(orgData);
               ensureTeamsWatcher(memberDoc.orgId, orgData);
               if (orgData?.ownerId === user.uid || (user.email && orgData?.ownerEmail?.toLowerCase() === user.email.toLowerCase())) {

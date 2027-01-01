@@ -508,6 +508,10 @@ export const TEST_SUITES: TestSuiteDefinition[] = [
     filePath: 'tests/test_cloud_tasks_production_client.ts',
   },
   {
+    name: 'Canonical Firestore Document ID Normalization',
+    filePath: 'tests/test_firestore_document_id.ts',
+  },
+  {
     name: 'Organization Dashboard Navigation Consolidation (Step B.5)',
     filePath: 'tests/test_organization_navigation_step_b5.ts',
   },
@@ -646,6 +650,12 @@ for (let i = 0; i < TEST_SUITES.length; i++) {
     ...process.env,
     ...(suite.env || {}),
   };
+
+  // Prevent ambient Cloud Shell production project context from leaking into
+  // ordinary test children. Preserve an explicit suite-level project override.
+  if (!Object.prototype.hasOwnProperty.call(suite.env || {}, 'GOOGLE_CLOUD_PROJECT')) {
+    delete spawnEnv.GOOGLE_CLOUD_PROJECT;
+  }
 
   // Provide deterministic loopback-only frontend Firebase emulator defaults for hermetic child tests
   // without loading .env.local secrets or mutating the parent shell environment.
