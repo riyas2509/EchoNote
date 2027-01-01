@@ -1327,7 +1327,7 @@ const App: React.FC = () => {
         setCurrentOrg(orgDoc);
         activeOrgId = orgSnapshot.id;
         setUserOrgRole('owner');
-        ensureTeamsWatcher(orgSnapshot.id, orgDoc);
+        ensureTeamsWatcher(orgSnapshot.id, orgDoc as { ownerEmail?: string });
       }
     };
 
