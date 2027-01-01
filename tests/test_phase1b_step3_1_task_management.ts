@@ -234,7 +234,7 @@ async function runTestSuite() {
     title: 'Finalize Architecture Spec',
     assignee: 'bob@example.com',
     priority: 'high',
-    dueDate: '2026-12-31T23:59:59.000Z',
+    dueDate: '2099-12-31T23:59:59.000Z',
     sourceType: 'meeting_action_item',
     sourceActionItem: 'ai_0',
     sourceMeetingSessionId: 'meeting_123',

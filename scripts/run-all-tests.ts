@@ -651,6 +651,12 @@ for (let i = 0; i < TEST_SUITES.length; i++) {
     ...(suite.env || {}),
   };
 
+  // Prevent ambient Cloud Shell production project context from leaking into
+  // ordinary test children. Preserve an explicit suite-level project override.
+  if (!Object.prototype.hasOwnProperty.call(suite.env || {}, 'GOOGLE_CLOUD_PROJECT')) {
+    delete spawnEnv.GOOGLE_CLOUD_PROJECT;
+  }
+
   // Provide deterministic loopback-only frontend Firebase emulator defaults for hermetic child tests
   // without loading .env.local secrets or mutating the parent shell environment.
   const isNonEmulatorTarget =
