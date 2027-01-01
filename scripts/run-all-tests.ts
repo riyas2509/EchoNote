@@ -508,6 +508,10 @@ export const TEST_SUITES: TestSuiteDefinition[] = [
     filePath: 'tests/test_cloud_tasks_production_client.ts',
   },
   {
+    name: 'Canonical Firestore Document ID Normalization',
+    filePath: 'tests/test_firestore_document_id.ts',
+  },
+  {
     name: 'Organization Dashboard Navigation Consolidation (Step B.5)',
     filePath: 'tests/test_organization_navigation_step_b5.ts',
   },
